@@ -1,0 +1,100 @@
+# ADR 0013: Static devirtualization mode
+
+Status: Accepted. Adds an explicit `LiftMode::Static` / CLI `--static` mode and LLVM O2 output. The default guarded mode retains ADR 0009 semantics.
+
+## Context
+
+Guarded speculation preserves host callback behavior and emits runtime comparisons before using guessed image/store values. These guards are required for the default ABI contract, but opaque callbacks prevent static optimization from removing VM dispatch.
+
+## Decision
+
+Static mode is an explicit trust boundary. The caller asserts that:
+
+- File-backed bytes in readable, non-writable PE sections, excluding runtime-initialized bytes and loader-bound IAT ranges (ADR 0015), equal the lifting input at the preferred image base, are immutable, and are readable for the execution.
+- Memory is exclusively owned for the invocation, with no concurrent mutation that would invalidate same-path forwarded store facts. Successful callbacks observe and commit the same memory state in instruction order.
+- The PE image has not been changed by relocation, patching, or other loader actions that alter those assumed bytes. Import binding is permitted only in the excluded IAT ranges.
+
+In path-sensitive lifting only, a scalar read fully covered by known same-path store facts, or by a read-only file-backed image range, uses the expected value directly and emits no read callback or mismatch guard for that access. Unknown, writable-image, partially covered, and vector reads retain the existing callback behavior. Atomic transactions and writes remain ordered and execute normally. The ABI layout and exit codes do not change.
+
+Every supported atomic operation may use fully covering same-path store facts
+as its old value, captured before recording the updated bytes. The indivisible
+atomic callback, flat atomic RMW, or compare-exchange still executes exactly
+once. Missing and failing callbacks retain their original exits and
+pre-instruction CPU state. Image bytes never supply an atomic old value.
+Unknown or partly covered slots and Guarded mode use the runtime old value.
+Successful operations record their exact updated bytes where known, including
+the conditional compare-exchange result. This relies on exclusive memory and
+ordered coherent callbacks, not a post-transaction mismatch guard.
+
+Address facts normalize exact modular affine arithmetic and congruent
+power-of-two alignments, including recombined low-byte/word ANDs. Writes through
+a related base retain other facts only when conservative modular envelopes
+prove the accessed ranges disjoint. Possible aliases invalidate them. Constant
+conditional stores take only their selected effect; unknown conditions
+invalidate only the possibly written range using facts that dominate the merge.
+
+ADR 0017 runtime headers discard old conditional constraints and arbitrary
+pre-loop store/image history, keeping `image_memory_unknown=true`. Static mode
+alone continues to trust eligible readable, non-writable, file-backed image
+bytes after that boundary, without a read callback or mismatch guard. This
+invocation-wide assumption excludes runtime-initialized bytes and IAT ranges;
+it does not restore writable-image expectations or forgotten alias facts.
+Guarded mode, including ABI trusted-image reads, retains the sticky gate.
+Unknown/writable post-header reads require a callback: missing `read` exits
+`HostUnavailable`, and failure exits `MemoryFault`. Fresh same-path stores and
+the explicitly certified literal stack-byte keys of ADR 0017 may establish exact
+bytes again; REP reloads never clear the unknown-image marker.
+
+`--recover-dispatch` does not broaden this trust. Its separate historical-store
+and file-byte witnesses may suggest code candidates after a join, including
+for writable image tables, but never replace an unauthorized load or restore a
+forgotten image expectation. Static mode still executes unknown/writable reads and
+the original ordered stores. Target-equality routing compares the actual,
+once-read indirect/RET target, not guessed memory bytes. Actual memory facts
+are cleared before these transfer-target reads, including lazily activated
+root RETs; historical stores remain advisory only. Static atomic metadata
+observes an already-authorized forwarded old value before the new store without
+adding or replacing the atomic transaction.
+
+Recovery can share an acyclic physical CPU region across exact shadow contexts.
+Actual scalar/flag state and fresh same-path store facts remain local to that
+straight-line region; real entries/joins discard them and retain sticky unknown
+image provenance. Unsupported candidate code and resource exhaustion remain
+truthful lift failures, not reasons to manufacture a transfer. Recovery is
+optional structural coverage, not proof that all virtual API uses were found.
+
+IAT reads are never folded from ordinal/name lookup file bytes, regardless of section permissions. They read runtime memory and an unbounded imported JMP/CALL uses `IndirectTargetPending` (ADR 0015), unless the opt-in host-call bridge executes a CALL and returns to its continuation (ADR 0011). Recovery plus host calls can also offer an already-consumed unmatched RET to that callback under ADR 0009; only its actual completed RIP selects a continuation, otherwise code 10 preserves the actual frame. After any bridge completion, old actual store facts and image provenance are discarded: subsequent reads cannot reuse pre-call store history. Invocation-wide exclusive memory and eligible immutable read-only-image assertions still apply through host execution. Retained historical preferred registers/stores are guesses for later target guards, never host-written output facts. Ordinary atomics, including LOCK CMPXCHG, still use one atomic callback.
+
+Static mode first tries join-free path-sensitive lifting for completed direct graphs with the full limits, unrolling concrete loops such as VM dispatch over read-only image bytecode. Graphs containing a direct CALL also permit the bounded runtime-join retries (ADR 0017), preserving exact shadow-return contexts around inner runtime loops instead of merging shared-callee RET dispatch. No-CALL graphs still request only join-free specialization. Any path failure falls back to the already-complete, guard-free direct graph. Guarded mode keeps the direct fast path.
+
+Both modes produce `raw_ir`, `optimized_ir`, and a typed `RecoveryReport`. The
+optimized text is verified after an LLVM O2 per-module pipeline and is written
+to `output.ll`; `output_no_opts.ll` remains raw IR. The CLI also publishes
+`output_recovery.json` alongside `output_diagnostics.json` in the same
+four-artifact transaction: a failed lift or publication does not leave a new
+partial artifact set or replace the previous successful set. ADR 0017 defines
+the report's evidence and guest-address mapping semantics. `--static` selects
+Static mode; omission selects Guarded mode.
+
+After O2, a bounded pure-integer simplifier recovers modular MBA identities:
+XOR/AND addition, OR/AND sum and difference, and complement-based subtraction.
+Complement proofs respect the bits demanded by each modular coefficient.
+Small bit-0 truth tables eliminate proven parity predicates, including widened
+products; they never replace the full product or a multi-bit mask. Fresh
+arithmetic replaces value uses without merging memory reads or changing
+independent guest-flag computations. Finite-state dispatcher recovery and
+scalar cleanup follow; the resulting module is verified.
+
+The `deobfuscation` CTest checks four in-house MBA samples and six bounded
+bytecode interpreters against native execution. MBA checks use
+`--static --flat --live-out=rax`; VM checks additionally require ordinary
+callback-memory Static mode with every output live, no guest-read callbacks,
+no runtime interpreter cycles, and no unresolved/speculative handoffs.
+Writes and their fault exits remain architectural effects. These cases do
+not establish devirtualization of arbitrary runtime bytecode or arbitrary MBA.
+
+## Consequences
+
+Static output is only sound when the caller meets the assumptions above. It is not a safe default for an arbitrary loaded PE. Static mode does not resolve targets it cannot bound, add instruction semantics, or raise resource limits. Resource-exhausted indirect-graph path lifting may emit complete runtime loop joins under ADR 0017; lost indirect bounds retain precise host handoffs, not full devirtualization. Guarded mode remains the default and preserves callback/fault/mismatch semantics.
+
+KnownBits and LLVM instruction simplification may fold branch predicates and known integer expressions before path forks or finite-target routing. Predicates they leave undecided are folded only by the ADR 0008 bounded-input evaluation; no solver is invoked and no candidate is guessed.

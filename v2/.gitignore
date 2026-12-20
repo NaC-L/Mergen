@@ -1,0 +1,12 @@
+build*/
+output.ll
+output_no_opts.ll
+output_diagnostics.json
+output_recovery.json
+# Protected sample binaries stay local; their tests register only when present.
+/testcases/vmp/
+/testcases/themida/
+# The repository root ignores *handoff.md, which would hide ADRs 0010/0011.
+!docs/adr/*.md
+*.pdb
+*.ilk
