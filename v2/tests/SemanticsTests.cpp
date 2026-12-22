@@ -1496,8 +1496,8 @@ bool testTerminalCliValidation() {
   bool ok = expect(static_cast<bool>(emitted),
                    "linear emitter accepts terminal CLI with public fallthrough flow");
   if (emitted) {
-    ok &= expect(emitted.value().find("ret i32 7") != std::string::npos &&
-                     emitted.value().find("unreachable") != std::string::npos,
+    ok &= expect(emitted.value().text.find("ret i32 7") != std::string::npos &&
+                     emitted.value().text.find("unreachable") != std::string::npos,
                  "terminal CLI emits privilege exit and closes the synthetic continuation");
   }
   DecodedInstruction ret;

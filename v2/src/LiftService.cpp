@@ -25,13 +25,13 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
   }
   PeImage image = std::move(parsed_image).value();
   IrEmitter emitter;
-  const auto complete = [&](Result<std::string> emitted) {
+  const auto complete = [&](Result<EmittedIr> emitted) {
     if (!emitted) {
       return Result<LiftResult>::failure(std::move(emitted).error());
     }
     LiftResult result;
-    result.raw_ir = std::move(emitted).value();
-    auto optimized = emitter.optimize(result.raw_ir, entry);
+    result.raw_ir = std::move(emitted.value().text);
+    auto optimized = emitter.optimize(std::move(emitted).value(), entry);
     if (!optimized) {
       return Result<LiftResult>::failure(std::move(optimized).error());
     }

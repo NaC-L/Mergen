@@ -6269,12 +6269,44 @@ llvm::Value* StateLifter::hostReturn() {
   return invokeHost(LiftExitCode::ReturnTargetPending);
 }
 
+Result<EmittedIr> finishEmission(EmittedIr emitted, Va entry) {
+  std::string verification_message;
+  llvm::raw_string_ostream verification_stream(verification_message);
+  if (llvm::verifyModule(*emitted.module, &verification_stream)) {
+    verification_stream.flush();
+    return Result<EmittedIr>::failure(irError(
+        DiagnosticCode::IrVerificationFailed, entry,
+        "LLVM verifier rejected emitted module: " + verification_message));
+  }
+  llvm::raw_string_ostream output(emitted.text);
+  emitted.module->print(output, nullptr);
+  output.flush();
+  return Result<EmittedIr>::success(std::move(emitted));
+}
+
 } // namespace
 
-Result<std::string> IrEmitter::emit(std::span<const DecodedInstruction> instructions, Va entry,
-                                    const LiftOptions& options) const {
+EmittedIr::EmittedIr()
+    : context(std::make_unique<llvm::LLVMContext>()),
+      module(std::make_unique<llvm::Module>("mergen.v2", *context)) {
+  module->setSourceFileName("mergen.v2");
+}
+
+EmittedIr::EmittedIr(EmittedIr&&) noexcept = default;
+
+EmittedIr& EmittedIr::operator=(EmittedIr&& other) noexcept {
+  text = std::move(other.text);
+  module = std::move(other.module);
+  context = std::move(other.context);
+  return *this;
+}
+
+EmittedIr::~EmittedIr() = default;
+
+Result<EmittedIr> IrEmitter::emit(std::span<const DecodedInstruction> instructions, Va entry,
+                                  const LiftOptions& options) const {
   if (!options.dispatch_targets.empty()) {
-    return Result<std::string>::failure(irError(
+    return Result<EmittedIr>::failure(irError(
         DiagnosticCode::IrInvalidInstruction, entry,
         "dispatch profiles require image-backed path lifting"));
   }
@@ -6288,14 +6320,11 @@ Result<std::string> IrEmitter::emit(std::span<const DecodedInstruction> instruct
   auto valid = has_branches ? validateGraph(instructions, entry)
                             : validateSequence(instructions, entry);
   if (!valid) {
-    return Result<std::string>::failure(std::move(valid).error());
+    return Result<EmittedIr>::failure(std::move(valid).error());
   }
 
-  llvm::LLVMContext context;
-  llvm::Module module("mergen.v2", context);
-  module.setSourceFileName("mergen.v2");
-
-  StateLifter lifter(context, module, options);
+  EmittedIr emitted;
+  StateLifter lifter(*emitted.context, *emitted.module, options);
   if (has_branches) {
     std::map<std::uint64_t, llvm::BasicBlock*> blocks;
     std::map<std::uint64_t, llvm::BasicBlock*> continuations;
@@ -6363,41 +6392,27 @@ Result<std::string> IrEmitter::emit(std::span<const DecodedInstruction> instruct
     }
   }
   lifter.publishLiveState();
-
-  std::string verification_message;
-  llvm::raw_string_ostream verification_stream(verification_message);
-  if (llvm::verifyModule(module, &verification_stream)) {
-    verification_stream.flush();
-    return Result<std::string>::failure(irError(
-        DiagnosticCode::IrVerificationFailed, entry,
-        "LLVM verifier rejected emitted module: " + verification_message));
-  }
-
-  std::string ir;
-  llvm::raw_string_ostream output(ir);
-  module.print(output, nullptr);
-  output.flush();
-  return Result<std::string>::success(std::move(ir));
+  return finishEmission(std::move(emitted), entry);
 }
 
 namespace {
 
 enum class LoopJoins { Disabled, CycleLocal, RuntimeParent };
 
-Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
-                                    const LiftOptions& options, LoopJoins joins) {
+Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
+                                   const LiftOptions& options, LoopJoins joins) {
   const bool runtime_joins = joins != LoopJoins::Disabled;
   const bool profiled = !options.dispatch_targets.empty();
   if (limits.max_instructions == std::numeric_limits<std::uint64_t>::max() ||
       limits.max_bytes == std::numeric_limits<std::uint64_t>::max()) {
-    return Result<std::string>::failure(irError(
+    return Result<EmittedIr>::failure(irError(
         DiagnosticCode::IrInvalidInstruction, entry,
         "symbolic lifting requires finite instruction and byte limits"));
   }
 
-  llvm::LLVMContext context;
-  llvm::Module module("mergen.v2", context);
-  module.setSourceFileName("mergen.v2");
+  EmittedIr emitted;
+  llvm::LLVMContext& context = *emitted.context;
+  llvm::Module& module = *emitted.module;
   StateLifter lifter(context, module, options);
   lifter.speculateFrom(image);
   if (!profiled) {
@@ -7077,7 +7092,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
   while (!pending.empty() || !context_pending.empty() || !hint_pending.empty() ||
          shareGuardedTargets()) {
     if (context_limit) {
-      return Result<std::string>::failure(std::move(*context_limit));
+      return Result<EmittedIr>::failure(std::move(*context_limit));
     }
     Visit visit;
     bool context_reuse = false;
@@ -7095,7 +7110,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
       }
       // Common scalar roots dominate this separately budgeted epilogue.
       if (!chargeContext(Va{key.address}, body.instruction.length)) {
-        return Result<std::string>::failure(std::move(*context_limit));
+        return Result<EmittedIr>::failure(std::move(*context_limit));
       }
       llvm::BasicBlock* const epilogue = lifter.makeBlock(Va{key.address});
       body.context_exit->addCase(
@@ -7118,12 +7133,12 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
     const Va address = visit.address;
     if (!context_reuse) {
     if (visits >= limits.max_instructions) {
-      return Result<std::string>::failure(makeError(
+      return Result<EmittedIr>::failure(makeError(
           DiagnosticStage::LiftService, DiagnosticCode::LiftInstructionLimitExceeded, address,
           "symbolic traversal reached the configured instruction limit"));
     }
     if (decoded_bytes >= limits.max_bytes) {
-      return Result<std::string>::failure(makeError(
+      return Result<EmittedIr>::failure(makeError(
           DiagnosticStage::LiftService, DiagnosticCode::LiftByteLimitExceeded, address,
           "symbolic traversal reached the configured byte limit"));
     }
@@ -7137,7 +7152,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
       auto byte = image.readCodeVa(Va{address.value + decode_window_size}, 1);
       if (!byte) {
         if (decode_window_size == 0) {
-          return Result<std::string>::failure(std::move(byte).error());
+          return Result<EmittedIr>::failure(std::move(byte).error());
         }
         break;
       }
@@ -7146,17 +7161,17 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
     auto decoded = decoder.decode(
         std::span<const std::uint8_t>(decode_window.data(), decode_window_size), address);
     if (!decoded) {
-      return Result<std::string>::failure(std::move(decoded).error());
+      return Result<EmittedIr>::failure(std::move(decoded).error());
     }
     instruction = std::move(decoded).value();
     if (instruction.length == 0 || instruction.length > Decoder::maximumInstructionLength ||
         address.value > std::numeric_limits<std::uint64_t>::max() - instruction.length) {
-      return Result<std::string>::failure(makeError(
+      return Result<EmittedIr>::failure(makeError(
           DiagnosticStage::LiftService, DiagnosticCode::LiftAddressOverflow, address,
           "decoded instruction does not have a valid end address"));
     }
     if (instruction.length > limits.max_bytes - decoded_bytes) {
-      return Result<std::string>::failure(makeError(
+      return Result<EmittedIr>::failure(makeError(
           DiagnosticStage::LiftService, DiagnosticCode::LiftByteLimitExceeded, address,
           "decoded instruction exceeds the configured byte limit"));
     }
@@ -7170,14 +7185,14 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
          std::prev(range)->first + std::prev(range)->second > address.value) ||
         (range != decoded_ranges.end() && range->first == address.value &&
          range->second != instruction.length)) {
-      return Result<std::string>::failure(irError(
+      return Result<EmittedIr>::failure(irError(
           DiagnosticCode::IrInvalidInstruction, address, "reachable instructions overlap"));
     }
     decoded_ranges.emplace(address.value, instruction.length);
     }
 
     if (!knownOpcode(instruction.opcode)) {
-      return Result<std::string>::failure(irError(
+      return Result<EmittedIr>::failure(irError(
           DiagnosticCode::IrUnsupportedInstruction, address,
           "decoded opcode has no emitter semantics"));
     }
@@ -7193,13 +7208,13 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
     if (instruction.opcode == Opcode::Ret) {
       if (instruction.flow != FlowKind::Return || instruction.target ||
           !operandsMatch(instruction)) {
-        return Result<std::string>::failure(irError(
+        return Result<EmittedIr>::failure(irError(
             DiagnosticCode::IrInvalidInstruction, address, "invalid RET instruction"));
       }
     } else if (instruction.opcode == Opcode::Int) {
       if (instruction.flow != FlowKind::Interrupt || instruction.target ||
           !operandsMatch(instruction)) {
-        return Result<std::string>::failure(irError(
+        return Result<EmittedIr>::failure(irError(
             DiagnosticCode::IrInvalidInstruction, address, "invalid interrupt instruction"));
       }
     } else if (direct) {
@@ -7210,7 +7225,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
                                     : FlowKind::ConditionalBranch;
       if (instruction.flow != expected || !instruction.target ||
           !instruction.operands.empty()) {
-        return Result<std::string>::failure(irError(
+        return Result<EmittedIr>::failure(irError(
             DiagnosticCode::IrInvalidInstruction, address,
             "invalid direct control-flow instruction"));
       }
@@ -7220,13 +7235,13 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
                                     : FlowKind::IndirectBranch;
       if (instruction.flow != expected || instruction.target ||
           !operandsMatch(instruction)) {
-        return Result<std::string>::failure(irError(
+        return Result<EmittedIr>::failure(irError(
             DiagnosticCode::IrInvalidInstruction, address,
             "invalid indirect control-flow instruction"));
       }
     } else if (instruction.flow != FlowKind::Fallthrough || instruction.target ||
                !operandsMatch(instruction)) {
-      return Result<std::string>::failure(irError(
+      return Result<EmittedIr>::failure(irError(
           DiagnosticCode::IrInvalidInstruction, address,
           "instruction operands or flow are invalid"));
     }
@@ -7364,7 +7379,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
         if (profiled && observed != options.dispatch_targets.end()) {
           for (Va destination : observed->second) {
             if (destination != next && destination != *instruction.target) {
-              return Result<std::string>::failure(irError(
+              return Result<EmittedIr>::failure(irError(
                   DiagnosticCode::IrInvalidInstruction, address,
                   "conditional profile target is neither the branch target nor fallthrough"));
             }
@@ -7455,7 +7470,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
         lifter.clearMemoryFacts();
         node.target = lifter.indirectTarget(instruction);
         if (node.target == nullptr) {
-          return Result<std::string>::failure(irError(
+          return Result<EmittedIr>::failure(irError(
               DiagnosticCode::IrUnresolvedIndirectTarget, address,
               "indirect target operand has no readable value"));
         }
@@ -7473,7 +7488,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
         node.instruction = std::move(instruction);
         const auto bounded = profiled ? std::nullopt : finiteValues(node.target);
         if (bounded && bounded->empty()) {
-          return Result<std::string>::failure(irError(
+          return Result<EmittedIr>::failure(irError(
               DiagnosticCode::IrUnresolvedIndirectTarget, address,
               "indirect target value set is empty or wider than a virtual address"));
         }
@@ -7494,7 +7509,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
           lifter.unreachable();
           for (const llvm::APInt& value : *bounded) {
             if (value.getBitWidth() > 64) {
-              return Result<std::string>::failure(irError(
+              return Result<EmittedIr>::failure(irError(
                   DiagnosticCode::IrUnresolvedIndirectTarget, address,
                   "indirect target value set is wider than a virtual address"));
             }
@@ -7846,7 +7861,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
           indirect_candidates.emplace_back(value.getZExtValue());
         }
         if (indirect_candidates.empty()) {
-          return Result<std::string>::failure(irError(
+          return Result<EmittedIr>::failure(irError(
               DiagnosticCode::IrUnresolvedIndirectTarget, address,
               "indirect target value set is empty or wider than a virtual address"));
         }
@@ -7863,7 +7878,7 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
         indirect_candidates = lifter.advisoryTargets(target_expression, image);
         advisory_candidates = true;
       } else {
-        return Result<std::string>::failure(irError(
+        return Result<EmittedIr>::failure(irError(
             DiagnosticCode::IrUnresolvedIndirectTarget, address,
             "indirect target operand has no readable value"));
       }
@@ -7989,58 +8004,45 @@ Result<std::string> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits 
     }
   }
   if (context_limit) {
-    return Result<std::string>::failure(std::move(*context_limit));
+    return Result<EmittedIr>::failure(std::move(*context_limit));
   }
   if (!has_return) {
-    return Result<std::string>::failure(irError(
+    return Result<EmittedIr>::failure(irError(
         DiagnosticCode::IrMissingReturn, entry,
         "reachable symbolic paths contain no top-level RET, interrupt, or privilege exit"));
   }
   lifter.publishLiveState();
-
-  std::string verification_message;
-  llvm::raw_string_ostream verification_stream(verification_message);
-  if (llvm::verifyModule(module, &verification_stream)) {
-    verification_stream.flush();
-    return Result<std::string>::failure(irError(
-        DiagnosticCode::IrVerificationFailed, entry,
-        "LLVM verifier rejected emitted module: " + verification_message));
-  }
-  std::string ir;
-  llvm::raw_string_ostream output(ir);
-  module.print(output, nullptr);
-  output.flush();
-  return Result<std::string>::success(std::move(ir));
+  return finishEmission(std::move(emitted), entry);
 }
 
 } // namespace
 
-Result<std::string> IrEmitter::emitPaths(const PeImage& image, Va entry,
-                                       LiftLimits limits, const LiftOptions& options,
-                                       bool allow_runtime_joins) const {
+Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
+                                     LiftLimits limits, const LiftOptions& options,
+                                     bool allow_runtime_joins) const {
   if (!options.dispatch_targets.empty()) {
     if (options.recover_dispatch) {
-      return Result<std::string>::failure(irError(
+      return Result<EmittedIr>::failure(irError(
           DiagnosticCode::IrInvalidInstruction, entry,
           "dispatch profiles and heuristic dispatch recovery are separate modes"));
     }
     for (const auto& [source, targets] : options.dispatch_targets) {
       if (targets.empty()) {
-        return Result<std::string>::failure(irError(
+        return Result<EmittedIr>::failure(irError(
             DiagnosticCode::IrInvalidInstruction, source,
             "a dispatch profile source must have at least one target"));
       }
       if (auto checked = image.readCodeVa(source, 1); !checked) {
-        return Result<std::string>::failure(std::move(checked).error());
+        return Result<EmittedIr>::failure(std::move(checked).error());
       }
       for (Va target : targets) {
         if (auto checked = image.readCodeVa(target, 1); !checked) {
-          return Result<std::string>::failure(std::move(checked).error());
+          return Result<EmittedIr>::failure(std::move(checked).error());
         }
       }
     }
   }
-  const auto exhausted = [](const Result<std::string>& result) {
+  const auto exhausted = [](const Result<EmittedIr>& result) {
     return !result && (result.error().code == DiagnosticCode::LiftInstructionLimitExceeded ||
                        result.error().code == DiagnosticCode::LiftByteLimitExceeded);
   };
@@ -8363,24 +8365,10 @@ bool rebaseHostAddresses(llvm::Function& function) {
   return changed;
 }
 
-} // namespace
-
-Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const {
-  llvm::LLVMContext context;
-  llvm::SMDiagnostic parse_error;
-  auto module = llvm::parseAssemblyString(llvm::StringRef(raw_ir.data(), raw_ir.size()),
-                                          parse_error, context);
-  if (!module) {
-    std::string message;
-    llvm::raw_string_ostream stream(message);
-    parse_error.print("mergen_v2", stream);
-    stream.flush();
-    return Result<OptimizedIr>::failure(irError(
-        DiagnosticCode::IrVerificationFailed, entry, "unable to parse emitted IR: " + message));
-  }
+Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry) {
   RecoveryReport recovery;
   recovery.entry = entry;
-  if (!readReportMetadata(*module, recovery) || !collectGuestBlocks(*module, recovery, false)) {
+  if (!readReportMetadata(module, recovery) || !collectGuestBlocks(module, recovery, false)) {
     return Result<OptimizedIr>::failure(irError(
         DiagnosticCode::IrVerificationFailed, entry, "invalid emitted recovery metadata"));
   }
@@ -8398,7 +8386,7 @@ Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const
                                     cgscc_analyses, module_analyses);
   const auto recover = [&module](bool simplify_mba) {
     bool changed = false;
-    for (llvm::Function& function : *module) {
+    for (llvm::Function& function : module) {
       if (simplify_mba) {
         changed |= simplifyMbaExpressions(function);
       }
@@ -8407,7 +8395,7 @@ Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const
     return changed;
   };
   const auto scalar_cleanup = [&module, &module_analyses](bool forward_memory) {
-    module_analyses.invalidate(*module, llvm::PreservedAnalyses::none());
+    module_analyses.invalidate(module, llvm::PreservedAnalyses::none());
     llvm::FunctionPassManager cleanup;
     if (forward_memory) {
       cleanup.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
@@ -8422,11 +8410,11 @@ Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const
     cleanup.addPass(llvm::SimplifyCFGPass());
     llvm::ModulePassManager cleanup_pipeline;
     cleanup_pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(cleanup)));
-    cleanup_pipeline.run(*module, module_analyses);
+    cleanup_pipeline.run(module, module_analyses);
   };
   const auto rebase = [&module]() {
     bool changed = false;
-    for (llvm::Function& function : *module) {
+    for (llvm::Function& function : module) {
       changed |= rebaseHostAddresses(function);
     }
     return changed;
@@ -8441,9 +8429,9 @@ Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const
     scalar_cleanup(true);
   }
   recover(false);
-  module_analyses.invalidate(*module, llvm::PreservedAnalyses::none());
+  module_analyses.invalidate(module, llvm::PreservedAnalyses::none());
   auto pipeline = pass_builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
-  pipeline.run(*module, module_analyses);
+  pipeline.run(module, module_analyses);
   // O2 can expose new address sums and constant-state edges; cleanup can also
   // merge a forwarding block into a dispatcher header. Retry a bounded number
   // of rounds, forwarding memory again only after a rebasing change.
@@ -8459,21 +8447,43 @@ Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const
 
   std::string verification_message;
   llvm::raw_string_ostream verification_stream(verification_message);
-  if (llvm::verifyModule(*module, &verification_stream)) {
+  if (llvm::verifyModule(module, &verification_stream)) {
     verification_stream.flush();
     return Result<OptimizedIr>::failure(irError(
         DiagnosticCode::IrVerificationFailed, entry,
         "LLVM verifier rejected optimized module: " + verification_message));
   }
-  if (!collectGuestBlocks(*module, recovery, true)) {
+  if (!collectGuestBlocks(module, recovery, true)) {
     return Result<OptimizedIr>::failure(irError(
         DiagnosticCode::IrVerificationFailed, entry, "invalid optimized guest metadata"));
   }
   std::string optimized;
   llvm::raw_string_ostream output(optimized);
-  module->print(output, nullptr);
+  module.print(output, nullptr);
   output.flush();
   return Result<OptimizedIr>::success(OptimizedIr{std::move(optimized), std::move(recovery)});
+}
+
+} // namespace
+
+Result<OptimizedIr> IrEmitter::optimize(EmittedIr emitted, Va entry) const {
+  return optimizeModule(*emitted.module, entry);
+}
+
+Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic parse_error;
+  auto module = llvm::parseAssemblyString(llvm::StringRef(raw_ir.data(), raw_ir.size()),
+                                          parse_error, context);
+  if (!module) {
+    std::string message;
+    llvm::raw_string_ostream stream(message);
+    parse_error.print("mergen_v2", stream);
+    stream.flush();
+    return Result<OptimizedIr>::failure(irError(
+        DiagnosticCode::IrVerificationFailed, entry, "unable to parse emitted IR: " + message));
+  }
+  return optimizeModule(*module, entry);
 }
 
 } // namespace mergen::v2
