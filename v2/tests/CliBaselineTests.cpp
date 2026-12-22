@@ -1,13 +1,16 @@
 // Baseline for the mergen_v2 command line as an automated caller sees it.
 //
 //   mergen_v2_cli_baseline_tests <mergen_v2 executable> [--bench]
+//   mergen_v2_cli_baseline_tests <mergen_v2 executable> --compare-v1 <v1 lifter>
 //
 // The default run checks the --json / --output-dir contract against the real
 // executable, then executes both published IR files of each synthetic case and
 // compares the guest state with values computed here. The expected values
 // never come from the lifter: not from v1, IR text, or the other IR variant.
 // --bench times those same lifts after verifying them; it reports numbers and
-// asserts no threshold.
+// asserts no threshold. --compare-v1 gives the original lifter the same PE,
+// entry, inputs and expected results, and reports both engines side by side;
+// only a v2 failure fails that run.
 
 #include "mergen/v2/CpuStateAbi.hpp"
 
@@ -17,7 +20,11 @@
 
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Config/llvm-config.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/Support/Error.h>
+#include <llvm/Support/FileSystem.h>
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/Process.h>
 #include <llvm/Support/Program.h>
@@ -140,7 +147,14 @@ struct Harness {
   }
 
   CliRun run(const std::vector<std::string>& arguments) {
-    const std::string program = utf8(executable);
+    return launch(executable, arguments, true);
+  }
+
+  // `must_complete` makes a launch error, crash, or timeout fail the run; the
+  // caller reports it instead when the program is not the one under test.
+  CliRun launch(const fs::path& program_path, const std::vector<std::string>& arguments,
+                bool must_complete) {
+    const std::string program = utf8(program_path);
     const std::string out_path = utf8(workspace / "stdout.txt");
     const std::string err_path = utf8(workspace / "stderr.txt");
     std::vector<llvm::StringRef> argv{program};
@@ -160,6 +174,9 @@ struct Harness {
     result.elapsed_us =
         std::chrono::duration_cast<std::chrono::microseconds>(stop - start).count();
     result.completed = !launch_failed && code >= 0;
+    if (!result.completed && !must_complete) {
+      return result;
+    }
     if (!result.completed) {
       processes_ok = false;
       std::string command;
@@ -671,13 +688,33 @@ struct Input {
 
 struct Outcome {
   std::uint64_t rax = 0;
-  std::map<std::uint64_t, std::uint8_t> memory;
+  // Bytes the function stores, keyed by offset from the entry RSP.
+  std::map<std::int64_t, std::uint8_t> memory;
 };
 
-void store(Outcome& outcome, std::uint64_t address, std::uint64_t value, unsigned size) {
+void store(Outcome& outcome, std::int64_t offset, std::uint64_t value, unsigned size) {
   for (unsigned index = 0; index < size; ++index) {
-    outcome.memory[address + index] = static_cast<std::uint8_t>(value >> (index * 8));
+    outcome.memory[offset + index] = static_cast<std::uint8_t>(value >> (index * 8));
   }
+}
+
+// Option sets every case is lifted and executed under.
+struct Config {
+  const char* name;
+  std::vector<std::string> options;
+  bool flat;     // Guest addresses are host addresses; no memory callback runs.
+  bool rip_live; // RIP is written back at exit; otherwise it keeps its entry value.
+};
+
+const std::vector<Config>& configs() {
+  static const std::vector<Config> all{
+      {"default", {}, false, true},
+      {"static_flat", {"--static", "--flat"}, true, true},
+      // The original lifter's assumptions: static image, flat private memory,
+      // and only RAX observed. Used for the --compare-v1 report.
+      {"static_flat_rax", {"--static", "--flat", "--live-out=rax"}, true, false},
+  };
+  return all;
 }
 
 struct SemanticCase {
@@ -712,8 +749,8 @@ const std::vector<SemanticCase>& semanticCases() {
          const auto high = static_cast<std::uint32_t>(input.rdx);
          Outcome expected;
          expected.rax = static_cast<std::uint32_t>((low >> 16) | (high << 16));
-         store(expected, kEntryRsp - 8, low, 4);
-         store(expected, kEntryRsp - 4, high, 4);
+         store(expected, -8, low, 4);
+         store(expected, -4, high, 4);
          return expected;
        }},
       // mov [rsp-8],rcx; mov eax,[rsp-8]; ret
@@ -726,7 +763,7 @@ const std::vector<SemanticCase>& semanticCases() {
        [](const Input& input) {
          Outcome expected;
          expected.rax = input.rcx & 0xffffffffULL;
-         store(expected, kEntryRsp - 8, input.rcx, 8);
+         store(expected, -8, input.rcx, 8);
          return expected;
        }},
       // and ecx,7; xor eax,eax; test ecx,ecx; jz done;
@@ -747,77 +784,128 @@ const std::vector<SemanticCase>& semanticCases() {
 }
 
 std::string describe(std::uint32_t exit, std::uint64_t rip, std::uint64_t rsp,
-                     std::uint64_t rax, const std::map<std::uint64_t, std::uint8_t>& memory) {
+                     std::uint64_t rax, const std::map<std::int64_t, std::uint8_t>& memory) {
   std::string description = "exit=" + std::to_string(exit) + " rip=" + hex(rip) +
                             " rsp=" + hex(rsp) + " rax=" + hex(rax) + " memory={";
-  for (const auto& [address, byte] : memory) {
-    description += hex(address) + ":" + hex(byte) + " ";
+  for (const auto& [offset, byte] : memory) {
+    description += "rsp" + std::string(offset < 0 ? "" : "+") + std::to_string(offset) + ":" +
+                   hex(byte) + " ";
   }
   return description + "}";
 }
 
+constexpr std::size_t kFlatStackBytes = 1024;
+constexpr std::size_t kFlatStackTop = 768;
+
 // Runs every input through one published IR file with fresh guest state.
-bool executeVariant(const SemanticCase& test, std::string_view variant, const fs::path& ir) {
+bool executeVariant(const SemanticCase& test, const Config& config, std::string_view variant,
+                    const fs::path& ir) {
+  const std::string label = "case=" + std::string(test.name) + " options=" + config.name +
+                            " variant=" + std::string(variant);
   auto compiled = compile(readText(ir));
   if (!compiled) {
-    return expect(false, std::string(test.name) + " " + std::string(variant) +
-                             ": published IR does not compile: " + utf8(ir));
+    return expect(false, label + ": published IR does not compile: " + utf8(ir));
   }
   const std::uint64_t ret_va = kEntryVa + test.code.size() - 1;
   bool ok = true;
   for (const Input& input : test.inputs) {
+    // Flat memory dereferences guest addresses, so RSP is a real host stack.
+    alignas(16) std::array<std::uint8_t, kFlatStackBytes> stack{};
+    const std::uint64_t entry_rsp =
+        config.flat ? reinterpret_cast<std::uintptr_t>(stack.data() + kFlatStackTop)
+                    : kEntryRsp;
     Memory backing;
     GuestMemoryV1 memory{&backing, &readMemory, &writeMemory};
     GuestCpuStateV1 state{};
     state.gpr[1] = input.rcx;
     state.gpr[2] = input.rdx;
-    state.gpr[4] = kEntryRsp;
+    state.gpr[4] = entry_rsp;
     state.rflags = 2;
     state.mxcsr = 0x1f80;
     const std::uint32_t exit = compiled->function(&state, &memory);
 
     const Outcome expected = test.reference(input);
+    // What the run stored, as offsets from the entry RSP. Callback memory
+    // records the exact touched set; a flat stack shows its non-zero bytes
+    // and is compared as a whole image, so a stray write cannot hide.
+    std::map<std::int64_t, std::uint8_t> stored;
+    bool memory_matches = false;
+    if (config.flat) {
+      std::array<std::uint8_t, kFlatStackBytes> image{};
+      for (const auto& [offset, byte] : expected.memory) {
+        image[static_cast<std::size_t>(static_cast<std::int64_t>(kFlatStackTop) + offset)] =
+            byte;
+      }
+      for (std::size_t index = 0; index < stack.size(); ++index) {
+        if (stack[index] != 0) {
+          stored[static_cast<std::int64_t>(index) - static_cast<std::int64_t>(kFlatStackTop)] =
+              stack[index];
+        }
+      }
+      memory_matches = stack == image && backing.reads == 0 && backing.writes == 0;
+    } else {
+      for (const auto& [address, byte] : backing.bytes) {
+        stored[static_cast<std::int64_t>(address - kEntryRsp)] = byte;
+      }
+      memory_matches = stored == expected.memory;
+    }
+    const std::uint64_t expected_rip = config.rip_live ? ret_va : 0;
     const bool matches = exit == static_cast<std::uint32_t>(LiftExitCode::ReturnPending) &&
-                         state.rip == ret_va && state.gpr[4] == kEntryRsp &&
-                         state.gpr[0] == expected.rax && backing.bytes == expected.memory;
+                         state.rip == expected_rip && state.gpr[4] == entry_rsp &&
+                         state.gpr[0] == expected.rax && memory_matches;
     ok &= expect(matches,
-                 "case=" + std::string(test.name) + " variant=" + std::string(variant) +
-                     " input={rcx=" + hex(input.rcx) + " rdx=" + hex(input.rdx) +
+                 label + " input={rcx=" + hex(input.rcx) + " rdx=" + hex(input.rdx) +
                      "}\n  expected " +
-                     describe(1, ret_va, kEntryRsp, expected.rax, expected.memory) +
+                     describe(1, expected_rip, entry_rsp, expected.rax, expected.memory) +
                      "\n  actual   " +
-                     describe(exit, state.rip, state.gpr[4], state.gpr[0], backing.bytes));
+                     describe(exit, state.rip, state.gpr[4], state.gpr[0], stored) +
+                     (config.flat ? " memory_callbacks=" +
+                                        std::to_string(backing.reads + backing.writes)
+                                  : std::string()));
   }
   return ok;
 }
 
-// Lifts one case with default options into a directory nothing else used.
-std::optional<Lifted> liftCase(Harness& harness, const SemanticCase& test, CliRun& run) {
-  const fs::path directory = harness.fresh(test.name);
+// Lifts one case under one option set into a directory nothing else used.
+std::optional<Lifted> liftCase(Harness& harness, const SemanticCase& test,
+                               const Config& config, CliRun& run) {
+  const fs::path directory = harness.fresh(std::string(test.name) + " " + config.name);
   const fs::path input = harness.workspace / (std::string(test.name) + ".pe");
   if (!fs::exists(input) &&
       !expect(writeBinary(input, makePe(test.code)),
               std::string(test.name) + ": fixture is written")) {
     return std::nullopt;
   }
-  run = harness.run({"--json", "--output-dir=" + utf8(directory), utf8(input), kEntry});
-  return expectLifted(run, directory, test.name);
+  std::vector<std::string> arguments{"--json"};
+  arguments.insert(arguments.end(), config.options.begin(), config.options.end());
+  arguments.insert(arguments.end(), {"--output-dir=" + utf8(directory), utf8(input), kEntry});
+  run = harness.run(arguments);
+  return expectLifted(run, directory, std::string(test.name) + " " + config.name);
 }
 
-bool executePublishedIr(const SemanticCase& test, const Lifted& lifted) {
-  bool ok = executeVariant(test, "raw_ir", lifted.artifacts[0]);
-  ok &= executeVariant(test, "optimized_ir", lifted.artifacts[1]);
+bool executePublishedIr(const SemanticCase& test, const Config& config, const Lifted& lifted) {
+  bool ok = executeVariant(test, config, "raw_ir", lifted.artifacts[0]);
+  ok &= executeVariant(test, config, "optimized_ir", lifted.artifacts[1]);
   return ok;
 }
 
 bool testPublishedIrBehavior(Harness& harness) {
   bool ok = true;
   for (const SemanticCase& test : semanticCases()) {
-    CliRun run;
-    const auto lifted = liftCase(harness, test, run);
-    ok &= expect(lifted.has_value(), std::string(test.name) + ": lifts");
-    if (lifted) {
-      ok &= executePublishedIr(test, *lifted);
+    for (const Config& config : configs()) {
+      const std::string label = std::string(test.name) + " " + config.name;
+      CliRun run;
+      const auto lifted = liftCase(harness, test, config, run);
+      if (!expect(lifted.has_value(), label + ": lifts")) {
+        ok = false;
+        continue;
+      }
+      const llvm::json::Object& options = *lifted->response.getObject("options");
+      ok &= expect(text(options, "mode") == (config.flat ? "static" : "guarded") &&
+                       text(options, "memory") == (config.flat ? "flat" : "callback") &&
+                       texts(options, "live_out").size() == (config.rip_live ? 20u : 1u),
+                   label + ": the option set took effect: " + compact(options));
+      ok &= executePublishedIr(test, config, *lifted);
     }
   }
   return ok;
@@ -834,10 +922,14 @@ Spread spread(std::vector<std::int64_t> samples) {
   return {samples[samples.size() / 2], samples.front(), samples.back()};
 }
 
-// Timing never decides pass or fail. A sample counts only if it is the same
-// lift as the verified warmup: same effective options, same artifact bytes.
-bool runBench(Harness& harness) {
-  constexpr std::size_t kSamples = 7;
+std::ostream& operator<<(std::ostream& output, const Spread& value) {
+  return output << "median=" << value.median << " min=" << value.minimum
+                << " max=" << value.maximum;
+}
+
+constexpr std::size_t kSamples = 7;
+
+void printEnvironment() {
 #if defined(__clang__)
   const std::string compiler = "clang " __clang_version__;
 #elif defined(_MSC_VER)
@@ -850,67 +942,359 @@ bool runBench(Harness& harness) {
 #else
   const char* assertions = "assertions";
 #endif
-  std::cout << "bench toolchain: " << compiler << ", LLVM " << LLVM_VERSION_STRING << ", "
+  std::cout << "toolchain: " << compiler << ", LLVM " << LLVM_VERSION_STRING << ", "
             << assertions << '\n'
-            << "bench host: " << llvm::sys::getHostCPUName().str() << ", "
+            << "host: " << llvm::sys::getHostCPUName().str() << ", "
             << llvm::sys::getProcessTriple() << ", "
-            << std::thread::hardware_concurrency() << " hardware threads\n"
-            << "bench method: 1 verified warmup, then " << kSamples
+            << std::thread::hardware_concurrency() << " hardware threads\n";
+}
+
+struct V2Measure {
+  Spread engine;  // The CLI's lift_us.
+  Spread total;   // Parent wall time of the whole process.
+  Spread outside; // Per sample: total minus engine.
+  std::array<std::size_t, 4> artifact_bytes{};
+  std::int64_t mapped_instructions = 0;
+  std::string options;
+  std::string limits;
+};
+
+// One correctness-checked warmup, then kSamples lifts into fresh directories.
+// Timing never decides pass or fail, and a sample counts only if it is the
+// same lift as the verified warmup: same effective options, same bytes.
+std::optional<V2Measure> measureV2(Harness& harness, const SemanticCase& test,
+                                   const Config& config) {
+  CliRun run;
+  const auto warmup = liftCase(harness, test, config, run);
+  if (!warmup || !executePublishedIr(test, config, *warmup)) {
+    expect(false, std::string(test.name) + " " + config.name +
+                      ": warmup is not a verified lift; not timed");
+    return std::nullopt;
+  }
+  std::array<std::string, 4> warm_bytes;
+  V2Measure measure;
+  for (std::size_t index = 0; index < warm_bytes.size(); ++index) {
+    warm_bytes[index] = readText(warmup->artifacts[index]);
+    measure.artifact_bytes[index] = warm_bytes[index].size();
+  }
+
+  std::vector<std::int64_t> lift_us;
+  std::vector<std::int64_t> total_us;
+  std::vector<std::int64_t> outside_us;
+  for (std::size_t sample = 0; sample < kSamples; ++sample) {
+    const auto lifted = liftCase(harness, test, config, run);
+    bool same = lifted.has_value();
+    if (same) {
+      same = *lifted->response.getObject("options") ==
+                 *warmup->response.getObject("options") &&
+             *lifted->response.getObject("limits") == *warmup->response.getObject("limits");
+      for (std::size_t index = 0; same && index < warm_bytes.size(); ++index) {
+        same = readText(lifted->artifacts[index]) == warm_bytes[index];
+      }
+    }
+    if (!expect(same, std::string(test.name) + ": sample " + std::to_string(sample) +
+                          " differs from the verified warmup; withheld")) {
+      continue;
+    }
+    lift_us.push_back(*lifted->response.getInteger("lift_us"));
+    total_us.push_back(run.elapsed_us);
+    outside_us.push_back(total_us.back() - lift_us.back());
+  }
+  if (lift_us.size() != kSamples) {
+    return std::nullopt;
+  }
+  measure.engine = spread(lift_us);
+  measure.total = spread(total_us);
+  measure.outside = spread(outside_us);
+  measure.mapped_instructions = *warmup->response.getInteger("mapped_instructions");
+  measure.options = compact(*warmup->response.getObject("options"));
+  measure.limits = compact(*warmup->response.getObject("limits"));
+  return measure;
+}
+
+bool runBench(Harness& harness) {
+  printEnvironment();
+  std::cout << "bench method: 1 verified warmup, then " << kSamples
             << " sequential lifts per case into fresh directories; "
                "lift_us = engine (CLI steady_clock around the lift), "
                "total_us = parent wall time of the whole process\n";
 
   bool ok = true;
+  // A request rejected before any work: what process creation, static
+  // initialization and exit cost with no input read, lift, or publication.
+  std::vector<std::int64_t> floor_us;
+  for (std::size_t sample = 0; sample <= kSamples; ++sample) {
+    const CliRun rejected = harness.run({"--json"});
+    if (!expectError(rejected, "cli", "cli.invalid_arguments", "0x0", "bench floor")) {
+      ok = false;
+    } else if (sample != 0) { // The first run is the warmup.
+      floor_us.push_back(rejected.elapsed_us);
+    }
+  }
+  if (floor_us.size() == kSamples) {
+    std::cout << "bench floor (rejected request, no lift): total_us " << spread(floor_us)
+              << '\n';
+  }
+
   for (const SemanticCase& test : semanticCases()) {
-    CliRun run;
-    const auto warmup = liftCase(harness, test, run);
-    if (!warmup || !executePublishedIr(test, *warmup)) {
-      ok = expect(false, std::string(test.name) + ": warmup is not a verified lift; not timed");
+    const auto measure = measureV2(harness, test, configs().front());
+    if (!measure) {
+      ok = false;
       continue;
     }
-    std::array<std::string, 4> warm_bytes;
-    for (std::size_t index = 0; index < warm_bytes.size(); ++index) {
-      warm_bytes[index] = readText(warmup->artifacts[index]);
+    std::cout << "bench case=" << test.name << " options=" << measure->options
+              << " limits=" << measure->limits << '\n'
+              << "  code_bytes=" << test.code.size()
+              << " mapped_instructions=" << measure->mapped_instructions
+              << " raw_ir_bytes=" << measure->artifact_bytes[0]
+              << " optimized_ir_bytes=" << measure->artifact_bytes[1]
+              << " recovery_bytes=" << measure->artifact_bytes[3] << '\n'
+              << "  lift_us  " << measure->engine << '\n'
+              << "  total_us " << measure->total << '\n'
+              << "  outside_engine_us " << measure->outside << '\n';
+  }
+  return ok;
+}
+
+// v1 addresses guest memory as offsets from its `memory` argument and places
+// its stack below a fixed constant; this zeroed range covers that stack.
+constexpr std::size_t kV1MemoryBytes = 0x200000;
+
+// Child-process mode: executes one v1 IR file for (rcx, rdx, r8, r9) groups
+// and prints each returned value. v1's `main` takes every register by value;
+// the wrapper binds the four Win64 argument registers and `memory` by
+// argument name and zeroes the rest, so it survives v1's dead-argument
+// elimination. Running in a child contains a wild memory access or an
+// endless loop in that IR.
+int runV1Ir(int argc, char** argv) {
+  auto context = std::make_unique<llvm::LLVMContext>();
+  llvm::SMDiagnostic error;
+  auto module = llvm::parseAssemblyString(readText(fromUtf8(argv[2])), error, *context);
+  if (module == nullptr) {
+    std::cerr << "IR does not parse: " << error.getMessage().str() << '\n';
+    return 3;
+  }
+  llvm::Function* lifted = module->getFunction("main");
+  llvm::Type* i64 = llvm::Type::getInt64Ty(*context);
+  llvm::Type* pointer = llvm::PointerType::getUnqual(*context);
+  if (lifted == nullptr || lifted->isDeclaration() || lifted->getReturnType() != i64) {
+    std::cerr << "no `i64 main(...)` definition\n";
+    return 3;
+  }
+  llvm::Function* entry = llvm::Function::Create(
+      llvm::FunctionType::get(i64, {i64, i64, i64, i64, pointer}, false),
+      llvm::Function::ExternalLinkage, "mergen_compare_entry", module.get());
+  llvm::IRBuilder<> builder(llvm::BasicBlock::Create(*context, "entry", entry));
+  std::vector<llvm::Value*> arguments;
+  constexpr std::array<std::string_view, 4> registers{"RCX", "RDX", "R8", "R9"};
+  for (llvm::Argument& argument : lifted->args()) {
+    const auto reg = std::find(registers.begin(), registers.end(), argument.getName().str());
+    if (reg != registers.end() && argument.getType() == i64) {
+      arguments.push_back(entry->getArg(static_cast<unsigned>(reg - registers.begin())));
+    } else if (argument.getName() == "memory" && argument.getType() == pointer) {
+      arguments.push_back(entry->getArg(4));
+    } else {
+      arguments.push_back(llvm::Constant::getNullValue(argument.getType()));
+    }
+  }
+  builder.CreateRet(builder.CreateCall(lifted, arguments));
+
+  auto jit = llvm::orc::LLJITBuilder().create();
+  if (!jit) {
+    std::cerr << "JIT creation: " << llvm::toString(jit.takeError()) << '\n';
+    return 3;
+  }
+  if (auto added = (*jit)->addIRModule(
+          llvm::orc::ThreadSafeModule(std::move(module), std::move(context)))) {
+    std::cerr << "JIT module: " << llvm::toString(std::move(added)) << '\n';
+    return 3;
+  }
+  auto symbol = (*jit)->lookup("mergen_compare_entry");
+  if (!symbol) {
+    std::cerr << "JIT lookup: " << llvm::toString(symbol.takeError()) << '\n';
+    return 3;
+  }
+  const auto function = symbol->toPtr<std::uint64_t (*)(
+      std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint8_t*)>();
+  for (int index = 3; index + 3 < argc; index += 4) {
+    std::vector<std::uint8_t> memory(kV1MemoryBytes);
+    std::cout << hex(function(std::stoull(argv[index], nullptr, 0),
+                              std::stoull(argv[index + 1], nullptr, 0),
+                              std::stoull(argv[index + 2], nullptr, 0),
+                              std::stoull(argv[index + 3], nullptr, 0), memory.data()))
+              << std::endl;
+  }
+  return 0;
+}
+
+// The same inputs and expected RAX as the v2 checks. v1 has no exit code,
+// RIP or observable stack in its ABI, so the returned value is all there is.
+std::string v1Verdict(Harness& harness, const fs::path& self, const SemanticCase& test,
+                      const fs::path& ir) {
+  if (!fs::exists(ir)) {
+    return "no_file";
+  }
+  std::vector<std::string> arguments{"--run-v1-ir", utf8(ir)};
+  for (const Input& input : test.inputs) {
+    arguments.insert(arguments.end(), {hex(input.rcx), hex(input.rdx), "0", "0"});
+  }
+  const CliRun run = harness.launch(self, arguments, false);
+  if (!run.completed) {
+    return "crashed_or_timed_out";
+  }
+  if (run.exit_code != 0) {
+    return "not_executable(" + run.err.substr(0, run.err.find_first_of("\r\n")) + ")";
+  }
+  std::istringstream lines(run.out);
+  std::string line;
+  std::size_t wrong = 0;
+  std::string first;
+  for (const Input& input : test.inputs) {
+    std::getline(lines, line);
+    line.erase(std::remove(line.begin(), line.end(), '\r'), line.end());
+    const std::string expected = hex(test.reference(input).rax);
+    if (line != expected) {
+      if (wrong++ == 0) {
+        first = "rcx=" + hex(input.rcx) + ",rdx=" + hex(input.rdx) + ":expected=" + expected +
+                ",actual=" + (line.empty() ? std::string("<none>") : line);
+      }
+    }
+  }
+  return wrong == 0 ? std::string("pass")
+                    : "FAIL(" + std::to_string(wrong) + "/" +
+                          std::to_string(test.inputs.size()) + ";" + first + ")";
+}
+
+struct V1Lift {
+  CliRun run;
+  fs::path directory;
+};
+
+// v1 writes its three output files into the working directory.
+V1Lift liftV1(Harness& harness, const fs::path& v1, const SemanticCase& test) {
+  V1Lift lift;
+  lift.directory = harness.fresh(std::string("v1 ") + test.name);
+  fs::create_directories(lift.directory);
+  writeBinary(lift.directory / "input.pe", makePe(test.code));
+  const ScopedCurrentPath scope(lift.directory);
+  lift.run = harness.launch(v1, {"input.pe", kEntry}, false);
+  return lift;
+}
+
+struct V1Diagnostics {
+  // v1's own profile: lift + optimization, the closest match to lift_us.
+  std::optional<std::int64_t> engine_us;
+  std::string first_error;
+};
+
+V1Diagnostics readV1Diagnostics(const fs::path& directory) {
+  V1Diagnostics result;
+  auto parsed = llvm::json::parse(readText(directory / "output_diagnostics.json"));
+  if (!parsed) {
+    llvm::consumeError(parsed.takeError());
+    return result;
+  }
+  const llvm::json::Object* object = parsed->getAsObject();
+  if (object == nullptr) {
+    return result;
+  }
+  if (const llvm::json::Object* profile = object->getObject("profile")) {
+    const auto lift = profile->getNumber("lift");
+    const auto optimization = profile->getNumber("optimization");
+    if (lift && optimization) {
+      result.engine_us = static_cast<std::int64_t>((*lift + *optimization) * 1000.0);
+    }
+  }
+  if (const llvm::json::Array* diagnostics = object->getArray("diagnostics")) {
+    for (const llvm::json::Value& value : *diagnostics) {
+      const llvm::json::Object* entry = value.getAsObject();
+      if (entry != nullptr && text(*entry, "severity") == "error") {
+        result.first_error = text(*entry, "message");
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+bool runCompare(Harness& harness, const fs::path& self, const fs::path& v1) {
+  printEnvironment();
+  std::cout << "compare v2=" << utf8(harness.executable) << '\n'
+            << "compare v1=" << utf8(v1) << '\n'
+            << "compare method: both engines get the same PE and entry; both IR files of "
+               "each are executed on the same inputs against the same expected RAX. v2 "
+               "runs under its default options and under static_flat_rax (--static --flat "
+               "--live-out=rax), the closest match to v1's assumptions, and is also "
+               "checked for exit code, RIP, RSP and stored bytes, which v1's ABI does not "
+               "expose. Timing: 1 warmup then "
+            << kSamples
+            << " sequential runs; total_us = parent wall time of the process; engine_us = "
+               "v2 lift_us, v1 self-reported profile lift+optimization\n";
+  bool ok = true;
+  for (const SemanticCase& test : semanticCases()) {
+    std::cout << "compare case=" << test.name << " code_bytes=" << test.code.size() << '\n';
+
+    for (const Config* config : {&configs().front(), &configs().back()}) {
+      const auto v2 = measureV2(harness, test, *config);
+      if (v2) {
+        std::cout << "  v2[" << config->name
+                  << "] lift=ok raw_ir=pass optimized_ir=pass raw_ir_bytes="
+                  << v2->artifact_bytes[0] << " optimized_ir_bytes=" << v2->artifact_bytes[1]
+                  << "\n     engine_us " << v2->engine << "\n     total_us  " << v2->total
+                  << '\n';
+      } else {
+        ok = false;
+        std::cout << "  v2[" << config->name << "] lift=FAILED (see FAIL lines)\n";
+      }
     }
 
-    std::vector<std::int64_t> lift_us;
-    std::vector<std::int64_t> total_us;
-    for (std::size_t sample = 0; sample < kSamples; ++sample) {
-      const auto lifted = liftCase(harness, test, run);
-      bool same = lifted.has_value();
-      if (same) {
-        same = *lifted->response.getObject("options") ==
-                   *warmup->response.getObject("options") &&
-               *lifted->response.getObject("limits") == *warmup->response.getObject("limits");
-        for (std::size_t index = 0; same && index < warm_bytes.size(); ++index) {
-          same = readText(lifted->artifacts[index]) == warm_bytes[index];
-        }
-      }
-      if (!expect(same, std::string(test.name) + ": sample " + std::to_string(sample) +
-                            " differs from the verified warmup; withheld")) {
-        ok = false;
-        continue;
-      }
-      lift_us.push_back(*lifted->response.getInteger("lift_us"));
-      total_us.push_back(run.elapsed_us);
-    }
-    if (lift_us.size() != kSamples) {
+    const V1Lift first = liftV1(harness, v1, test);
+    if (!first.run.completed) {
+      std::cout << "  v1 lift=CRASHED_OR_TIMED_OUT elapsed_us=" << first.run.elapsed_us << '\n';
       continue;
     }
-    const Spread engine = spread(lift_us);
-    const Spread total = spread(total_us);
-    std::cout << "bench case=" << test.name << " options="
-              << compact(*warmup->response.getObject("options")) << " limits="
-              << compact(*warmup->response.getObject("limits")) << '\n'
-              << "  code_bytes=" << test.code.size() << " mapped_instructions="
-              << *warmup->response.getInteger("mapped_instructions")
-              << " raw_ir_bytes=" << warm_bytes[0].size()
-              << " optimized_ir_bytes=" << warm_bytes[1].size()
-              << " recovery_bytes=" << warm_bytes[3].size() << '\n'
-              << "  lift_us  median=" << engine.median << " min=" << engine.minimum
-              << " max=" << engine.maximum << '\n'
-              << "  total_us median=" << total.median << " min=" << total.minimum
-              << " max=" << total.maximum << '\n';
+    const std::string raw = readText(first.directory / "output_no_opts.ll");
+    const std::string optimized = readText(first.directory / "output.ll");
+    const std::string raw_verdict =
+        v1Verdict(harness, self, test, first.directory / "output_no_opts.ll");
+    const std::string optimized_verdict =
+        v1Verdict(harness, self, test, first.directory / "output.ll");
+    if (first.run.exit_code != 0) {
+      // Not sampled further: a failed lift is not a timing of a lift.
+      std::cout << "  v1 lift=FAILED exit=" << first.run.exit_code << " error=\""
+                << readV1Diagnostics(first.directory).first_error
+                << "\" elapsed_us=" << first.run.elapsed_us << " (single run)\n"
+                << "     files left on disk by the failed lift: raw_ir=" << raw_verdict
+                << " optimized_ir=" << optimized_verdict << " raw_ir_bytes=" << raw.size()
+                << " optimized_ir_bytes=" << optimized.size() << '\n';
+      continue;
+    }
+
+    std::vector<std::int64_t> engine_us;
+    std::vector<std::int64_t> total_us;
+    std::size_t withheld = 0;
+    for (std::size_t sample = 0; sample < kSamples; ++sample) {
+      const V1Lift lift = liftV1(harness, v1, test);
+      const auto diagnostics = readV1Diagnostics(lift.directory);
+      if (!lift.run.completed || lift.run.exit_code != 0 || !diagnostics.engine_us ||
+          readText(lift.directory / "output_no_opts.ll") != raw ||
+          readText(lift.directory / "output.ll") != optimized) {
+        ++withheld;
+        continue;
+      }
+      engine_us.push_back(*diagnostics.engine_us);
+      total_us.push_back(lift.run.elapsed_us);
+    }
+    std::cout << "  v1 lift=ok raw_ir=" << raw_verdict << " optimized_ir=" << optimized_verdict
+              << " raw_ir_bytes=" << raw.size() << " optimized_ir_bytes=" << optimized.size()
+              << '\n';
+    if (withheld != 0 || engine_us.empty()) {
+      std::cout << "     " << withheld
+                << " sample(s) failed or differed from the first run; not timed\n";
+    } else {
+      std::cout << "     engine_us " << spread(engine_us) << "\n     total_us  "
+                << spread(total_us) << '\n';
+    }
   }
   return ok;
 }
@@ -918,13 +1302,19 @@ bool runBench(Harness& harness) {
 } // namespace
 
 int main(int argc, char** argv) {
-  const bool bench = argc == 3 && std::string_view(argv[2]) == "--bench";
-  if (argc != 2 && !bench) {
-    std::cerr << "FAIL: usage: mergen_v2_cli_baseline_tests <mergen_v2 executable> [--bench]\n";
-    return 1;
-  }
+  const std::string_view mode = argc >= 3 ? std::string_view(argv[2]) : std::string_view();
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
+  if (std::string_view(argc >= 2 ? argv[1] : "") == "--run-v1-ir" && argc >= 3) {
+    return runV1Ir(argc, argv);
+  }
+  const bool bench = argc == 3 && mode == "--bench";
+  const bool compare = argc == 4 && mode == "--compare-v1";
+  if (argc != 2 && !bench && !compare) {
+    std::cerr << "FAIL: usage: mergen_v2_cli_baseline_tests <mergen_v2 executable> "
+                 "[--bench | --compare-v1 <v1 lifter executable>]\n";
+    return 1;
+  }
 
   try {
     Harness harness;
@@ -942,6 +1332,10 @@ int main(int argc, char** argv) {
     bool ok = true;
     if (bench) {
       ok &= runBench(harness);
+    } else if (compare) {
+      static int anchor = 0;
+      ok &= runCompare(harness, fromUtf8(llvm::sys::fs::getMainExecutable(argv[0], &anchor)),
+                       fs::absolute(argv[3]));
     } else {
       ok &= testDefaultInvocation(harness);
       ok &= testCombinedOptions(harness);

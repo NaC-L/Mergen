@@ -128,6 +128,7 @@ set_tests_properties(cli PROPERTIES
 # the published IR against expected values computed by the test. It uses its
 # own scratch directory under the system temp path. Passing `--bench` after the
 # executable times the same lifts on demand; no CTest asserts on time.
+# `--compare-v1 <v1 lifter.exe>` runs the original lifter on the same cases.
 add_executable(mergen_v2_cli_baseline_tests tests/CliBaselineTests.cpp)
 target_link_libraries(mergen_v2_cli_baseline_tests PRIVATE
     mergen_v2_core ${mergen_v2_jit_libraries})
