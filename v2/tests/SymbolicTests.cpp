@@ -2606,6 +2606,129 @@ bool testMbaJitRules() {
   return true;
 }
 
+bool testMbaProofNearMisses() {
+  const std::string raw = R"(
+define internal i64 @wrong_coefficient(i64 %a, i64 %b) {
+  %both = and i64 %a, %b
+  %either = or i64 %a, %b
+  %scaled = mul i64 %both, 2
+  %r = sub i64 %either, %scaled
+  ret i64 %r
+}
+define internal i64 @wrong_product(i64 %a, i64 %b) {
+  %both = and i64 %b, %a
+  %either = or i64 %a, %b
+  %not.b = xor i64 %b, -1
+  %only.a = and i64 %not.b, %a
+  %p = mul i64 %either, %both
+  %q = mul i64 %both, %only.a
+  %r = add i64 %q, %p
+  ret i64 %r
+}
+define internal i1 @square_with_solution(i64 %a, i64 %b) {
+  %x = trunc i64 %a to i32
+  %y = trunc i64 %b to i32
+  %xx = mul i32 %x, %x
+  %yy = mul i32 %y, %y
+  %scaled = mul i32 %yy, 7
+  %rhs = add i32 %scaled, 1
+  %r = icmp eq i32 %xx, %rhs
+  ret i1 %r
+}
+define internal i64 @nonuniform_masks(i64 %a) {
+  %even = and i64 %a, 6148914691236517205
+  %odd = and i64 %a, -6148914691236517206
+  %r = sub i64 %even, %odd
+  ret i64 %r
+}
+define i32 @lifted(ptr %state, ptr %memory) {
+  %bp = getelementptr i64, ptr %state, i64 1
+  %cp = getelementptr i64, ptr %state, i64 2
+  %dp = getelementptr i64, ptr %state, i64 3
+  %a = load i64, ptr %state
+  %b = load i64, ptr %bp
+  %c = call i64 @wrong_coefficient(i64 %a, i64 %b)
+  %p = call i64 @wrong_product(i64 %a, i64 %b)
+  %eq = call i1 @square_with_solution(i64 %a, i64 %b)
+  %q = zext i1 %eq to i64
+  %m = call i64 @nonuniform_masks(i64 %a)
+  store i64 %c, ptr %state
+  store i64 %p, ptr %bp
+  store i64 %q, ptr %cp
+  store i64 %m, ptr %dp
+  ret i32 1
+}
+)";
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(raw, diagnostic, context);
+  if (!expect(static_cast<bool>(module), "MBA near-miss module parses")) {
+    return false;
+  }
+  const auto returned = [&](const char* name) {
+    auto* function = module->getFunction(name);
+    mergen::v2::simplifyMbaExpressions(*function);
+    return llvm::cast<llvm::ReturnInst>(function->back().getTerminator())->getReturnValue();
+  };
+  const auto* affine = module->getFunction("wrong_coefficient");
+  const auto* product = module->getFunction("wrong_product");
+  bool ok = expect(!mbaBinary(returned("wrong_coefficient"), llvm::Instruction::Xor,
+                              affine->getArg(0), affine->getArg(1)) &&
+                       !mbaBinary(returned("wrong_product"), llvm::Instruction::Mul,
+                                  product->getArg(0), product->getArg(1)) &&
+                       !llvm::isa<llvm::ConstantInt>(returned("square_with_solution")) &&
+                       !llvm::isa<llvm::ConstantInt>(returned("nonuniform_masks")),
+                   "near misses are not replaced by the claimed identities");
+
+  std::string optimized;
+  auto variants = compileDispatcherVariants(raw, optimized);
+  if (!variants) {
+    return false;
+  }
+  const auto run = [&](std::uint64_t a, std::uint64_t b) {
+    auto initial = runtimeLoopState(0, kStackBase);
+    initial.gpr[0] = a;
+    initial.gpr[1] = b;
+    const std::uint64_t x = static_cast<std::uint32_t>(a);
+    const std::uint64_t y = static_cast<std::uint32_t>(b);
+    const auto both = a & b;
+    auto expected = initial;
+    expected.gpr[0] = (a ^ b) - both;
+    expected.gpr[1] = both * ((a | b) + (a & ~b));
+    expected.gpr[2] = static_cast<std::uint32_t>(x * x - 7 * y * y) == 1;
+    expected.gpr[3] = (a & 0x5555555555555555ULL) - (a & 0xaaaaaaaaaaaaaaaaULL);
+    for (unsigned index = 0; index < variants->size(); ++index) {
+      auto actual = initial;
+      if ((*variants)[index].function(&actual, nullptr) != 1 ||
+          std::memcmp(&actual, &expected, sizeof(actual)) != 0) {
+        return expect(false, "MBA near miss differs from independent result at a=" +
+                                 std::to_string(a) + " b=" + std::to_string(b) +
+                                 " variant=" + std::to_string(index));
+      }
+    }
+    return true;
+  };
+  constexpr std::array<std::uint64_t, 10> boundaries{{
+      0, 1, 2, 7, 8, 0x7fffffff, 0x80000000, 0xffffffff, 0x8000000000000000ULL, ~0ULL}};
+  for (const auto a : boundaries) {
+    for (const auto b : boundaries) {
+      if (!run(a, b)) {
+        return false;
+      }
+    }
+  }
+  std::uint64_t seed = 0x9e3779b97f4a7c15ULL;
+  for (unsigned index = 0; index < 256; ++index) {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    if (!run(seed, std::rotl(seed, 29))) {
+      return false;
+    }
+  }
+  return ok;
+}
+
 std::string mbaLowBitFixture() {
   std::string ir = R"(
 define i32 @lifted(ptr %state, ptr %memory) {
@@ -4224,6 +4347,7 @@ bool testRecoveredRelocatedDispatch() {
     for (const bool recover : {false, true}) {
       LiftRequest request{fixture.pe, Va{fixture.entry}, LiftLimits{100, 2000}};
       request.options.mode = mode;
+      request.options.retry_recovery = false;
       request.options.recover_dispatch = recover;
       auto lifted = LiftService{}.lift(std::move(request));
       if (!expect(static_cast<bool>(lifted), "relocated dispatch lifts" +
@@ -5614,6 +5738,7 @@ bool testRuntimeHeaderUncertifiedStackBytes() {
     for (const LiftMode mode : {LiftMode::Guarded, LiftMode::Static}) {
       LiftRequest request{makePe(code), Va{kEntryVa}, LiftLimits{150, 2000}};
       request.options.mode = mode;
+      request.options.retry_recovery = false;
       auto lifted = LiftService{}.lift(std::move(request));
       if (!expect(static_cast<bool>(lifted), "uncertified stack-byte regression lifts")) {
         return false;
@@ -5662,7 +5787,7 @@ bool testRuntimeHeaderUncertifiedStackBytes() {
   return ok;
 }
 
-bool testRuntimeHeaderKeySaturation() {
+bool testRuntimeHeaderKeySaturation(bool retry_recovery) {
   bool ok = true;
   for (const bool invariant : {true, false}) {
     Bytes code;
@@ -5695,6 +5820,8 @@ bool testRuntimeHeaderKeySaturation() {
     for (const LiftMode mode : {LiftMode::Guarded, LiftMode::Static}) {
       LiftRequest request{makePe(code), Va{kEntryVa}, LiftLimits{1200, 16000}};
       request.options.mode = mode;
+      request.options.retry_recovery = retry_recovery;
+      const bool recovers = retry_recovery && mode == LiftMode::Guarded && !invariant;
       auto lifted = LiftService{}.lift(std::move(request));
       if (!expect(static_cast<bool>(lifted), "changing concrete keys saturate without raising limits" +
                       (lifted ? std::string{} : ": " + lifted.error().message))) {
@@ -5714,10 +5841,10 @@ bool testRuntimeHeaderKeySaturation() {
           const GuestMemoryV1 callbacks{&memory, &readLoopMemory, &writeLoopMemory};
           const auto exit = compiled->function(&state, &callbacks);
           ok &= expect(exit == static_cast<std::uint32_t>(
-                                  invariant ? LiftExitCode::ReturnPending
-                                            : LiftExitCode::IndirectTargetPending) &&
-                           state.rip == kEntryVa + (invariant ? 0x105 : 0x108) &&
-                           state.gpr[0] == (invariant ? 42 : kEntryVa + 12 + 37) &&
+                                  invariant || recovers ? LiftExitCode::ReturnPending
+                                                        : LiftExitCode::IndirectTargetPending) &&
+                           state.rip == kEntryVa + (invariant ? 0x105 : recovers ? 0x10d : 0x108) &&
+                           state.gpr[0] == (invariant || recovers ? 42 : kEntryVa + 12 + 37) &&
                            state.gpr[8] == 44 && state.gpr[1] == 0 &&
                            state.gpr[11] == (growing ? 37 : 0) &&
                            state.gpr[4] == kStackTop && memory.reads == 0 && memory.writes == 0,
@@ -6117,6 +6244,7 @@ bool testSaturatedRuntimeKeyWeakening() {
       code.insert(code.end(), {0xb8, 99, 0, 0, 0, 0xc3});
       for (const LiftMode mode : {LiftMode::Guarded, LiftMode::Static}) {
         LiftRequest request{makePe(code), Va{kEntryVa}, LiftLimits{1600, 20000}};
+        request.options.retry_recovery = false;
         request.options.mode = mode;
         auto lifted = LiftService{}.lift(std::move(request));
         if (!expect(static_cast<bool>(lifted), "saturated key can weaken on future edges" +
@@ -6216,6 +6344,7 @@ bool testRuntimeHeaderDoesNotSeedCmovPc() {
   for (const LiftMode mode : {LiftMode::Guarded, LiftMode::Static}) {
     LiftRequest request{makePe(code), Va{kEntryVa}, LiftLimits{150, 2000}};
     request.options.mode = mode;
+    request.options.retry_recovery = false;
     auto lifted = LiftService{}.lift(std::move(request));
     if (!expect(static_cast<bool>(lifted), "select-valued pc loop lifts")) {
       return false;
@@ -8680,6 +8809,7 @@ bool testRangeCheckedQwordTableJoins() {
     const Bytes pe = makePe(code);
     for (const LiftMode mode : {LiftMode::Guarded, LiftMode::Static}) {
       LiftRequest request{pe, Va{kEntryVa}, LiftLimits{128, 2048}};
+      request.options.retry_recovery = false;
       request.options.mode = mode;
       auto lifted = LiftService{}.lift(std::move(request));
       if (!expect(static_cast<bool>(lifted), "range-checked qword loop lifts" +
@@ -9044,6 +9174,7 @@ bool testJumpTableBoundsRequireCurrentSsa() {
       const Bytes pe = makePe(code);
       for (const LiftMode mode : {LiftMode::Guarded, LiftMode::Static}) {
         LiftRequest request{pe, Va{kEntryVa}, LiftLimits{96, 1536}};
+        request.options.retry_recovery = false;
         request.options.mode = mode;
         auto lifted = LiftService{}.lift(std::move(request));
         if (!expect(static_cast<bool>(lifted), "unbounded/current-SSA table lifts with handoff" +
@@ -10189,6 +10320,7 @@ bool testStaticExchangeOldDispatchAndBoundaries() {
       LiftRequest request{makePe(code), Va{kEntryVa}};
       request.options.mode = mode;
       request.options.memory = model;
+      request.options.retry_recovery = false;
       auto lifted = LiftService{}.lift(std::move(request));
       if (!expect(static_cast<bool>(lifted),
                   "Exchange-old dispatch lifts" +
@@ -10560,6 +10692,7 @@ int main() {
   bool ok = true;
   ok &= testMbaCanonicalValues();
   ok &= testMbaJitRules();
+  ok &= testMbaProofNearMisses();
   ok &= testMbaLowBitProof();
   ok &= testMbaSharedValuesAndMetadata();
   ok &= testMbaArchitecturalFlags();
@@ -10620,7 +10753,8 @@ int main() {
   ok &= testRuntimeHeaderMissingPc();
   ok &= testRuntimeHeaderCallRetProjection();
   ok &= testRuntimeHeaderUncertifiedStackBytes();
-  ok &= testRuntimeHeaderKeySaturation();
+  ok &= testRuntimeHeaderKeySaturation(false);
+  ok &= testRuntimeHeaderKeySaturation(true);
   ok &= testSaturatedRuntimeTableInvariant();
   ok &= testSaturatedRuntimeKeyWeakening();
   ok &= testRuntimeHeaderStackByteCap();

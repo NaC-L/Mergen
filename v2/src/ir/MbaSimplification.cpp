@@ -12,6 +12,8 @@
 #include <llvm/Support/KnownBits.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -396,6 +398,436 @@ llvm::Value* emit(const LinearForm& form, llvm::IRBuilder<>& builder) {
   return result;
 }
 
+constexpr unsigned signature_leaves = 3;
+constexpr unsigned signature_size = 1 << signature_leaves;
+using Truth = std::uint8_t;
+
+struct BitwiseSignature {
+  Budget budget;
+  unsigned width;
+  llvm::SmallVector<llvm::Value*, signature_leaves> leaves;
+  llvm::SmallVector<std::pair<llvm::Value*, Truth>, 16> cache;
+
+  static Truth variable(unsigned index) {
+    return std::array<Truth, signature_leaves>{0xaa, 0xcc, 0xf0}[index];
+  }
+
+  std::optional<Truth> evaluate(llvm::Value* value) {
+    if (!budget.step() || undefined(value) || !value->getType()->isIntegerTy(width)) {
+      return std::nullopt;
+    }
+    for (const auto& [cached, truth] : cache) {
+      if (cached == value) {
+        return truth;
+      }
+    }
+    if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      // A nonuniform word mask would require a different signature per bit.
+      if (!constant->isZero() && !constant->isMinusOne()) {
+        return std::nullopt;
+      }
+      return constant->isZero() ? Truth{0} : Truth{0xff};
+    }
+    if (!llvm::isa<llvm::Instruction, llvm::Argument>(value)) {
+      return std::nullopt;
+    }
+    const Atom expression = atom(value);
+    if (expression.opcode != 0) {
+      const auto left = evaluate(expression.left);
+      const auto right = evaluate(expression.right);
+      if (!left || !right) {
+        return std::nullopt;
+      }
+      const Truth result = apply(expression.opcode, *left, *right);
+      cache.emplace_back(value, result);
+      return result;
+    }
+    if (auto* instruction = llvm::dyn_cast<llvm::Instruction>(value);
+        instruction && std::any_of(instruction->op_begin(), instruction->op_end(),
+                                   [](const llvm::Use& use) { return undefined(use.get()); })) {
+      return std::nullopt;
+    }
+    const auto found = std::find(leaves.begin(), leaves.end(), value);
+    const auto index = static_cast<unsigned>(found - leaves.begin());
+    if (found == leaves.end()) {
+      if (leaves.size() == signature_leaves) {
+        return std::nullopt;
+      }
+      leaves.push_back(value);
+    }
+    return variable(index);
+  }
+
+  static Truth apply(unsigned opcode, Truth left, Truth right) {
+    if (opcode == llvm::Instruction::And) {
+      return left & right;
+    }
+    if (opcode == llvm::Instruction::Or) {
+      return left | right;
+    }
+    return left ^ right;
+  }
+
+  std::optional<Truth> evaluate(const Atom& expression) {
+    if (expression.original) {
+      return evaluate(expression.original);
+    }
+    const auto left = evaluate(expression.left);
+    const auto right = evaluate(expression.right);
+    if (!left || !right) {
+      return std::nullopt;
+    }
+    return apply(expression.opcode, *left, *right);
+  }
+};
+
+// Count only operations known to disappear: a shared instruction may still
+// be needed elsewhere. Values reused by the candidate may keep their inputs.
+unsigned removable(llvm::Value* value, const LinearForm& retained, Budget& budget,
+                   bool root = true) {
+  auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
+  if (!binary || (!root && !binary->hasOneUse()) ||
+      std::any_of(retained.terms.begin(), retained.terms.end(), [&](const Term& term) {
+        return term.atom.left == value || term.atom.right == value;
+      }) || !budget.step()) {
+    return 0;
+  }
+  return 1 + removable(binary->getOperand(0), retained, budget, false) +
+         removable(binary->getOperand(1), retained, budget, false);
+}
+
+std::optional<LinearForm> simplifySignature(llvm::BinaryOperator& root,
+                                            const LinearForm& original, unsigned& work) {
+  BitwiseSignature proof{{work}, original.width};
+  std::array<llvm::APInt, signature_size> signature;
+  for (auto& coefficient : signature) {
+    coefficient = llvm::APInt(original.width, 0);
+  }
+  for (const auto& term : original.terms) {
+    // Also visit canceled atoms: an explicit undef/poison is not a leaf.
+    const auto truth = proof.evaluate(term.atom);
+    if (!truth) {
+      return std::nullopt;
+    }
+    for (unsigned row = 0; row < signature_size; ++row) {
+      if ((*truth >> row) & 1) {
+        signature[row] += term.coefficient;
+      }
+    }
+  }
+  // The all-one word is -1. Subtracting the row-zero coefficient from
+  // every row moves the uniform bitwise contribution into the offset.
+  const auto offset = original.constant - signature[0];
+  const auto zero_row = signature[0];
+  for (auto& coefficient : signature) {
+    coefficient -= zero_row;
+  }
+  const unsigned rows = 1u << proof.leaves.size();
+  if (std::all_of(signature.begin(), signature.begin() + rows,
+                  [](const llvm::APInt& entry) { return entry.isZero(); })) {
+    LinearForm result(original.width);
+    result.constant = offset;
+    return result;
+  }
+
+  struct Basis {
+    Atom atom;
+    Truth truth;
+  };
+  llvm::SmallVector<Basis, 16> basis;
+  for (unsigned i = 0; i < proof.leaves.size(); ++i) {
+    auto* leaf = proof.leaves[i];
+    basis.push_back({{0, leaf, nullptr, leaf}, BitwiseSignature::variable(i)});
+  }
+  for (unsigned i = 0; i < proof.leaves.size(); ++i) {
+    for (unsigned j = i + 1; j < proof.leaves.size(); ++j) {
+      for (const auto opcode : {llvm::Instruction::And, llvm::Instruction::Or,
+                                llvm::Instruction::Xor}) {
+        basis.push_back({bitwiseAtom(opcode, proof.leaves[i], proof.leaves[j]),
+                         BitwiseSignature::apply(opcode, BitwiseSignature::variable(i),
+                                                 BitwiseSignature::variable(j))});
+      }
+    }
+  }
+
+  std::optional<LinearForm> best;
+  unsigned best_cost = 5; // synthesis only considers short replacements
+  const auto matches = [&](const Basis& a, const llvm::APInt& ca, const Basis* b,
+                           const llvm::APInt& cb) {
+    for (unsigned row = 0; row < rows; ++row) {
+      llvm::APInt expected(original.width, 0);
+      if ((a.truth >> row) & 1) {
+        expected += ca;
+      }
+      if (b && ((b->truth >> row) & 1)) {
+        expected += cb;
+      }
+      if (expected != signature[row]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto consider = [&](const Basis& a, const llvm::APInt& ca, const Basis* b,
+                            const llvm::APInt& cb) {
+    const auto one = llvm::APInt(original.width, 1);
+    const auto adjusted = [&](const Basis& input, bool inverted) {
+      if (!inverted) {
+        return input.atom;
+      }
+      return bitwiseAtom(llvm::Instruction::Xor, input.atom.left,
+                         llvm::ConstantInt::get(root.getType(), -one));
+    };
+    for (unsigned flags = 0; flags < (b ? 4u : 2u); ++flags) {
+      const bool invert_a = (flags & 1) != 0;
+      const bool invert_b = (flags & 2) != 0;
+      if ((invert_a && a.atom.opcode != 0) ||
+          (invert_b && b->atom.opcode != 0)) {
+        continue;
+      }
+      LinearForm candidate(original.width);
+      candidate.constant = offset;
+      if (invert_a) {
+        candidate.constant -= ca;
+      }
+      if (invert_b) {
+        candidate.constant -= cb;
+      }
+      candidate.insert(adjusted(a, invert_a), invert_a ? -ca : ca);
+      if (b) {
+        candidate.insert(adjusted(*b, invert_b), invert_b ? -cb : cb);
+      }
+      unsigned cost = b != nullptr;
+      bool positive = false;
+      for (const auto& term : candidate.terms) {
+        cost += (term.atom.opcode != 0) +
+                (!term.coefficient.isOne() && !term.coefficient.isAllOnes());
+        positive |= !term.coefficient.isAllOnes();
+      }
+      cost += !positive;
+      cost += !candidate.constant.isZero();
+      if (cost < best_cost && cost < removable(&root, candidate, proof.budget)) {
+        best_cost = cost;
+        best = std::move(candidate);
+      }
+    }
+  };
+  const llvm::APInt zero(original.width, 0);
+  for (unsigned first = 0; first < basis.size(); ++first) {
+    if (!proof.budget.step()) {
+      return best;
+    }
+    const auto& a = basis[first];
+    unsigned a_row = 0;
+    while (((a.truth >> a_row) & 1) == 0) {
+      ++a_row;
+    }
+    if (matches(a, signature[a_row], nullptr, zero)) {
+      consider(a, signature[a_row], nullptr, zero);
+      if (best_cost <= 1) {
+        return best;
+      }
+    }
+    for (unsigned second = first + 1; second < basis.size(); ++second) {
+      if (best_cost <= 1 || !proof.budget.step()) {
+        return best;
+      }
+      const auto& b = basis[second];
+      const unsigned only_a = a.truth & ~b.truth;
+      const unsigned only_b = b.truth & ~a.truth;
+      const unsigned both = a.truth & b.truth;
+      llvm::APInt ca(original.width, 0);
+      llvm::APInt cb(original.width, 0);
+      if (only_a) {
+        ca = signature[std::countr_zero(only_a)];
+      }
+      if (only_b) {
+        cb = signature[std::countr_zero(only_b)];
+      }
+      if (!only_a) {
+        ca = signature[std::countr_zero(both)] - cb;
+      } else if (!only_b) {
+        cb = signature[std::countr_zero(both)] - ca;
+      }
+      if (!ca.isZero() && !cb.isZero() && matches(a, ca, &b, cb)) {
+        consider(a, ca, &b, cb);
+      }
+    }
+  }
+  return best;
+}
+
+std::optional<std::pair<llvm::Value*, llvm::Value*>>
+simplifyProducts(const LinearForm& form, unsigned& work) {
+  if (!form.constant.isZero()) {
+    return std::nullopt;
+  }
+  BitwiseSignature proof{{work}, form.width};
+  struct Product {
+    Truth left;
+    Truth right;
+    const llvm::APInt* coefficient;
+  };
+  llvm::SmallVector<Product, 8> products;
+  for (const auto& term : form.terms) {
+    auto* mul = llvm::dyn_cast_or_null<llvm::BinaryOperator>(term.atom.original);
+    if (!mul || mul->getOpcode() != llvm::Instruction::Mul) {
+      return std::nullopt;
+    }
+    const auto left = proof.evaluate(mul->getOperand(0));
+    const auto right = proof.evaluate(mul->getOperand(1));
+    if (!left || !right) {
+      return std::nullopt;
+    }
+    if (!term.coefficient.isZero()) {
+      products.push_back({*left, *right, &term.coefficient});
+    }
+  }
+  if (products.size() < 2) {
+    return std::nullopt;
+  }
+  // Each truth-table row identifies a word mask containing all positions
+  // with that assignment. A bitwise atom sums its disjoint row masks.
+  // Compare the coefficients of their *formal products*, not their values
+  // on all-zero/all-one word assignments (which miss mixed-row products).
+  const auto monomial = [](Truth a, Truth b, unsigned p, unsigned q) {
+    const auto bit = [](Truth truth, unsigned row) { return (truth >> row) & 1; };
+    return bit(a, p) * bit(b, q) + (p != q ? bit(a, q) * bit(b, p) : 0);
+  };
+  std::array<std::array<llvm::APInt, signature_size>, signature_size> coefficients;
+  const unsigned rows = 1u << proof.leaves.size();
+  for (unsigned p = 0; p < rows; ++p) {
+    for (unsigned q = p; q < rows; ++q) {
+      auto& coefficient = coefficients[p][q];
+      coefficient = llvm::APInt(form.width, 0);
+      for (const auto& product : products) {
+        if (!proof.budget.step()) {
+          return std::nullopt;
+        }
+        coefficient += *product.coefficient * monomial(product.left, product.right, p, q);
+      }
+    }
+  }
+  for (unsigned i = 0; i < proof.leaves.size(); ++i) {
+    for (unsigned j = i; j < proof.leaves.size(); ++j) {
+      bool same = true;
+      for (unsigned p = 0; p < rows && same; ++p) {
+        for (unsigned q = p; q < rows && same; ++q) {
+          if (!proof.budget.step()) {
+            return std::nullopt;
+          }
+          same = coefficients[p][q] ==
+                 monomial(BitwiseSignature::variable(i), BitwiseSignature::variable(j), p, q);
+        }
+      }
+      if (same) {
+        return std::pair{proof.leaves[i], proof.leaves[j]};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+struct ResidueProof {
+  using Residues = std::array<std::uint8_t, 64>; // at most two leaves modulo eight
+  Budget budget;
+  unsigned bits;
+  llvm::SmallVector<llvm::Value*, 2> leaves;
+  llvm::SmallVector<std::pair<llvm::Value*, Residues>, 16> cache;
+
+  std::optional<Residues> evaluate(llvm::Value* value) {
+    if (!budget.step() || undefined(value) || !value->getType()->isIntegerTy()) {
+      return std::nullopt;
+    }
+    const unsigned modulus = 1u << bits;
+    Residues result;
+    if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      result.fill(static_cast<std::uint8_t>(constant->getValue().getLoBits(bits).getZExtValue()));
+      return result;
+    }
+    if (!llvm::isa<llvm::Instruction, llvm::Argument>(value)) {
+      return std::nullopt;
+    }
+    for (const auto& [cached, residues] : cache) {
+      if (cached == value) {
+        return residues;
+      }
+    }
+    if (auto* cast = llvm::dyn_cast<llvm::CastInst>(value);
+        cast && (cast->getOpcode() == llvm::Instruction::Trunc ||
+                 cast->getOpcode() == llvm::Instruction::ZExt ||
+                 cast->getOpcode() == llvm::Instruction::SExt) &&
+        cast->getSrcTy()->isIntegerTy() &&
+        cast->getSrcTy()->getIntegerBitWidth() >= bits) {
+      return evaluate(cast->getOperand(0));
+    }
+    if (auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+      const auto opcode = binary->getOpcode();
+      if (undefined(binary->getOperand(0)) || undefined(binary->getOperand(1))) {
+        return std::nullopt;
+      }
+      if (opcode == llvm::Instruction::Add || opcode == llvm::Instruction::Sub ||
+          opcode == llvm::Instruction::Mul || opcode == llvm::Instruction::Shl) {
+        auto* shift = opcode == llvm::Instruction::Shl
+                          ? llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1))
+                          : nullptr;
+        if (opcode != llvm::Instruction::Shl ||
+            (shift && shift->getValue().ult(value->getType()->getIntegerBitWidth()))) {
+          const auto left = evaluate(binary->getOperand(0));
+          const auto right = evaluate(binary->getOperand(1));
+          if (!left || !right) {
+            return std::nullopt;
+          }
+          for (unsigned row = 0; row < modulus * modulus; ++row) {
+            const unsigned a = (*left)[row];
+            const unsigned b = (*right)[row];
+            const unsigned residue = opcode == llvm::Instruction::Add ? a + b
+                                    : opcode == llvm::Instruction::Sub ? a - b
+                                    : opcode == llvm::Instruction::Mul ? a * b
+                                    : shift->getValue().ult(bits) ? a << b : 0;
+            result[row] = static_cast<std::uint8_t>(residue & (modulus - 1));
+          }
+          cache.emplace_back(value, result);
+          return result;
+        }
+      }
+    }
+    const auto found = std::find(leaves.begin(), leaves.end(), value);
+    const auto index = static_cast<unsigned>(found - leaves.begin());
+    if (found == leaves.end()) {
+      if (leaves.size() == 2) {
+        return std::nullopt;
+      }
+      leaves.push_back(value);
+    }
+    for (unsigned row = 0; row < modulus * modulus; ++row) {
+      result[row] = static_cast<std::uint8_t>((row >> (index * bits)) & (modulus - 1));
+    }
+    return result;
+  }
+};
+
+llvm::Value* residueConstant(llvm::ICmpInst& root, unsigned& work) {
+  auto* type = llvm::dyn_cast<llvm::IntegerType>(root.getOperand(0)->getType());
+  if (!root.isEquality() || !type || type->getBitWidth() < 3) {
+    return nullptr;
+  }
+  ResidueProof proof{{work}, 3};
+  const auto left = proof.evaluate(root.getOperand(0));
+  const auto right = proof.evaluate(root.getOperand(1));
+  if (!left || !right) {
+    return nullptr;
+  }
+  const unsigned rows = 1u << (proof.bits * proof.leaves.size());
+  for (unsigned row = 0; row < rows; ++row) {
+    if ((*left)[row] == (*right)[row]) {
+      return nullptr;
+    }
+  }
+  // Equality at the full width would imply equality modulo eight.
+  return llvm::ConstantInt::get(root.getType(), root.getPredicate() == llvm::CmpInst::ICMP_NE);
+}
+
 struct LowBitProof {
   Budget budget;
   llvm::SmallVector<llvm::Value*, max_atoms> atoms;
@@ -504,7 +936,7 @@ bool simplifyMbaExpressions(llvm::Function& function) {
     return false;
   }
   llvm::DominatorTree dominators(function);
-  llvm::SmallVector<llvm::BinaryOperator*, 64> candidates;
+  llvm::SmallVector<llvm::Instruction*, 64> candidates;
   for (auto& block : function) {
     if (!dominators.isReachableFromEntry(&block)) {
       continue;
@@ -514,6 +946,9 @@ bool simplifyMbaExpressions(llvm::Function& function) {
       if (binary && binary->getType()->isIntegerTy() &&
           binary->getType()->getIntegerBitWidth() <= max_width) {
         candidates.push_back(binary);
+      } else if (auto* compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction);
+                 compare && compare->isEquality()) {
+        candidates.push_back(compare);
       }
     }
   }
@@ -527,22 +962,40 @@ bool simplifyMbaExpressions(llvm::Function& function) {
     if (root.use_empty()) {
       continue;
     }
-    auto* replacement = lowBitConstant(root, work);
-    if (!replacement && (root.getOpcode() == llvm::Instruction::Add ||
-                         root.getOpcode() == llvm::Instruction::Sub ||
-                         root.getOpcode() == llvm::Instruction::Mul ||
-                         root.getOpcode() == llvm::Instruction::Shl)) {
-      LinearForm form(root.getType()->getIntegerBitWidth());
-      Budget budget{work};
-      if (collect(&root, llvm::APInt(form.width, 1), form, budget) &&
-          normalize(form, budget) && form.changed) {
-        auto* previous = root.getPrevNode();
-        llvm::IRBuilder<> builder(&root);
-        builder.SetCurrentDebugLocation(root.getDebugLoc());
-        replacement = emit(form, builder);
-        if (auto* instruction = llvm::dyn_cast<llvm::Instruction>(replacement);
-            instruction && instruction != previous && instruction->getNextNode() == &root) {
-          instruction->copyMetadata(root);
+    llvm::Value* replacement = nullptr;
+    if (auto* compare = llvm::dyn_cast<llvm::ICmpInst>(&root)) {
+      replacement = residueConstant(*compare, work);
+    } else {
+      auto& binary = llvm::cast<llvm::BinaryOperator>(root);
+      replacement = lowBitConstant(binary, work);
+      const auto opcode = binary.getOpcode();
+      const bool sum = opcode == llvm::Instruction::Add || opcode == llvm::Instruction::Sub;
+      const bool bitwise = opcode == llvm::Instruction::And || opcode == llvm::Instruction::Or ||
+                           opcode == llvm::Instruction::Xor;
+      if (!replacement && (sum || bitwise || opcode == llvm::Instruction::Mul ||
+                           opcode == llvm::Instruction::Shl)) {
+        LinearForm form(root.getType()->getIntegerBitWidth());
+        Budget budget{work};
+        if (collect(&root, llvm::APInt(form.width, 1), form, budget)) {
+          auto* previous = root.getPrevNode();
+          llvm::IRBuilder<> builder(&root);
+          builder.SetCurrentDebugLocation(root.getDebugLoc());
+          if (sum || bitwise) {
+            if (const auto simpler = simplifySignature(binary, form, work)) {
+              replacement = emit(*simpler, builder);
+            } else if (sum) {
+              if (const auto product = simplifyProducts(form, work)) {
+                replacement = builder.CreateMul(product->first, product->second, "mba.product");
+              }
+            }
+          }
+          if (!replacement && !bitwise && normalize(form, budget) && form.changed) {
+            replacement = emit(form, builder);
+          }
+          if (auto* instruction = llvm::dyn_cast_or_null<llvm::Instruction>(replacement);
+              instruction && instruction != previous && instruction->getNextNode() == &root) {
+            instruction->copyMetadata(root);
+          }
         }
       }
     }

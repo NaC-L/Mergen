@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 
 namespace mergen::v2 {
 namespace {
@@ -155,7 +156,9 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
   std::uint64_t image_base_raw = 0;
   std::uint32_t image_size = 0;
   std::uint32_t headers_size = 0;
+  std::uint32_t section_alignment = 0;
   readU64(data, optional_offset + 24, image_base_raw);
+  readU32(data, optional_offset + 32, section_alignment);
   readU32(data, optional_offset + 56, image_size);
   readU32(data, optional_offset + 60, headers_size);
 
@@ -200,6 +203,22 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
     readU32(data, section_offset + 20, section.raw_offset);
     readU32(data, section_offset + 36, section.characteristics);
 
+    const bool declared_raw_in_file = fits(section.raw_offset, section.raw_size, data.size());
+    constexpr std::uint64_t page = 0x1000;
+    constexpr std::uint64_t sector = 0x200;
+    if (section_alignment >= page && section.raw_size != 0 && declared_raw_in_file) {
+      // The image mapper covers the sectors intersecting the declared raw
+      // range, without increasing the number of pages requested by raw size.
+      const std::uint64_t start = section.raw_offset & ~(sector - 1);
+      const std::uint64_t end = (section.raw_offset + std::uint64_t{section.raw_size} +
+                                 sector - 1) & ~(sector - 1);
+      const std::uint64_t pages = (section.raw_size + page - 1) & ~(page - 1);
+      section.raw_offset = static_cast<std::uint32_t>(start);
+      section.raw_size = static_cast<std::uint32_t>(
+          std::min({end - start, pages, std::uint64_t{data.size()} - start,
+                    std::uint64_t{std::numeric_limits<std::uint32_t>::max()}}));
+    }
+
     const std::uint64_t virtual_span =
         std::max<std::uint64_t>(section.virtual_size, section.raw_size);
     const std::uint64_t virtual_end =
@@ -217,8 +236,7 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
     }
 
     if (section.raw_size != 0 &&
-        (section.raw_offset < headers_size ||
-         !fits(section.raw_offset, section.raw_size, data.size()))) {
+        (section.raw_offset < headers_size || !declared_raw_in_file)) {
       return Result<PeImage>::failure(peError(
           DiagnosticCode::PeSectionRawRangeOutOfFile, section_va,
           "section '" + section.name + "' has an invalid raw-data range"));
@@ -291,37 +309,53 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
         structure_size < 4 || structure_size > load_config_size) {
       return loadConfigError(load_config_va, "directory or advertised Size is not file-backed");
     }
-    // IMAGE_LOAD_CONFIG_DIRECTORY64 (winnt.h): EditList at 80, followed by
-    // the eight-byte SecurityCookie VA at 88. Older structures omit this field.
-    constexpr std::size_t cookie_offset = 88;
-    constexpr std::size_t cookie_size = 8;
-    if (structure_size > cookie_offset && structure_size < cookie_offset + cookie_size) {
-      return loadConfigError(load_config_va, "Size truncates the SecurityCookie field");
-    }
-    if (structure_size >= cookie_offset + cookie_size) {
-      std::uint64_t cookie_va = 0;
-      readU64(config.value(), cookie_offset, cookie_va);
-      if (cookie_va != 0) {
-        if (cookie_va < image_base_raw || cookie_va - image_base_raw >= image_size ||
-            cookie_size > image_size - (cookie_va - image_base_raw)) {
-          return loadConfigError(Va{cookie_va}, "SecurityCookie range lies outside the image");
+    // These IMAGE_LOAD_CONFIG_DIRECTORY64 fields hold VAs of loader-written slots.
+    constexpr std::pair<std::size_t, const char*> slot_fields[]{
+        {88, "SecurityCookie"},
+        {112, "GuardCFCheckFunctionPointer"},
+        {120, "GuardCFDispatchFunctionPointer"},
+        {280, "GuardXFGCheckFunctionPointer"},
+        {288, "GuardXFGDispatchFunctionPointer"},
+        {296, "GuardXFGTableDispatchFunctionPointer"},
+    };
+    constexpr std::size_t slot_size = 8;
+    for (const auto& [offset, name] : slot_fields) {
+      if (structure_size <= offset) {
+        break;
+      }
+      if (structure_size < offset + slot_size) {
+        return loadConfigError(
+            load_config_va, std::string("Size truncates the ") + name + " field");
+      }
+      std::uint64_t slot_va = 0;
+      readU64(config.value(), offset, slot_va);
+      if (slot_va == 0) {
+        continue;
+      }
+      if (slot_va < image_base_raw || slot_va - image_base_raw >= image_size ||
+          slot_size > image_size - (slot_va - image_base_raw)) {
+        return loadConfigError(Va{slot_va}, std::string(name) + " range lies outside the image");
+      }
+      const std::uint64_t rva = slot_va - image_base_raw;
+      bool mapped = rva < headers_size && slot_size <= headers_size - rva;
+      for (const PeSection& section : image.sections_) {
+        const std::uint64_t span =
+            std::max<std::uint64_t>(section.virtual_size, section.raw_size);
+        if (rva >= section.virtual_address &&
+            rva - section.virtual_address < span &&
+            slot_size <= span - (rva - section.virtual_address)) {
+          mapped = true;
+          break;
         }
-        const std::uint64_t cookie_rva = cookie_va - image_base_raw;
-        bool mapped = cookie_rva < headers_size && cookie_size <= headers_size - cookie_rva;
-        for (const PeSection& section : image.sections_) {
-          const std::uint64_t span =
-              std::max<std::uint64_t>(section.virtual_size, section.raw_size);
-          if (cookie_rva >= section.virtual_address &&
-              cookie_rva - section.virtual_address < span &&
-              cookie_size <= span - (cookie_rva - section.virtual_address)) {
-            mapped = true;
-            break;
-          }
-        }
-        if (!mapped) {
-          return loadConfigError(Va{cookie_va}, "SecurityCookie range is not mapped");
-        }
-        image.security_cookie_ = RvaRange{cookie_rva, cookie_rva + cookie_size};
+      }
+      if (!mapped) {
+        return loadConfigError(Va{slot_va}, std::string(name) + " range is not mapped");
+      }
+      const RvaRange range{rva, rva + slot_size};
+      if (offset == slot_fields[0].first) {
+        image.security_cookie_ = range;
+      } else {
+        image.guard_slots_.push_back(range);
       }
     }
   }
@@ -369,7 +403,15 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
   if (!descriptors) {
     return importError(imports_rva, "import descriptor directory is not file-backed");
   }
-  image.loader_bound_.reserve(image.loader_bound_.size() + imports_size / 20);
+  struct ImportTable {
+    std::uint64_t end = 0; // excludes the terminal zero slot
+    bool shared = false;
+  };
+  std::map<std::pair<std::uint32_t, std::uint32_t>, ImportTable> parsed_tables;
+  std::map<std::uint32_t, std::span<const std::uint8_t>> dll_names;
+  // Distinct nonoverlapping slots each require eight file-backed image bytes.
+  // Allow small ambiguous overlaps, but not expansion beyond that capacity.
+  const std::size_t import_limit = std::min<std::size_t>(data.size(), image_size) / 8;
   bool descriptors_terminated = false;
   for (std::size_t offset = 0; fits(offset, 20, imports_size); offset += 20) {
     std::uint32_t lookup_rva = 0;
@@ -387,7 +429,11 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
       descriptors_terminated = true;
       break;
     }
-    const auto dll = terminatedName(name_rva, 0);
+    const auto [dll_entry, new_dll] = dll_names.try_emplace(name_rva);
+    if (new_dll) {
+      dll_entry->second = terminatedName(name_rva, 0);
+    }
+    const auto dll = dll_entry->second;
     if (first_thunk == 0 || dll.empty()) {
       return importError(imports_rva + offset, "import descriptor has no valid DLL name or IAT");
     }
@@ -395,6 +441,14 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
     // contains the ordinal/name lookup entries as well as the loader's slots.
     if (lookup_rva == 0) {
       lookup_rva = first_thunk;
+    }
+    const auto [table, new_table] = parsed_tables.try_emplace({lookup_rva, first_thunk});
+    if (!new_table) {
+      if (!table->second.shared && first_thunk != table->second.end) {
+        image.shared_import_slots_.push_back(RvaRange{first_thunk, table->second.end});
+        table->second.shared = true;
+      }
+      continue;
     }
     auto lookup = image.map(Va{image_base_raw + lookup_rva});
     auto iat = image.map(Va{image_base_raw + first_thunk});
@@ -412,13 +466,16 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
         if (slot != 0) {
           return importError(first_thunk + index * 8, "import IAT is missing its terminator");
         }
-        image.loader_bound_.push_back(
-            RvaRange{first_thunk, static_cast<std::uint64_t>(first_thunk) + (index + 1) * 8});
+        table->second.end = first_thunk + index * 8;
+        image.loader_bound_.push_back(RvaRange{first_thunk, table->second.end + 8});
         thunks_terminated = true;
         break;
       }
       if (slot == 0) {
         return importError(first_thunk + index * 8, "import IAT ends before its lookup table");
+      }
+      if (image.imports_.size() == import_limit) {
+        return importError(first_thunk + index * 8, "overlapping import tables exceed slot capacity");
       }
       std::optional<std::uint16_t> ordinal;
       std::span<const std::uint8_t> name;
@@ -454,20 +511,22 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
   return Result<PeImage>::success(std::move(image));
 }
 
+bool PeImage::RvaRange::overlaps(Va base, Va address, std::size_t length) const noexcept {
+  const std::uint64_t first = base.value + begin;
+  // Subtraction avoids overflowing the queried range's end address.
+  return length != 0 && address.value < base.value + end &&
+         (address.value >= first || length > first - address.value);
+}
+
 bool PeImage::isLoaderBound(Va address, std::size_t length) const noexcept {
   if (length == 0) {
     return false;
   }
-  for (const RvaRange& range : loader_bound_) {
-    const std::uint64_t begin = image_base_.value + range.begin;
-    const std::uint64_t end = image_base_.value + range.end;
-    // Subtraction avoids overflowing the queried range's end address.
-    if (address.value < end &&
-        (address.value >= begin || length > begin - address.value)) {
-      return true;
-    }
-  }
-  return false;
+  const auto overlaps = [&](const RvaRange& range) {
+    return range.overlaps(image_base_, address, length);
+  };
+  return std::any_of(loader_bound_.begin(), loader_bound_.end(), overlaps) ||
+         std::any_of(guard_slots_.begin(), guard_slots_.end(), overlaps);
 }
 
 const PeImport* PeImage::importAt(Va slot) const noexcept {
@@ -481,26 +540,20 @@ const PeImport* PeImage::importAt(Va slot) const noexcept {
       (found + 1 != imports_.end() && (found + 1)->slot.value - slot.value < 8)) {
     return nullptr;
   }
-  if (security_cookie_) {
-    const std::uint64_t cookie = image_base_.value + security_cookie_->begin;
-    if (slot.value >= cookie ? slot.value - cookie < 8 : cookie - slot.value < 8) {
-      return nullptr;
-    }
+  const auto overlaps = [&](const RvaRange& range) {
+    return range.overlaps(image_base_, slot, 8);
+  };
+  if ((security_cookie_ && overlaps(*security_cookie_)) ||
+      std::any_of(guard_slots_.begin(), guard_slots_.end(), overlaps) ||
+      std::any_of(shared_import_slots_.begin(), shared_import_slots_.end(), overlaps)) {
+    return nullptr;
   }
   return &*found;
 }
 
 bool PeImage::isRuntimeInitialized(Va address, std::size_t length) const noexcept {
-  if (isLoaderBound(address, length)) {
-    return true;
-  }
-  if (length == 0 || !security_cookie_) {
-    return false;
-  }
-  const std::uint64_t begin = image_base_.value + security_cookie_->begin;
-  const std::uint64_t end = image_base_.value + security_cookie_->end;
-  return address.value < end &&
-         (address.value >= begin || length > begin - address.value);
+  return isLoaderBound(address, length) ||
+         (security_cookie_ && security_cookie_->overlaps(image_base_, address, length));
 }
 
 Result<PeImage::Mapping> PeImage::map(Va address) const {

@@ -81,6 +81,14 @@ target_include_directories(mergen_v2_stack_precision_tests SYSTEM PRIVATE ${LLVM
 target_compile_definitions(mergen_v2_stack_precision_tests PRIVATE ${LLVM_DEFINITIONS})
 target_link_libraries(mergen_v2_stack_precision_tests PRIVATE ${mergen_v2_jit_libraries})
 
+# Small guest programs for known weak spots. Open defects are pinned with their
+# current outcome; run the executable with --strict to list them as failures.
+add_mergen_v2_test(weak_spots tests/WeakSpotTests.cpp)
+target_include_directories(mergen_v2_weak_spots_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(mergen_v2_weak_spots_tests PRIVATE ${LLVM_DEFINITIONS})
+target_link_libraries(mergen_v2_weak_spots_tests PRIVATE ${mergen_v2_jit_libraries})
+set_tests_properties(weak_spots PROPERTIES TIMEOUT 300)
+
 # Protected sample binaries are local-only (see .gitignore). Each suite is
 # registered when its fixture directory exists; an incomplete directory still
 # fails its tests rather than skipping them.

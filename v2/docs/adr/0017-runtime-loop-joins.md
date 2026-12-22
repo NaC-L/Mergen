@@ -12,7 +12,7 @@ A join cannot reuse an earlier specialized snapshot: its SSA values, path predic
 
 Path lifting first runs its existing join-free specialization. If instruction-visit or decoded-byte limits are exhausted and runtime joins are permitted, it retries with cycle-local joins. Only resource exhaustion of that precision-preserving retry permits a final broader runtime-parent retry. Every stage uses the same limits and returns a successful result immediately; unsupported instructions, invalid code, and verification failures stop without further retries and retain their truthful diagnostics.
 
-The join-enabled worklist records scalar ancestry and runtime-fork generations and interns exact shadow-return continuation vectors. A runtime header family is `(guest VA, exact return context, hint context, Static image provenance)`; the provenance flag is false outside Static mode. A cycle-local eligible backward edge must repeat that family with an unresolved runtime fork since its ancestor. Its key encodes cached actual `ConstantInt` GPR bindings and at most 64 certified literal stack bytes, normalized into sorted destination-RSP-relative byte locations. Only current same-path facts with the same nonconstant affine RSP root qualify; absolute memory, unknown bytes, symbolic/select-valued registers, flags and constraints do not. Every edge must certify all literals and image trust seeded by its target header. Undecided Jcc, CMOV-selector routing, multi-candidate indirect dispatch, and multi-candidate RET routing all advance the generation.
+The join-enabled worklist records scalar ancestry and runtime-fork generations and interns exact shadow-return continuation vectors. A runtime header family is `(guest VA, exact return context, hint context, Static image provenance)`; the provenance flag is false outside Static mode. A cycle-local eligible backward edge must repeat that family with an unresolved runtime fork since its ancestor. Its key encodes cached actual `ConstantInt` GPR bindings and at most 64 certified literal stack bytes, normalized into sorted destination-RSP-relative byte locations. Only current same-path facts with the same nonconstant affine RSP root qualify; absolute memory, unknown bytes, symbolic/select-valued registers, flags and constraints do not. Every edge must certify all literals and image trust seeded by its target header. Undecided Jcc, CMOV-selector routing, multi-candidate indirect dispatch, multi-candidate RET routing, and completed host calls all advance the generation.
 
 With `recover_dispatch`, stack history remains witness-only across joins and is excluded from header keys and seeding. Literal GPR specialization remains enabled. Otherwise, seeded historical stack targets could bypass the recovery plane's actual-read and target-equality guards; merely retaining those unseeded bytes in keys would create versions based on facts their bodies cannot assume.
 
@@ -77,7 +77,10 @@ REP MOVS/STOS with known count and direction may expand into ordered scalar
 iterations when the existing visit and decoded-byte budgets cover every
 iteration. Overlapping copies preserve sequential behavior, and each fault
 publishes exactly the completed prefix. Unknown or unaffordable repetitions
-keep the runtime-loop path and its existing snapshot/provenance rules.
+keep the runtime-loop path. RCX, RSI, RDI and, for SCAS/CMPS, RFLAGS reload after
+it; every other cached register dominates the loop and keeps its value. Memory
+values are forgotten, but absolute ranges written earlier stay excluded from
+image expectations.
 
 Ordered scalar-DAG observations replay on bounded preferred states to discover
 later dispatch/RET arms. Same-entry, full-shadow, single-witness linear replay
@@ -375,7 +378,10 @@ Data-dependent algorithm branches and effectful handlers remain runtime code.
 
 All PHIs in a block are bound simultaneously, including cross-carried values.
 Edge PHIs and `SSAUpdater` preserve escaping calculations and prior-iteration
-definitions. Cloned instructions retain guest attribution; new unconditional
+definitions. A route may re-enter the block of an instruction whose earlier
+value it still carries, so planning carries only constants and other
+non-instruction values, and a clone reuses only values it created itself.
+Cloned instructions retain guest attribution; new unconditional
 edges do not invent path-specific recovery evidence. SCCP, InstCombine, ADCE,
 and SimplifyCFG clean up afterward without rerunning full O2 loop unrolling.
 The final module and optimized guest-address mappings are verified as before.

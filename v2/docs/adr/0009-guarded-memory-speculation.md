@@ -123,15 +123,34 @@ can suggest a file-backed interval plus one observed addend without scanning
 or unrolling the table. File words are demand-loaded and IAT bytes
 remain excluded. Unknown aliases retain historical guesses, never memory facts.
 Pure witness work is bounded by the existing instruction allowance; exhaustion
-leaves real target fallbacks and does not claim complete recovery.
+leaves real target fallbacks and does not claim complete recovery. At a branch
+the witnesses cannot decide, the edge leaving a loop is explored before the edge
+repeating it, so a loop that never settles cannot starve the code after it.
 
 Stale stores, aliases, callbacks or file bytes can make a witness inaccurate.
 Runtime equality prevents it from overriding the actual transfer, but optional
 candidates can still encounter unsupported/invalid code or exhaust native
-emission limits and fail the lift with its truthful diagnostic. There is no
-transactional candidate rollback or error suppression. Ordinary pre-join memory
-speculation retains code-9 mismatches. Omitting recovery disables hint allocation,
-derivation and candidate routing.
+emission limits and fail an explicitly requested recovery with its truthful
+diagnostic. There is no transactional candidate rollback. Ordinary pre-join
+memory speculation retains code-9 mismatches.
+
+Without the option, a Guarded lift is lifted a second time with recovery and
+runtime joins, unless `LiftOptions::retry_recovery` is cleared, in two cases: it
+leaves an indirect JMP at code 11, or its optimized code has more than 32 LLVM
+instructions per guest instruction because separate paths multiplied. A second
+lift for size alone may visit at most 32 instruction states per guest
+instruction; otherwise the limits are the same. The second result is used only
+if it adds a guarded target at such a JMP or halves an oversized result, keeps
+every indirect target the first one had, and does not newly route RETs (exit
+code 10 or a host call at a RET). Recovery replaces some exact target proofs
+with witnesses, so on its own it can lose targets; the second lift therefore
+starts with the JMP targets of the first as additional candidates. JMP
+candidates are shared by every return context of the same instruction, CALL
+candidates only within one, and each is still compared with the actual target.
+Otherwise, including when the second lift
+fails, the first result is returned unchanged. The recovery report's
+`recover_dispatch` tells which one was used. Static lifts, dispatch profiles and
+unresolved indirect CALLs alone never trigger the second lift.
 
 ## Consequences
 

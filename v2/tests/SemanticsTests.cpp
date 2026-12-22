@@ -1745,6 +1745,29 @@ bool testNewDeterministicBehavior(const LiftedRunner& lifted) {
   ok &= expect(exit && *exit == static_cast<std::uint32_t>(LiftExitCode::MemoryFault) &&
                    state.rip == kEntryVa && data.reads == reads_before,
                "MOVDQA rejects unaligned memory before invoking guest callback: " + error);
+  for (const std::uint8_t opcode : {0x28, 0x29}) {
+    const auto reads = data.reads;
+    const auto writes = data.writes;
+    const auto initial = state;
+    exit = lifted.run({0x66, 0x0f, opcode, 0}, state, error);
+    ok &= expect(exit && *exit == static_cast<std::uint32_t>(LiftExitCode::MemoryFault) &&
+                     state.rip == kEntryVa && data.reads == reads && data.writes == writes &&
+                     std::memcmp(state.xmm[0], initial.xmm[0], 16) == 0,
+                 "unaligned MOVAPD faults before either memory callback: " + error);
+  }
+  {
+    TestMemory memory{0x2000, Bytes{7, 9, 7}};
+    auto input = makeState(0, 0, kReservedOne | kCarry);
+    input.gpr[1] = 2;
+    input.gpr[6] = 0x2000;
+    input.gpr[7] = 0x2002;
+    exit = lifted.run({0xf3, 0xa6}, input, error, &memory);
+    ok &= expect(exit && *exit == static_cast<std::uint32_t>(LiftExitCode::MemoryFault) &&
+                     input.rip == kEntryVa && input.gpr[1] == 1 &&
+                     input.gpr[6] == 0x2001 && input.gpr[7] == 0x2003 &&
+                     (input.rflags & (kZero | kCarry)) == kZero,
+                 "REPE CMPSB faults without committing a partially read iteration: " + error);
+  }
   state = makeState(0, 0x1001, kReservedOne);
   const auto paddd_reads_before = data.reads;
   error.clear();
@@ -2885,6 +2908,292 @@ bool testNativeMemoryAndDivide(const LiftedRunner& lifted) {
   }
   return ok;
 }
+bool testNativeAdditionalSse2(const LiftedRunner& lifted, const NativeRunner& native) {
+  const auto base = reinterpret_cast<std::uint64_t>(native.data());
+  Bytes image(NativeRunner::kDataSize, 0);
+  std::uint64_t seed = 0x52acde003992fa01ULL;
+  bool ok = true;
+  struct BinaryForm {
+    const char* name;
+    std::uint8_t prefix;
+    std::uint8_t opcode;
+    bool shuffle = false;
+  };
+  const BinaryForm binary[] = {
+      {"ANDPS", 0, 0x54}, {"ANDPD", 0x66, 0x54}, {"ANDNPS", 0, 0x55},
+      {"ANDNPD", 0x66, 0x55}, {"ORPS", 0, 0x56}, {"ORPD", 0x66, 0x56},
+      {"XORPS", 0, 0x57}, {"XORPD", 0x66, 0x57}, {"PANDN", 0x66, 0xdf},
+      {"PCMPEQB", 0x66, 0x74}, {"PCMPEQW", 0x66, 0x75}, {"PCMPEQD", 0x66, 0x76},
+      {"PCMPGTB", 0x66, 0x64}, {"PCMPGTW", 0x66, 0x65},
+      {"PADDW", 0x66, 0xfd}, {"PSUBB", 0x66, 0xf8}, {"PSUBW", 0x66, 0xf9},
+      {"PMULLW", 0x66, 0xd5}, {"PUNPCKHBW", 0x66, 0x68}, {"PUNPCKHWD", 0x66, 0x69},
+      {"PUNPCKHDQ", 0x66, 0x6a}, {"PUNPCKHQDQ", 0x66, 0x6d},
+      {"PMAXUB", 0x66, 0xde}, {"PMINUB", 0x66, 0xda}, {"PMAXSW", 0x66, 0xee},
+      {"PMINSW", 0x66, 0xea}, {"SHUFPS", 0, 0xc6, true},
+      {"PACKUSWB", 0x66, 0x67}, {"PACKSSDW", 0x66, 0x6b},
+  };
+  for (const auto& form : binary) {
+    for (const bool memory : {false, true}) {
+      for (const bool boundary : {false, true}) {
+        auto state = makeState(0, base + 64, kReservedOne | kStatusMask);
+        for (unsigned lane = 0; lane < 16; ++lane) {
+          const std::uint8_t edge[] = {0, 0xff, 0x80, 0x7f};
+          state.xmm[0][lane] = boundary ? edge[lane % 4] : static_cast<std::uint8_t>(nextRandom(seed));
+          state.xmm[1][lane] = boundary && lane < 8 ? edge[lane % 4]
+                                                  : static_cast<std::uint8_t>(nextRandom(seed));
+        }
+        std::memcpy(image.data() + 64, state.xmm[1], 16);
+        Bytes code;
+        if (form.prefix != 0) {
+          code.push_back(form.prefix);
+        }
+        code.insert(code.end(), {0x0f, form.opcode, static_cast<std::uint8_t>(memory ? 0 : 0xc1)});
+        if (form.shuffle) {
+          code.push_back(boundary ? 0xff : 0x1b);
+        }
+        ok &= compareWithNative(lifted, native, form.name, code, state, {0}, 0,
+                                memory ? &image : nullptr, {0, 1});
+      }
+    }
+  }
+
+  auto state = makeState(0, base + 64, kReservedOne | kStatusMask);
+  for (unsigned lane = 0; lane < 16; ++lane) {
+    state.xmm[0][lane] = static_cast<std::uint8_t>(nextRandom(seed));
+    state.xmm[1][lane] = static_cast<std::uint8_t>(nextRandom(seed));
+  }
+  for (const auto& [name, code] : std::vector<std::pair<const char*, Bytes>>{
+           {"PMOVMSKB", {0x66, 0x0f, 0xd7, 0xc1}}, {"MOVMSKPS", {0x0f, 0x50, 0xc1}},
+           {"MOVMSKPD", {0x66, 0x0f, 0x50, 0xc1}}, {"MOVHLPS", {0x0f, 0x12, 0xc1}},
+           {"MOVLHPS", {0x0f, 0x16, 0xc1}}}) {
+    auto input = state;
+    input.gpr[0] = ~0ULL;
+    ok &= compareWithNative(lifted, native, name, code, input, {0}, 0, nullptr, {0, 1});
+  }
+
+  struct MoveForm {
+    const char* name;
+    std::uint8_t prefix;
+    std::uint8_t load;
+    std::uint8_t store;
+    bool registers;
+    bool aligned;
+  };
+  const MoveForm moves[] = {
+      {"MOVAPD", 0x66, 0x28, 0x29, true, true}, {"MOVUPD", 0x66, 0x10, 0x11, true, false},
+      {"MOVSS", 0xf3, 0x10, 0x11, true, false}, {"MOVSD", 0xf2, 0x10, 0x11, true, false},
+      {"MOVLPS", 0, 0x12, 0x13, false, false},  {"MOVHPS", 0, 0x16, 0x17, false, false},
+      {"MOVLPD", 0x66, 0x12, 0x13, false, false}, {"MOVHPD", 0x66, 0x16, 0x17, false, false},
+  };
+  for (const auto& form : moves) {
+    const auto offset = form.aligned ? 64 : 65;
+    state.gpr[0] = base + offset;
+    std::memcpy(image.data() + offset, state.xmm[1], 16);
+    for (const bool store : {false, true}) {
+      Bytes code;
+      if (form.prefix != 0) {
+        code.push_back(form.prefix);
+      }
+      code.insert(code.end(), {0x0f, store ? form.store : form.load, 0});
+      ok &= compareWithNative(lifted, native, form.name, code, state, {0}, 0, &image, {0, 1});
+      if (form.registers) {
+        code.back() = 0xc1;
+        ok &= compareWithNative(lifted, native, form.name, code, state, {0}, 0, nullptr, {0, 1});
+      }
+    }
+  }
+
+  struct ShiftForm {
+    const char* name;
+    std::uint8_t immediate;
+    std::uint8_t modrm;
+    std::uint8_t by_xmm;
+    std::uint8_t width;
+  };
+  const ShiftForm shifts[] = {
+      {"PSLLW", 0x71, 0xf0, 0xf1, 16}, {"PSLLD", 0x72, 0xf0, 0xf2, 32},
+      {"PSLLQ", 0x73, 0xf0, 0xf3, 64}, {"PSRLW", 0x71, 0xd0, 0xd1, 16},
+      {"PSRLD", 0x72, 0xd0, 0xd2, 32}, {"PSRLQ", 0x73, 0xd0, 0xd3, 64},
+      {"PSRAW", 0x71, 0xe0, 0xe1, 16}, {"PSRAD", 0x72, 0xe0, 0xe2, 32},
+      {"PSLLDQ", 0x73, 0xf8, 0, 16}, {"PSRLDQ", 0x73, 0xd8, 0, 16},
+  };
+  state.gpr[0] = base + 64;
+  for (const auto& form : shifts) {
+    for (const auto count : {std::uint64_t{0}, std::uint64_t{1},
+                            std::uint64_t{form.width - 1u}, std::uint64_t{form.width},
+                            std::uint64_t{255}}) {
+      ok &= compareWithNative(lifted, native, form.name,
+          {0x66, 0x0f, form.immediate, form.modrm, static_cast<std::uint8_t>(count)},
+          state, {0}, 0, nullptr, {0, 1});
+      if (form.by_xmm != 0) {
+        std::memcpy(state.xmm[1], &count, 8);
+        std::memcpy(image.data() + 64, state.xmm[1], 16);
+        ok &= compareWithNative(lifted, native, form.name, {0x66, 0x0f, form.by_xmm, 0xc1},
+                                state, {0}, 0, nullptr, {0, 1});
+        ok &= compareWithNative(lifted, native, form.name, {0x66, 0x0f, form.by_xmm, 0},
+                                state, {0}, 0, &image, {0, 1});
+      }
+    }
+  }
+  return ok;
+}
+
+#if defined(_WIN32)
+const NativeRunner* g_ud2_runner = nullptr;
+bool g_ud2_trapped = false;
+
+LONG CALLBACK skipExpectedUd2(EXCEPTION_POINTERS* info) {
+  if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION ||
+      g_ud2_runner == nullptr ||
+      reinterpret_cast<std::uint8_t*>(info->ContextRecord->Rip) != g_ud2_runner->code() + 5) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+  g_ud2_trapped = true;
+  info->ContextRecord->Rip += 2;
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+#endif
+
+bool testNativeAdditionalInteger(const LiftedRunner& lifted, const NativeRunner& native) {
+  const auto base = reinterpret_cast<std::uint64_t>(native.data());
+  Bytes image(NativeRunner::kDataSize, 0);
+  std::uint64_t seed = 0x20574689a8762310ULL;
+  for (auto& byte : image) {
+    byte = static_cast<std::uint8_t>(nextRandom(seed));
+  }
+  bool ok = true;
+  auto state = makeState(0, base + 64, kReservedOne | kStatusMask);
+  ok &= compareWithNative(lifted, native, "ENDBR, PREFETCH and fences",
+      {0xf3, 0x0f, 0x1e, 0xfa, 0xf3, 0x0f, 0x1e, 0xfb, 0x0f, 0x18, 0x00,
+       0x0f, 0x18, 0x08, 0x0f, 0x18, 0x10, 0x0f, 0x18, 0x18,
+       0x0f, 0x0d, 0x00, 0x0f, 0x0d, 0x08, 0x0f, 0x0d, 0x10,
+       0x0f, 0x18, 0x35, 0, 0, 0, 0, 0x0f, 0x18, 0x3d, 0, 0, 0, 0,
+       0x0f, 0xae, 0xe8, 0x0f, 0xae, 0xf0, 0x0f, 0xae, 0xf8}, state, {0}, 0, &image);
+  for (const std::uint8_t prefix : {0xf2, 0xf3}) {
+    for (const bool release : {false, true}) {
+      // The callee executes the prefixed RET on the hardware. Compare the
+      // final RSP, not the dead return slot (its code address differs).
+      const auto ret_length = static_cast<std::uint8_t>(release ? 4 : 2);
+      Bytes code{0xeb, ret_length, prefix, static_cast<std::uint8_t>(release ? 0xc2 : 0xc3)};
+      if (release) {
+        code.insert(code.end(), {8, 0, 0x51}); // RET 8; caller pushes one argument.
+      }
+      const auto displacement = -static_cast<std::uint32_t>(ret_length + 5 + (release ? 1 : 0));
+      code.push_back(0xe8);
+      appendImm32(code, displacement);
+      auto lifted_state = state;
+      lifted_state.gpr[4] = base + 2048;
+      auto native_state = lifted_state;
+      TestMemory memory{base, image};
+      std::string error;
+      const auto exit = lifted.run(code, lifted_state, error, &memory);
+      ok &= expect(native.run(code, {1, 4}, native_state) && exit &&
+                       *exit == static_cast<std::uint32_t>(LiftExitCode::ReturnPending) &&
+                       lifted_state.gpr[4] == native_state.gpr[4] &&
+                       (lifted_state.rflags & kStatusMask) == (native_state.rflags & kStatusMask),
+                   "prefixed RET preserves the caller's state: " + error);
+    }
+  }
+  for (const std::uint64_t count : {0ULL, 1ULL, 0x100000000ULL}) {
+    state.gpr[1] = count;
+    ok &= compareWithNative(lifted, native, "JRCXZ preserves RCX and flags",
+                            {0xe3, 5, 0xb8, 1, 2, 3, 4}, state, {0, 1}, 0);
+  }
+  {
+    std::string error;
+    Bytes code{0xb8, 42, 0, 0, 0, 0x0f, 0x0b};
+#if defined(_WIN32)
+    auto native_state = state;
+    if (const PVOID handler = AddVectoredExceptionHandler(1, skipExpectedUd2)) {
+      g_ud2_runner = &native;
+      g_ud2_trapped = false;
+      const bool ran = native.run(code, {0}, native_state);
+      g_ud2_runner = nullptr;
+      RemoveVectoredExceptionHandler(handler);
+      ok &= expect(ran && g_ud2_trapped && native_state.gpr[0] == 42,
+                   "UD2 traps after the preceding native write");
+    } else {
+      ok &= expect(false, "UD2 native oracle installs a vectored exception handler");
+    }
+#endif
+    code.push_back(0x06); // Unsupported junk after a terminal instruction.
+    const auto exit = lifted.run(code, state, error);
+    ok &= expect(exit && *exit == static_cast<std::uint32_t>(LiftExitCode::InvalidInstruction) &&
+                     state.gpr[0] == 42 && state.rip == kEntryVa + 5,
+                 "UD2 terminates traversal and commits preceding effects: " + error);
+  }
+
+  for (const auto width : {8, 16, 32, 64}) {
+    Bytes width_prefix;
+    if (width == 16 || width == 64) {
+      width_prefix.push_back(width == 16 ? 0x66 : 0x48);
+    }
+    for (const bool backwards : {false, true}) {
+      state = makeState(0, nextRandom(seed), kReservedOne | kCarry | (backwards ? 0x400 : 0));
+      state.gpr[6] = base + 80;
+      state.gpr[7] = base + 160;
+      Bytes lods = width_prefix;
+      lods.push_back(width == 8 ? 0xac : 0xad);
+      ok &= compareWithNative(lifted, native, "LODS", lods, state, {0, 6}, 0, &image);
+      for (const std::uint8_t prefix : {0, 0xf2, 0xf3}) {
+        Bytes cmps = width_prefix;
+        if (prefix != 0) {
+          cmps.insert(cmps.begin(), prefix);
+        }
+        cmps.push_back(width == 8 ? 0xa6 : 0xa7);
+        for (const auto count : {0u, 3u}) {
+          state.gpr[1] = count;
+          ok &= compareWithNative(lifted, native, "CMPS", cmps, state, {1, 6, 7}, 0, &image);
+        }
+      }
+    }
+    for (const auto& [name, encoded] : std::vector<std::pair<const char*, Bytes>>{
+             {"LOCK ADD", {static_cast<std::uint8_t>(width == 8 ? 0x00 : 0x01), 0x08}},
+             {"LOCK ADC", {static_cast<std::uint8_t>(width == 8 ? 0x10 : 0x11), 0x08}},
+             {"LOCK INC", {static_cast<std::uint8_t>(width == 8 ? 0xfe : 0xff), 0x00}},
+             {"LOCK DEC", {static_cast<std::uint8_t>(width == 8 ? 0xfe : 0xff), 0x08}},
+             {"LOCK XADD", {0x0f, static_cast<std::uint8_t>(width == 8 ? 0xc0 : 0xc1), 0x08}}}) {
+      Bytes code{0xf0};
+      code.insert(code.end(), width_prefix.begin(), width_prefix.end());
+      code.insert(code.end(), encoded.begin(), encoded.end());
+      state = makeState(0, base + 64, kReservedOne | kCarry);
+      state.gpr[1] = ~0ULL;
+      ok &= compareWithNative(lifted, native, name, code, state, {0, 1}, 0, &image);
+    }
+    if (width != 8) {
+      for (const auto opcode : {0xf0, 0xf1}) {
+        Bytes code = width_prefix;
+        code.insert(code.end(), {0x0f, 0x38, static_cast<std::uint8_t>(opcode), 0x08});
+        ok &= compareWithNative(lifted, native, "MOVBE", code, state, {0, 1}, 0, &image);
+      }
+    }
+  }
+
+  for (const std::uint8_t wide : {0, 0x80}) {
+    for (const auto count : {0ULL, 31ULL, 32ULL, 63ULL, 64ULL, 255ULL}) {
+      state = makeState(0, base + 64, kReservedOne | kStatusMask);
+      state.gpr[1] = nextRandom(seed) | (1ULL << 63);
+      state.gpr[2] = count;
+      for (const bool memory : {false, true}) {
+        const auto rm = static_cast<std::uint8_t>(memory ? 0 : 0xc1);
+        const auto* window = memory ? &image : nullptr;
+        for (const std::uint8_t pp : {1, 2, 3}) {
+          ok &= compareWithNative(lifted, native, "SHLX/SARX/SHRX",
+                                  {0xc4, 0xe2, static_cast<std::uint8_t>(wide | 0x68 | pp),
+                                   0xf7, rm}, state, {0, 1, 2}, 0, window);
+        }
+        ok &= compareWithNative(lifted, native, "RORX",
+                                {0xc4, 0xe3, static_cast<std::uint8_t>(wide | 0x7b), 0xf0, rm,
+                                 static_cast<std::uint8_t>(count)}, state, {0, 1, 2}, 0, window);
+        ok &= compareWithNative(lifted, native, "MULX",
+                                {0xc4, 0xe2, static_cast<std::uint8_t>(wide | 0x6b), 0xf6, rm},
+                                state, {0, 1, 2}, 0, window);
+      }
+    }
+  }
+  return ok;
+}
+
 bool testNativeNewInstructionFamilies(const LiftedRunner& lifted) {
   NativeRunner native;
   if (!expect(native.available(), "extended native oracle is available")) {
@@ -2895,7 +3204,8 @@ bool testNativeNewInstructionFamilies(const LiftedRunner& lifted) {
   for (std::size_t i = 0; i < image.size(); ++i) {
     image[i] = static_cast<std::uint8_t>((i * 17 + 3) & 0xff);
   }
-  bool ok = true;
+  bool ok = testNativeAdditionalInteger(lifted, native);
+  ok &= testNativeAdditionalSse2(lifted, native);
 
   auto state = makeState(0, base + 64, kReservedOne | kCarry);
   state.gpr[1] = 65;
@@ -3190,8 +3500,28 @@ bool testNativeScalarFloatingPoint(const LiftedRunner& lifted) {
     const char* name;
     Bytes code;
     bool single;
+    bool unary = false;
+    bool integer = false;
   };
   const std::vector<Form> forms = {
+      {"CVTSI2SD r32", {0xf2, 0x0f, 0x2a, 0xc0}, false, true, true},
+      {"CVTSI2SD r64", {0xf2, 0x48, 0x0f, 0x2a, 0xc0}, false, true, true},
+      {"CVTSI2SS r32", {0xf3, 0x0f, 0x2a, 0xc0}, true, true, true},
+      {"CVTSI2SS r64", {0xf3, 0x48, 0x0f, 0x2a, 0xc0}, false, true, true},
+      {"CVTSS2SD", {0xf3, 0x0f, 0x5a, 0xc1}, true, true},
+      {"CVTSD2SS", {0xf2, 0x0f, 0x5a, 0xc1}, false, true},
+      {"UCOMISD", {0x66, 0x0f, 0x2e, 0xc1}, false},
+      {"UCOMISS", {0x0f, 0x2e, 0xc1}, true},
+      {"COMISD", {0x66, 0x0f, 0x2f, 0xc1}, false},
+      {"COMISS", {0x0f, 0x2f, 0xc1}, true},
+      {"DIVSD", {0xf2, 0x0f, 0x5e, 0xc1}, false},
+      {"DIVSS", {0xf3, 0x0f, 0x5e, 0xc1}, true},
+      {"SQRTSD", {0xf2, 0x0f, 0x51, 0xc1}, false, true},
+      {"SQRTSS", {0xf3, 0x0f, 0x51, 0xc1}, true, true},
+      {"MINSD", {0xf2, 0x0f, 0x5d, 0xc1}, false},
+      {"MINSS", {0xf3, 0x0f, 0x5d, 0xc1}, true},
+      {"MAXSD", {0xf2, 0x0f, 0x5f, 0xc1}, false},
+      {"MAXSS", {0xf3, 0x0f, 0x5f, 0xc1}, true},
       {"ADDSD xmm0, xmm1", {0xf2, 0x0f, 0x58, 0xc1}, false},
       {"ADDSS xmm0, xmm1", {0xf3, 0x0f, 0x58, 0xc1}, true},
       {"SUBSD xmm0, xmm1", {0xf2, 0x0f, 0x5c, 0xc1}, false},
@@ -3216,9 +3546,11 @@ bool testNativeScalarFloatingPoint(const LiftedRunner& lifted) {
     std::size_t cases = 0;
     std::size_t mismatches = 0;
     for (const std::uint32_t mode : modes) {
-      for (const std::uint64_t a : values) {
+      for (std::size_t index = 0; index < (form.unary ? 1 : values.size()); ++index) {
+        const std::uint64_t a = values[index];
         for (const std::uint64_t b : values) {
-          GuestCpuStateV1 initial = makeState(0, 0x5555555555555555ULL, kReservedOne);
+          GuestCpuStateV1 initial = makeState(
+              0, form.integer ? b : 0x5555555555555555ULL, kReservedOne | kStatusMask);
           for (unsigned i = 0; i < 16; ++i) {
             initial.xmm[0][i] = static_cast<std::uint8_t>(0xa0 + i);
             initial.xmm[1][i] = static_cast<std::uint8_t>(0xc0 + i);
@@ -3246,6 +3578,7 @@ bool testNativeScalarFloatingPoint(const LiftedRunner& lifted) {
           const bool same = exit && *exit == expected_exit &&
                             lifted_state.gpr[0] == native_state.gpr[0] &&
                             std::memcmp(lifted_state.xmm[0], native_state.xmm[0], 16) == 0 &&
+                            (lifted_state.rflags & kStatusMask) == (native_state.rflags & kStatusMask) &&
                             lifted_state.mxcsr == native_state.mxcsr;
           if (!same && ++mismatches <= 12) {
             std::uint64_t lifted_low = 0;
@@ -3284,9 +3617,21 @@ bool testNativeScalarFloatingPoint(const LiftedRunner& lifted) {
   const std::uint64_t addend = 0x3ff8000000000000ULL;
   const std::uint32_t factor = 0x40400000;
   std::memcpy(image.data() + 67, &addend, 8);
-  std::memcpy(image.data() + 81, &factor, 4);
   GuestCpuStateV1 state = makeState(0, base + 67, kReservedOne);
   state.gpr[1] = base + 81;
+  for (const auto& form : forms) {
+    Bytes code = form.code;
+    code.back() = 1; // [rcx], unaligned and disjoint from every destination.
+    auto input = state;
+    const std::uint64_t value = form.integer ? 0x0000abc000000001ULL
+                              : form.single ? 0x40228c81ULL : 0x40023abc928aac01ULL;
+    std::memcpy(image.data() + 81, &value, 8);
+    const std::uint64_t initial = form.single ? 0x80000000ULL : 0x8000000000000000ULL;
+    std::memcpy(input.xmm[0], &initial, 8);
+    input.mxcsr |= 2U << 13;
+    ok &= compareWithNative(lifted, native, form.name, code, input, {0, 1}, 0, &image, {0, 1});
+  }
+  std::memcpy(image.data() + 81, &factor, 4);
   const std::uint64_t two = 0x4000000000000000ULL;
   std::memcpy(state.xmm[0], &two, 8);
   const std::uint32_t half = 0x3f000000;

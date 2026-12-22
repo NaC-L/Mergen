@@ -185,19 +185,26 @@ std::optional<Diagnostic> validatePrefixPolicy(const PrefixInfo& prefixes,
   const std::optional<std::uint8_t> second =
       secondOpcodeByte(prefixes, bytes);
   if (prefixes.lock) {
-    const bool cmpxchg = prefixes.first == 0x0f &&
-                         (!second || *second == 0xb0 || *second == 0xb1);
-    const bool sub_register = prefixes.first == 0x28 || prefixes.first == 0x29;
-    const bool sub_immediate = prefixes.first == 0x80 || prefixes.first == 0x81 ||
-                               prefixes.first == 0x83;
-    const std::size_t modrm_offset = prefixes.opcode_offset + (cmpxchg ? 2 : 1);
-    if (prefixes.repeat != 0 || (!cmpxchg && !sub_register && !sub_immediate) ||
-        (modrm_offset < bytes.size() &&
-         ((bytes[modrm_offset] & 0xc0) == 0xc0 ||
-          (sub_immediate && ((bytes[modrm_offset] >> 3) & 0x07) != 5)))) {
-      return decodeError(
-          DiagnosticCode::DecodeUnsupportedPrefix, address,
-          "LOCK is supported only on memory CMPXCHG or SUB without HLE prefixes");
+    const auto first = prefixes.first;
+    const bool exchange = first == 0x0f &&
+        (!second || *second == 0xb0 || *second == 0xb1 ||
+         *second == 0xc0 || *second == 0xc1);
+    const bool alu_register = first == 0x00 || first == 0x01 ||
+        first == 0x10 || first == 0x11 || first == 0x28 || first == 0x29;
+    const bool alu_immediate = first == 0x80 || first == 0x81 || first == 0x83;
+    const bool unary = first == 0xfe || first == 0xff;
+    const std::size_t modrm_offset = prefixes.opcode_offset + (exchange ? 2 : 1);
+    bool accepted = exchange || alu_register || alu_immediate || unary;
+    if (modrm_offset < bytes.size()) {
+      const auto modrm = bytes[modrm_offset];
+      const auto group = (modrm >> 3) & 7;
+      accepted &= (modrm & 0xc0) != 0xc0 &&
+                  (!alu_immediate || group == 0 || group == 2 || group == 5) &&
+                  (!unary || group <= 1);
+    }
+    if (prefixes.repeat != 0 || !accepted) {
+      return decodeError(DiagnosticCode::DecodeUnsupportedPrefix, address,
+                         "LOCK requires a supported memory operation without HLE prefixes");
     }
   }
   const bool gs_mov = prefixes.segment == 0x65 &&
@@ -225,8 +232,10 @@ std::optional<Diagnostic> validatePrefixPolicy(const PrefixInfo& prefixes,
   if (prefixes.repeat != 0) {
     bool accepted = false;
     if (prefixes.first == 0xa4 || prefixes.first == 0xa5 ||
+        prefixes.first == 0xa6 || prefixes.first == 0xa7 ||
         prefixes.first == 0xaa || prefixes.first == 0xab ||
-        prefixes.first == 0xae || prefixes.first == 0xaf) {
+        prefixes.first == 0xae || prefixes.first == 0xaf ||
+        prefixes.first == 0xc2 || prefixes.first == 0xc3) {
       accepted = true;
     } else if (prefixes.first == 0x90) {
       accepted = prefixes.repeat == 0xf3 && !prefixes.operand_size &&
@@ -237,12 +246,12 @@ std::optional<Diagnostic> validatePrefixPolicy(const PrefixInfo& prefixes,
            prefixes.repeat == 0xf3 && !prefixes.operand_size) ||
           (*second == 0x70 && prefixes.repeat == 0xf2 &&
            !prefixes.operand_size) ||
-          ((*second == 0x58 || *second == 0x5c) &&
-           (prefixes.repeat == 0xf2 || prefixes.repeat == 0xf3) && !prefixes.operand_size) ||
-          (*second == 0x2c && (prefixes.repeat == 0xf2 || prefixes.repeat == 0xf3) &&
-           !prefixes.operand_size) ||
-          (*second == 0x59 && (prefixes.repeat == 0xf2 || prefixes.repeat == 0xf3) &&
-           !prefixes.operand_size) ||
+          ((*second == 0x10 || *second == 0x11 || *second == 0x2a ||
+            *second == 0x2c || *second == 0x51 || *second == 0x58 || *second == 0x59 ||
+            *second == 0x5a || *second == 0x5c || *second == 0x5d ||
+            *second == 0x5e || *second == 0x5f) && !prefixes.operand_size) ||
+          (*second == 0x1e && prefixes.repeat == 0xf3 && !prefixes.operand_size &&
+           !prefixes.has_rex) ||
           (*second == 0xb8 && prefixes.repeat == 0xf3) ||
           ((*second == 0xbc || *second == 0xbd) &&
            prefixes.repeat == 0xf3);
@@ -315,7 +324,7 @@ std::optional<Result<DecodedInstruction>> classifyControlOrReserved(
     return fail(DiagnosticCode::DecodeCallUnsupported, address,
                 "far CALL is invalid in 64-bit mode");
   }
-  if (prefixes.first == 0xe3 || prefixes.first == 0xea ||
+  if (prefixes.first == 0xea ||
       prefixes.first == 0xca ||
       prefixes.first == 0xcb) {
     return fail(DiagnosticCode::DecodeUnsupportedControlFlow, address,
@@ -799,9 +808,21 @@ std::optional<Opcode> mapMnemonic(const ZydisDecodedInstruction& instruction) {
     return Opcode::Popfq;
   case ZYDIS_MNEMONIC_MOVSB:
   case ZYDIS_MNEMONIC_MOVSW:
-  case ZYDIS_MNEMONIC_MOVSD:
   case ZYDIS_MNEMONIC_MOVSQ:
     return Opcode::Movs;
+  case ZYDIS_MNEMONIC_MOVSD:
+    return instruction.opcode_map == ZYDIS_OPCODE_MAP_DEFAULT ? Opcode::Movs : Opcode::Movsd;
+  case ZYDIS_MNEMONIC_LODSB:
+  case ZYDIS_MNEMONIC_LODSW:
+  case ZYDIS_MNEMONIC_LODSD:
+  case ZYDIS_MNEMONIC_LODSQ:
+    return Opcode::Lods;
+  case ZYDIS_MNEMONIC_CMPSB:
+  case ZYDIS_MNEMONIC_CMPSW:
+  case ZYDIS_MNEMONIC_CMPSD:
+  case ZYDIS_MNEMONIC_CMPSQ:
+    return instruction.opcode_map == ZYDIS_OPCODE_MAP_DEFAULT
+               ? std::optional{Opcode::Cmps} : std::nullopt;
   case ZYDIS_MNEMONIC_STOSB:
   case ZYDIS_MNEMONIC_STOSW:
   case ZYDIS_MNEMONIC_STOSD:
@@ -878,6 +899,164 @@ std::optional<Opcode> mapMnemonic(const ZydisDecodedInstruction& instruction) {
     return Opcode::Cvttsd2si;
   case ZYDIS_MNEMONIC_CVTTSS2SI:
     return Opcode::Cvttss2si;
+  case ZYDIS_MNEMONIC_ENDBR64:
+  case ZYDIS_MNEMONIC_ENDBR32:
+  case ZYDIS_MNEMONIC_PREFETCH:
+  case ZYDIS_MNEMONIC_PREFETCHIT0:
+  case ZYDIS_MNEMONIC_PREFETCHIT1:
+  case ZYDIS_MNEMONIC_PREFETCHNTA:
+  case ZYDIS_MNEMONIC_PREFETCHT0:
+  case ZYDIS_MNEMONIC_PREFETCHT1:
+  case ZYDIS_MNEMONIC_PREFETCHT2:
+  case ZYDIS_MNEMONIC_PREFETCHW:
+  case ZYDIS_MNEMONIC_PREFETCHWT1:
+  case ZYDIS_MNEMONIC_LFENCE:
+  case ZYDIS_MNEMONIC_MFENCE:
+  case ZYDIS_MNEMONIC_SFENCE:
+    return Opcode::Nop;
+  case ZYDIS_MNEMONIC_UD2:
+    return Opcode::Ud2;
+  case ZYDIS_MNEMONIC_JRCXZ:
+    return Opcode::Jrcxz;
+  case ZYDIS_MNEMONIC_ANDPS:
+  case ZYDIS_MNEMONIC_ANDPD:
+    return Opcode::Pand;
+  case ZYDIS_MNEMONIC_ANDNPS:
+  case ZYDIS_MNEMONIC_ANDNPD:
+  case ZYDIS_MNEMONIC_PANDN:
+    return Opcode::Pandn;
+  case ZYDIS_MNEMONIC_ORPS:
+  case ZYDIS_MNEMONIC_ORPD:
+    return Opcode::Por;
+  case ZYDIS_MNEMONIC_XORPS:
+  case ZYDIS_MNEMONIC_XORPD:
+    return Opcode::Pxor;
+  case ZYDIS_MNEMONIC_MOVAPD:
+    return Opcode::Movaps;
+  case ZYDIS_MNEMONIC_MOVUPD:
+    return Opcode::Movups;
+  case ZYDIS_MNEMONIC_MOVHPD:
+  case ZYDIS_MNEMONIC_MOVHPS:
+    return Opcode::Movhps;
+  case ZYDIS_MNEMONIC_MOVLPD:
+  case ZYDIS_MNEMONIC_MOVLPS:
+    return Opcode::Movlps;
+  case ZYDIS_MNEMONIC_MOVHLPS:
+    return Opcode::Movhlps;
+  case ZYDIS_MNEMONIC_MOVLHPS:
+    return Opcode::Movlhps;
+  case ZYDIS_MNEMONIC_MOVSS:
+    return Opcode::Movss;
+  case ZYDIS_MNEMONIC_SHLX:
+    return Opcode::Shlx;
+  case ZYDIS_MNEMONIC_SHRX:
+    return Opcode::Shrx;
+  case ZYDIS_MNEMONIC_SARX:
+    return Opcode::Sarx;
+  case ZYDIS_MNEMONIC_RORX:
+    return Opcode::Rorx;
+  case ZYDIS_MNEMONIC_MULX:
+    return Opcode::Mulx;
+  case ZYDIS_MNEMONIC_MOVBE:
+    return Opcode::Movbe;
+  case ZYDIS_MNEMONIC_PCMPEQB:
+    return Opcode::Pcmpeqb;
+  case ZYDIS_MNEMONIC_PCMPEQW:
+    return Opcode::Pcmpeqw;
+  case ZYDIS_MNEMONIC_PCMPEQD:
+    return Opcode::Pcmpeqd;
+  case ZYDIS_MNEMONIC_PCMPGTB:
+    return Opcode::Pcmpgtb;
+  case ZYDIS_MNEMONIC_PCMPGTW:
+    return Opcode::Pcmpgtw;
+  case ZYDIS_MNEMONIC_PMOVMSKB:
+    return Opcode::Pmovmskb;
+  case ZYDIS_MNEMONIC_MOVMSKPS:
+    return Opcode::Movmskps;
+  case ZYDIS_MNEMONIC_MOVMSKPD:
+    return Opcode::Movmskpd;
+  case ZYDIS_MNEMONIC_PADDW:
+    return Opcode::Paddw;
+  case ZYDIS_MNEMONIC_PSUBB:
+    return Opcode::Psubb;
+  case ZYDIS_MNEMONIC_PSUBW:
+    return Opcode::Psubw;
+  case ZYDIS_MNEMONIC_PMULLW:
+    return Opcode::Pmullw;
+  case ZYDIS_MNEMONIC_PSLLDQ:
+    return Opcode::Pslldq;
+  case ZYDIS_MNEMONIC_PSRLDQ:
+    return Opcode::Psrldq;
+  case ZYDIS_MNEMONIC_PSLLW:
+    return Opcode::Psllw;
+  case ZYDIS_MNEMONIC_PSLLD:
+    return Opcode::Pslld;
+  case ZYDIS_MNEMONIC_PSLLQ:
+    return Opcode::Psllq;
+  case ZYDIS_MNEMONIC_PSRLW:
+    return Opcode::Psrlw;
+  case ZYDIS_MNEMONIC_PSRLD:
+    return Opcode::Psrld;
+  case ZYDIS_MNEMONIC_PSRLQ:
+    return Opcode::Psrlq;
+  case ZYDIS_MNEMONIC_PSRAW:
+    return Opcode::Psraw;
+  case ZYDIS_MNEMONIC_PSRAD:
+    return Opcode::Psrad;
+  case ZYDIS_MNEMONIC_PUNPCKHBW:
+    return Opcode::Punpckhbw;
+  case ZYDIS_MNEMONIC_PUNPCKHWD:
+    return Opcode::Punpckhwd;
+  case ZYDIS_MNEMONIC_PUNPCKHDQ:
+    return Opcode::Punpckhdq;
+  case ZYDIS_MNEMONIC_PUNPCKHQDQ:
+    return Opcode::Punpckhqdq;
+  case ZYDIS_MNEMONIC_PMAXUB:
+    return Opcode::Pmaxub;
+  case ZYDIS_MNEMONIC_PMINUB:
+    return Opcode::Pminub;
+  case ZYDIS_MNEMONIC_PMAXSW:
+    return Opcode::Pmaxsw;
+  case ZYDIS_MNEMONIC_PMINSW:
+    return Opcode::Pminsw;
+  case ZYDIS_MNEMONIC_SHUFPS:
+    return Opcode::Shufps;
+  case ZYDIS_MNEMONIC_PACKUSWB:
+    return Opcode::Packuswb;
+  case ZYDIS_MNEMONIC_PACKSSDW:
+    return Opcode::Packssdw;
+  case ZYDIS_MNEMONIC_CVTSI2SD:
+    return Opcode::Cvtsi2sd;
+  case ZYDIS_MNEMONIC_CVTSI2SS:
+    return Opcode::Cvtsi2ss;
+  case ZYDIS_MNEMONIC_CVTSS2SD:
+    return Opcode::Cvtss2sd;
+  case ZYDIS_MNEMONIC_CVTSD2SS:
+    return Opcode::Cvtsd2ss;
+  case ZYDIS_MNEMONIC_UCOMISD:
+    return Opcode::Ucomisd;
+  case ZYDIS_MNEMONIC_UCOMISS:
+    return Opcode::Ucomiss;
+  case ZYDIS_MNEMONIC_COMISD:
+    return Opcode::Comisd;
+  case ZYDIS_MNEMONIC_COMISS:
+    return Opcode::Comiss;
+  case ZYDIS_MNEMONIC_MINSD:
+    return Opcode::Minsd;
+  case ZYDIS_MNEMONIC_MINSS:
+    return Opcode::Minss;
+  case ZYDIS_MNEMONIC_MAXSD:
+    return Opcode::Maxsd;
+  case ZYDIS_MNEMONIC_MAXSS:
+    return Opcode::Maxss;
+  case ZYDIS_MNEMONIC_DIVSD:
+    return Opcode::Divsd;
+  case ZYDIS_MNEMONIC_DIVSS:
+    return Opcode::Divss;
+  case ZYDIS_MNEMONIC_SQRTSD:
+    return Opcode::Sqrtsd;
+  case ZYDIS_MNEMONIC_SQRTSS:
+    return Opcode::Sqrtss;
   case ZYDIS_MNEMONIC_PAUSE:
     return Opcode::Pause;
   case ZYDIS_MNEMONIC_CALL:
@@ -943,10 +1122,14 @@ bool supportedDefaultEncoding(std::uint8_t raw, Opcode opcode) {
   case 0xa3:
   case 0xa4:
   case 0xa5:
+  case 0xa6:
+  case 0xa7:
   case 0xa8:
   case 0xa9:
   case 0xaa:
   case 0xab:
+  case 0xac:
+  case 0xad:
   case 0xae:
   case 0xaf:
   case 0xc0:
@@ -963,6 +1146,7 @@ bool supportedDefaultEncoding(std::uint8_t raw, Opcode opcode) {
   case 0xe0:
   case 0xe1:
   case 0xe2:
+  case 0xe3:
   case 0xe8:
   case 0xe9:
   case 0xeb:
@@ -990,11 +1174,114 @@ bool supported0FEncoding(std::uint8_t raw, Opcode opcode) {
   switch (raw) {
   case 0x01:
     return opcode == Opcode::Xgetbv;
+  case 0x0b:
+    return opcode == Opcode::Ud2;
+  case 0x0d:
+  case 0x18:
+  case 0x1e:
+  case 0x1f:
+  case 0xae:
+    return opcode == Opcode::Nop;
   case 0x10:
   case 0x11:
-    return opcode == Opcode::Movups;
-  case 0x1f:
-    return opcode == Opcode::Nop;
+    return opcode == Opcode::Movups || opcode == Opcode::Movss || opcode == Opcode::Movsd;
+  case 0x12:
+  case 0x13:
+    return opcode == Opcode::Movlps || opcode == Opcode::Movhlps;
+  case 0x16:
+  case 0x17:
+    return opcode == Opcode::Movhps || opcode == Opcode::Movlhps;
+  case 0x54:
+    return opcode == Opcode::Pand;
+  case 0x55:
+  case 0xdf:
+    return opcode == Opcode::Pandn;
+  case 0x56:
+    return opcode == Opcode::Por;
+  case 0x57:
+    return opcode == Opcode::Pxor;
+  case 0x74:
+    return opcode == Opcode::Pcmpeqb;
+  case 0x75:
+    return opcode == Opcode::Pcmpeqw;
+  case 0x76:
+    return opcode == Opcode::Pcmpeqd;
+  case 0x64:
+    return opcode == Opcode::Pcmpgtb;
+  case 0x65:
+    return opcode == Opcode::Pcmpgtw;
+  case 0xd7:
+    return opcode == Opcode::Pmovmskb;
+  case 0x50:
+    return opcode == Opcode::Movmskps || opcode == Opcode::Movmskpd;
+  case 0xfd:
+    return opcode == Opcode::Paddw;
+  case 0xf8:
+    return opcode == Opcode::Psubb;
+  case 0xf9:
+    return opcode == Opcode::Psubw;
+  case 0xd5:
+    return opcode == Opcode::Pmullw;
+  case 0x73:
+    return opcode == Opcode::Pslldq || opcode == Opcode::Psrldq || opcode == Opcode::Psllq || opcode == Opcode::Psrlq;
+  case 0x71:
+    return opcode == Opcode::Psllw || opcode == Opcode::Psrlw || opcode == Opcode::Psraw;
+  case 0xf1:
+    return opcode == Opcode::Psllw;
+  case 0x72:
+    return opcode == Opcode::Pslld || opcode == Opcode::Psrld || opcode == Opcode::Psrad;
+  case 0xf2:
+    return opcode == Opcode::Pslld;
+  case 0xf3:
+    return opcode == Opcode::Psllq;
+  case 0xd1:
+    return opcode == Opcode::Psrlw;
+  case 0xd2:
+    return opcode == Opcode::Psrld;
+  case 0xd3:
+    return opcode == Opcode::Psrlq;
+  case 0xe1:
+    return opcode == Opcode::Psraw;
+  case 0xe2:
+    return opcode == Opcode::Psrad;
+  case 0x68:
+    return opcode == Opcode::Punpckhbw;
+  case 0x69:
+    return opcode == Opcode::Punpckhwd;
+  case 0x6a:
+    return opcode == Opcode::Punpckhdq;
+  case 0x6d:
+    return opcode == Opcode::Punpckhqdq;
+  case 0xde:
+    return opcode == Opcode::Pmaxub;
+  case 0xda:
+    return opcode == Opcode::Pminub;
+  case 0xee:
+    return opcode == Opcode::Pmaxsw;
+  case 0xea:
+    return opcode == Opcode::Pminsw;
+  case 0xc6:
+    return opcode == Opcode::Shufps;
+  case 0x67:
+    return opcode == Opcode::Packuswb;
+  case 0x6b:
+    return opcode == Opcode::Packssdw;
+  case 0x2a:
+    return opcode == Opcode::Cvtsi2sd || opcode == Opcode::Cvtsi2ss;
+  case 0x5a:
+    return opcode == Opcode::Cvtss2sd || opcode == Opcode::Cvtsd2ss;
+  case 0x2e:
+    return opcode == Opcode::Ucomisd || opcode == Opcode::Ucomiss;
+  case 0x2f:
+    return opcode == Opcode::Comisd || opcode == Opcode::Comiss;
+  case 0x5d:
+    return opcode == Opcode::Minsd || opcode == Opcode::Minss;
+  case 0x5f:
+    return opcode == Opcode::Maxsd || opcode == Opcode::Maxss;
+  case 0x51:
+    return opcode == Opcode::Sqrtsd || opcode == Opcode::Sqrtss;
+  case 0x5e:
+    return opcode == Opcode::Divsd || opcode == Opcode::Divss;
   case 0x28:
   case 0x29:
     return opcode == Opcode::Movaps;
@@ -1088,6 +1375,9 @@ bool supported0FEncoding(std::uint8_t raw, Opcode opcode) {
 bool isSupportedEncoding(const ZydisDecodedInstruction& instruction,
                          Opcode opcode) {
   if (instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_VEX) {
+    if (instruction.opcode_map == ZYDIS_OPCODE_MAP_0F3A) {
+      return instruction.opcode == 0xf0 && opcode == Opcode::Rorx;
+    }
     if (instruction.opcode_map != ZYDIS_OPCODE_MAP_0F38) {
       return false;
     }
@@ -1100,8 +1390,11 @@ bool isSupportedEncoding(const ZydisDecodedInstruction& instruction,
     case 0xf5:
       return opcode == Opcode::Bzhi || opcode == Opcode::Pext ||
              opcode == Opcode::Pdep;
+    case 0xf6:
+      return opcode == Opcode::Mulx;
     case 0xf7:
-      return opcode == Opcode::Bextr;
+      return opcode == Opcode::Bextr || opcode == Opcode::Shlx ||
+             opcode == Opcode::Shrx || opcode == Opcode::Sarx;
     default:
       return false;
     }
@@ -1118,7 +1411,9 @@ bool isSupportedEncoding(const ZydisDecodedInstruction& instruction,
   if (instruction.opcode_map == ZYDIS_OPCODE_MAP_0F) {
     return supported0FEncoding(instruction.opcode, opcode);
   }
-  return false;
+  return instruction.opcode_map == ZYDIS_OPCODE_MAP_0F38 &&
+         (instruction.opcode == 0xf0 || instruction.opcode == 0xf1) &&
+         opcode == Opcode::Movbe;
 }
 
 std::optional<RegisterWidth> operandWidth(const Operand& operand) {
@@ -1199,7 +1494,7 @@ Result<DecodedInstruction> buildInstruction(
   const bool branch = opcode == Opcode::Call || opcode == Opcode::Jmp ||
                       (opcode >= Opcode::JccO && opcode <= Opcode::JccG) ||
                       opcode == Opcode::Loop || opcode == Opcode::Loope ||
-                      opcode == Opcode::Loopne;
+                      opcode == Opcode::Loopne || opcode == Opcode::Jrcxz;
   if (branch) {
     instruction.flow = opcode == Opcode::Call
                            ? FlowKind::Call
@@ -1267,7 +1562,8 @@ Result<DecodedInstruction> buildInstruction(
     return Result<DecodedInstruction>::success(std::move(instruction));
   }
 
-  if (opcode == Opcode::Movs || opcode == Opcode::Stos || opcode == Opcode::Scas) {
+  if (opcode == Opcode::Movs || opcode == Opcode::Stos || opcode == Opcode::Scas ||
+      opcode == Opcode::Lods || opcode == Opcode::Cmps) {
     const auto width = registerWidth(decoded.operand_width);
     if (!width) {
       return unsupportedSize(address, "unsupported string-operation width");
@@ -1280,12 +1576,16 @@ Result<DecodedInstruction> buildInstruction(
     if (opcode == Opcode::Movs) {
       instruction.operands = {implicitMemory(Gpr::Rdi, *width),
                               implicitMemory(Gpr::Rsi, *width)};
+    } else if (opcode == Opcode::Cmps) {
+      instruction.operands = {implicitMemory(Gpr::Rsi, *width),
+                              implicitMemory(Gpr::Rdi, *width)};
     } else if (opcode == Opcode::Stos) {
       instruction.operands = {implicitMemory(Gpr::Rdi, *width),
                               RegisterOperand{Gpr::Rax, *width}};
     } else {
       instruction.operands = {RegisterOperand{Gpr::Rax, *width},
-                              implicitMemory(Gpr::Rdi, *width)};
+                              implicitMemory(opcode == Opcode::Lods ? Gpr::Rsi : Gpr::Rdi,
+                                             *width)};
     }
     return Result<DecodedInstruction>::success(std::move(instruction));
   }
@@ -1429,6 +1729,17 @@ Result<DecodedInstruction> buildInstruction(
           address, "LOCK SUB requires a scalar memory destination and register or immediate source");
     }
     instruction.opcode = Opcode::LockedSub;
+  }
+
+  if (prefixes.lock) {
+    switch (opcode) {
+    case Opcode::Add: instruction.opcode = Opcode::LockedAdd; break;
+    case Opcode::Adc: instruction.opcode = Opcode::LockedAdc; break;
+    case Opcode::Inc: instruction.opcode = Opcode::LockedInc; break;
+    case Opcode::Dec: instruction.opcode = Opcode::LockedDec; break;
+    case Opcode::Xadd: instruction.opcode = Opcode::LockedXadd; break;
+    default: break; // CMPXCHG and the normalized LOCK SUB above.
+    }
   }
 
   return Result<DecodedInstruction>::success(std::move(instruction));

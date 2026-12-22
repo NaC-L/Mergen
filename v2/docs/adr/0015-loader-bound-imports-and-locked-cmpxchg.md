@@ -18,8 +18,12 @@ Any scalar image-byte expectation overlapping these loader-bound ranges is unava
 
 Validated regular-import records retain their exact IAT slot, DLL, and name or
 ordinal. `PeImage::importAt` returns no identity for an absent, interior, or
-overlapping import slot, or a slot overlapping the security cookie;
-directory-12-only ranges remain unnamed. A host-call
+overlapping import slot, or a slot overlapping a classified Load Config write.
+Descriptors with identical lookup/IAT starts share a single parsed table and
+their nonterminal slots remain ambiguous. Expansion from distinct tables must
+not exceed the number of eight-byte slots that could fit in the file-backed
+image, bounded by the smaller of file size and `SizeOfImage`. Directory-12-only
+ranges remain unnamed. A host-call
 instruction may carry `!mergen.iat.slot = !{i64 slot, !"DLL", !"name"}` (or an
 `i16` ordinal) only when its actual full-width target SSA value came from a
 runtime load of that exact slot. This describes slot provenance, not the
@@ -29,25 +33,26 @@ that provenance. Metadata adds no guest read, call, or runtime guard.
 
 An unbounded indirect JMP/CALL through the runtime IAT uses the existing `IndirectTargetPending` contract. The target is read once; CALL pushes its continuation once. A read fault leaves the transfer unexecuted; a push fault leaves pre-CALL CPU state; successful transfer commits RIP/RSP and hands off to the host. Hosts must bind the runtime table and handle execution at the resulting address without re-executing the transfer.
 
-By default this is import-aware lifting **up to a host handoff**, not native external-call integration or full devirtualization. The lifter neither loads DLLs nor resolves their functions. With `--host-calls` (ADR 0011), the host can execute the runtime callee and lifting covers its post-call continuation; without it, the handoff remains terminal. An unbound runtime table remains the host's responsibility. Bound images need an intact lookup table; FirstThunk-only images whose lookup metadata has already been replaced by addresses are not accepted. Delay-load descriptors are not interpreted; loader-written data other than the classified IAT and security cookie, and relocations, remain outside these image-byte assumptions.
+By default this is import-aware lifting **up to a host handoff**, not native external-call integration or full devirtualization. The lifter neither loads DLLs nor resolves their functions. With `--host-calls` (ADR 0011), the host can execute the runtime callee and lifting covers its post-call continuation; without it, the handoff remains terminal. An unbound runtime table remains the host's responsibility. Bound images need an intact lookup table; FirstThunk-only images whose lookup metadata has already been replaced by addresses are not accepted. Delay-load descriptors are not interpreted; loader-written data other than the classified IAT and Load Config slots, and relocations, remain outside these image-byte assumptions.
 
-### Loader-initialized security cookie
+### Loader-initialized Load Config slots
 
 The PE32+ Load Config directory (directory 10) is validated against its
-file-backed range and advertised `Size`. When present, its eight-byte
-`SecurityCookie` VA at offset 88 must identify mapped image storage; virtual-only
-storage is allowed. Older structures omitting that field and a zero cookie VA
-have no cookie exclusion. A partial field, invalid directory/Size, or cookie
-outside mapped image storage fails with `pe.read_out_of_range` and a load-config
-message.
+file-backed range and advertised `Size`. Its `SecurityCookie`, Guard CF
+check and dispatch pointers, and Guard XFG check, dispatch, and table-dispatch
+pointers identify loader-written eight-byte slots. Each present, nonzero VA
+must identify mapped image storage; virtual-only storage is allowed. Older
+structures omitting the fields and zero pointers have no slot exclusion.
+A partial field, invalid directory/Size, or slot outside mapped image storage
+fails with `pe.read_out_of_range` and a load-config message.
 
-`PeImage::isRuntimeInitialized` covers IAT ranges and all eight cookie bytes,
+`PeImage::isRuntimeInitialized` covers IAT ranges and Load Config slots,
 including partial overlaps. Neither CPU image expectations nor ordinary or
 counted-loop dispatch witnesses may use their file values in guarded, static,
 trusted-image, or flat modes. Proven same-path stores can still forward actual
-values. This prevents a loader-initialized cookie from causing a fabricated
-file-value comparison or becoming an advisory fact; ABI v9 and host handoff
-semantics are unchanged.
+values. This prevents loader-written bytes from causing a fabricated file-value
+comparison or becoming an advisory fact; ABI v9 and host handoff semantics
+are unchanged.
 
 ### Pre-instruction interrupt handoff (ABI v9)
 
@@ -65,13 +70,33 @@ opt-in host call without assuming the external callee preserves a cookie.
 
 ### LOCK CMPXCHG and LOCK SUB
 
-The decoder accepts LOCK only on legacy memory CMPXCHG (`0F B0`/`0F B1`) and memory SUB (`28`/`29` with a register source, or `80`/`81`/`83` ModRM `/5` with an immediate source), at 8/16/32/64-bit widths. SUB is validated and its immediate normalized as ordinary `Opcode::Sub` before remapping to the dedicated `Opcode::LockedSub`; unlocked SUB remains unchanged. Ordinary legacy-prefix-before-REX rules still apply. Register destinations, repeated LOCK, HLE F2/F3 combinations, address-size/segment overrides, CMPXCHG8B/16B, LOCK XADD/other ALU operations, and other explicit LOCK forms remain rejected. LOCK is decoded with its complete instruction length, not stripped before an ordinary load/store lowering.
+The decoder accepts explicit LOCK on legacy memory CMPXCHG, SUB, ADD, ADC,
+INC, DEC, and XADD at 8/16/32/64-bit widths. ADD, ADC, and SUB accept register
+or immediate sources. Ordinary legacy-prefix-before-REX rules still apply.
+Register destinations, repeated LOCK, HLE F2/F3 combinations, CMPXCHG8B/16B,
+and other explicit LOCK forms remain rejected. LOCK is decoded with its
+complete length, not stripped before non-atomic lowering.
 
 Callback memory uses exactly one `GuestAtomicMemoryOperation::CompareExchange` transaction through `atomic_rmw`, with sequentially consistent ordering relative to guest-memory operations coordinated by the host. Neither private-stack backing nor read/write callbacks substitute for the atomic service. Nonzero callback status faults without committing CPU or memory effects; a missing service returns `HostUnavailable`. Fault RIP identifies the first prefix byte. Success preserves the accumulator; mismatch writes the returned old value to AL/AX/EAX/RAX (including EAX zero-extension). Both paths set flags from the accumulator-minus-old-value comparison.
 
-LOCK SUB uses exactly one existing `GuestAtomicMemoryOperation::Add` transaction with the source negated modulo the operand width. The returned old memory value supplies the left operand for ordinary SUB result and CF/PF/AF/ZF/SF/OF computation; ADD's flags are not used. There is no new ABI version or atomic operation value, ordinary read/write callback, private-stack bypass, image-value substitution, or split read-modify-write. Callback fault and unavailability retain the same pre-instruction CPU state and first-prefix RIP contract as LOCK CMPXCHG.
+LOCK SUB, ADD, ADC, INC, DEC, and XADD use exactly one existing
+`GuestAtomicMemoryOperation::Add` transaction. The addend is computed modulo
+the operand width: negate the source for SUB, include CF for ADC, or add
+±1 for INC/DEC. Flags are computed from the returned old memory value and
+the original operands according to the instruction; XADD also returns the
+old value in its source register. There is no new ABI version or atomic
+operation value, ordinary read/write callback, private-stack bypass,
+image-value substitution, or split read-modify-write. Callback fault and
+unavailability retain the same pre-instruction CPU state and first-prefix RIP
+contract as LOCK CMPXCHG.
 
-Flat memory uses the existing strong LLVM `cmpxchg` for CMPXCHG, with sequentially consistent success and failure ordering, and one sequentially consistent LLVM `atomicrmw add` of the modular negated source for LOCK SUB. Both use the returned old memory value and never a split load/store or callback emulation. ADR 0014's existing caller obligations remain: valid host-address mapping, no access faults, and naturally aligned atomic operands, including LOCK CMPXCHG and LOCK SUB. Misaligned or inaccessible flat operands are not a recoverable guest fault.
+Flat memory uses the existing strong LLVM `cmpxchg` for CMPXCHG, with
+sequentially consistent success and failure ordering, and one sequentially
+consistent LLVM `atomicrmw add` for each additive operation. Both use the
+returned old memory value and never a split load/store or callback emulation.
+ADR 0014's existing caller obligations remain: valid host-address mapping,
+no access faults, and naturally aligned atomic operands. Misaligned or
+inaccessible flat operands are not a recoverable guest fault.
 
 ## Regression evidence required
 

@@ -150,6 +150,13 @@ llvm::Value* simplify(llvm::Instruction& instruction, const ValueMap& values) {
       llvm::SimplifyQuery(instruction.getModule()->getDataLayout(), &instruction));
 }
 
+// A route can enter the block of an instruction whose previous value it still
+// carries. One SSA name would then stand for both, so a carried value must not
+// be an instruction of the original graph.
+bool sameOnEveryIteration(const llvm::Value* value) {
+  return !llvm::isa<llvm::Instruction>(value);
+}
+
 bool ordinaryBlock(const llvm::BasicBlock& block) {
   return !block.isEHPad() && !block.hasAddressTaken() &&
          (llvm::isa<llvm::BranchInst>(block.getTerminator()) ||
@@ -270,7 +277,9 @@ std::optional<Route> planRoute(llvm::PHINode& root, llvm::ConstantInt* state) {
           return std::nullopt;
         }
         llvm::Value* incoming = phi.getIncomingValue(index);
-        phi_bindings.emplace_back(&phi, mapped(incoming, values));
+        if (llvm::Value* bound = mapped(incoming, values); sameOnEveryIteration(bound)) {
+          phi_bindings.emplace_back(&phi, bound);
+        }
         if (state_dependent.contains(incoming)) {
           dependent_phis.push_back(&phi);
         }
@@ -293,7 +302,8 @@ std::optional<Route> planRoute(llvm::PHINode& root, llvm::ConstantInt* state) {
           state_dependent.insert(&instruction);
         }
       }
-      if (llvm::Value* folded = simplify(instruction, values)) {
+      if (llvm::Value* folded = simplify(instruction, values);
+          folded && sameOnEveryIteration(folded)) {
         values[&instruction] = folded;
       }
     }
@@ -457,9 +467,26 @@ void createRouteBranch(llvm::BasicBlock* destination, llvm::BasicBlock* block,
   branch->setMetadata("mergen.guest", original.getMetadata("mergen.guest"));
 }
 
+// The header's PHI tuple for each original predecessor. Routes are planned
+// before any edge moves, and one route may end on another route's predecessor
+// after that predecessor's own header entries are gone.
+using HeaderInputs = llvm::DenseMap<std::pair<llvm::PHINode*, llvm::BasicBlock*>, llvm::Value*>;
+
+HeaderInputs headerInputs(llvm::BasicBlock& header) {
+  HeaderInputs inputs;
+  for (llvm::PHINode& phi : header.phis()) {
+    for (unsigned index = 0; index < phi.getNumIncomingValues(); ++index) {
+      inputs[{&phi, phi.getIncomingBlock(index)}] = phi.getIncomingValue(index);
+    }
+  }
+  return inputs;
+}
+
 void cloneRoute(llvm::PHINode& root, llvm::BasicBlock& predecessor,
-                const Route& route, Definitions& definitions) {
+                const Route& route, const HeaderInputs& header_inputs,
+                Definitions& definitions) {
   ValueMap values;
+  llvm::SmallPtrSet<llvm::Value*, 32> cloned;
   llvm::BasicBlock* incoming_block = &predecessor;
   llvm::BasicBlock* original_previous = nullptr;
   llvm::BasicBlock* first_clone = nullptr;
@@ -484,6 +511,7 @@ void cloneRoute(llvm::PHINode& root, llvm::BasicBlock& predecessor,
         edge_phi->copyMetadata(phi);
         edge_phi->addIncoming(original_previous ? mapped(incoming, values) : incoming,
                               incoming_block);
+        cloned.insert(edge_phi);
         value = edge_phi;
       }
       phi_bindings.emplace_back(&phi, value);
@@ -497,7 +525,7 @@ void cloneRoute(llvm::PHINode& root, llvm::BasicBlock& predecessor,
         continue;
       }
       llvm::Value* value = simplify(instruction, values);
-      if (!value) {
+      if (!value || (!sameOnEveryIteration(value) && !cloned.contains(value))) {
         llvm::Instruction* copy = instruction.clone();
         for (llvm::Use& operand : copy->operands()) {
           operand.set(mapped(operand.get(), values));
@@ -506,6 +534,7 @@ void cloneRoute(llvm::PHINode& root, llvm::BasicBlock& predecessor,
           copy->setName(instruction.getName() + ".route");
         }
         copy->insertInto(clone, clone->end());
+        cloned.insert(copy);
         value = copy;
       }
       values[&instruction] = value;
@@ -519,7 +548,11 @@ void cloneRoute(llvm::PHINode& root, llvm::BasicBlock& predecessor,
   if (route.destination) {
     createRouteBranch(route.destination, incoming_block, *original_previous->getTerminator());
     for (llvm::PHINode& phi : route.destination->phis()) {
-      phi.addIncoming(mapped(phi.getIncomingValueForBlock(original_previous), values), incoming_block);
+      llvm::Value* const incoming =
+          route.destination == root.getParent()
+              ? header_inputs.lookup({&phi, original_previous})
+              : phi.getIncomingValueForBlock(original_previous);
+      phi.addIncoming(mapped(incoming, values), incoming_block);
     }
   } else {
     llvm::Instruction* terminator = original_previous->getTerminator()->clone();
@@ -748,6 +781,7 @@ bool threadCandidate(llvm::PHINode& root, unsigned& blocks_left,
     return changed;
   }
   llvm::SmallVector<llvm::BasicBlock*, 32> predecessors(llvm::predecessors(root.getParent()));
+  const HeaderInputs header_inputs = headerInputs(*root.getParent());
   Definitions definitions;
   llvm::SmallPtrSet<llvm::BasicBlock*, 32> seen;
   for (llvm::BasicBlock* predecessor : predecessors) {
@@ -777,7 +811,7 @@ bool threadCandidate(llvm::PHINode& root, unsigned& blocks_left,
     if (route->blocks.size() > blocks_left || instructions > instructions_left) {
       break;
     }
-    cloneRoute(root, *predecessor, *route, definitions);
+    cloneRoute(root, *predecessor, *route, header_inputs, definitions);
     blocks_left -= static_cast<unsigned>(route->blocks.size());
     instructions_left -= instructions;
     changed = true;

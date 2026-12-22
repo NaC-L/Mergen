@@ -274,7 +274,6 @@ bool testValidButUnsupportedInstructionFamilies() {
       {{0x0f, 0xfc, 0xc1}, "MMX PADDB"},
       {{0xc5, 0xf9, 0xfc, 0xc1}, "VEX VPADDB"},
       {{0x62, 0xf1, 0x7d, 0x48, 0xef, 0xc1}, "EVEX VPXORD"},
-      {{0x0f, 0x0b}, "UD2"},
   };
   bool ok = true;
   for (const auto& [bytes, context] : cases) {
@@ -731,10 +730,10 @@ bool testSse2Opcodes() {
                             "CVTTSS2SI with operand-size prefix");
   ok &= expectDecodeFailure({0x0f, 0x2c, 0xc1}, DiagnosticCode::DecodeUnsupportedOpcode,
                             "CVTTPS2PI is not CVTTSS2SI");
-  ok &= expectDecodeFailure({0xf2, 0x0f, 0x10, 0xc1}, DiagnosticCode::DecodeUnsupportedPrefix,
-                            "MOVSD");
-  ok &= expectDecodeFailure({0x66, 0x0f, 0x28, 0xc1}, DiagnosticCode::DecodeUnsupportedOpcode,
-                            "MOVAPD");
+  ok &= expectDecoded({0xf2, 0x0f, 0x10, 0xc1}, Opcode::Movsd, 4,
+                      FlowKind::Fallthrough, "MOVSD");
+  ok &= expectDecoded({0x66, 0x0f, 0x28, 0xc1}, Opcode::Movaps, 4,
+                      FlowKind::Fallthrough, "MOVAPD");
   ok &= expectDecodeFailure({0xf3, 0x0f, 0x70, 0xc1, 0x00},
                             DiagnosticCode::DecodeUnsupportedPrefix, "PSHUFHW");
   return ok;
@@ -1372,10 +1371,10 @@ bool testScalarEncodingFailures() {
                             "multiple REX prefixes");
   ok &= expectDecodeFailure({0xf0, 0x0f, 0xc1, 0xc8},
                             DiagnosticCode::DecodeUnsupportedPrefix, "LOCK XADD");
-  ok &= expectDecodeFailure({0xf0, 0x0f, 0xc1, 0x08},
-                            DiagnosticCode::DecodeUnsupportedPrefix, "LOCK memory XADD");
-  ok &= expectDecodeFailure({0xf0, 0x01, 0x08},
-                            DiagnosticCode::DecodeUnsupportedPrefix, "LOCK memory ADD");
+  ok &= expectDecoded({0xf0, 0x0f, 0xc1, 0x08}, Opcode::LockedXadd, 4,
+                      FlowKind::Fallthrough, "LOCK memory XADD");
+  ok &= expectDecoded({0xf0, 0x01, 0x08}, Opcode::LockedAdd, 3,
+                      FlowKind::Fallthrough, "LOCK memory ADD");
   ok &= expectDecodeFailure({0xf0, 0x0f, 0xb1, 0xc8},
                             DiagnosticCode::DecodeUnsupportedPrefix, "LOCK register CMPXCHG");
   ok &= expectDecodeFailure({0xf2, 0xf0, 0x0f, 0xb1, 0x08},
@@ -1536,6 +1535,14 @@ bool testDirectRelativeControlFlow() {
                        Va{0x1004}, "LOOPE rel8");
   ok &= expectRelative({0xe0, 0x00}, Opcode::Loopne, 2, FlowKind::ConditionalBranch,
                        Va{0x1002}, "LOOPNE rel8");
+  ok &= expectRelative({0xe3, 0xfc}, Opcode::Jrcxz, 2, FlowKind::ConditionalBranch,
+                       Va{0x0ffe}, "JRCXZ rel8");
+  ok &= expectDecoded({0x0f, 0x0b}, Opcode::Ud2, 2, FlowKind::Fallthrough, "UD2");
+  for (const std::uint8_t prefix : {0xf2, 0xf3}) {
+    ok &= expectDecoded({prefix, 0xc3}, Opcode::Ret, 2, FlowKind::Return, "prefixed RET");
+    ok &= expectDecoded({prefix, 0xc2, 0, 0}, Opcode::Ret, 4, FlowKind::Return,
+                        "prefixed RET imm16");
+  }
   ok &= expectDecodeFailure({0xe8, 0x01, 0x00}, DiagnosticCode::DecodeTruncated,
                             "truncated CALL rel32", Va{0x1001});
   auto ret_imm = decodeSuccessfully({0xc2, 0x10, 0x80}, "RET imm16");
@@ -1874,16 +1881,20 @@ bool testLockedSub() {
   }
   for (const std::uint8_t group : {0x80, 0x81, 0x83}) {
     for (std::uint8_t operation = 0; operation < 8; ++operation) {
-      if (operation == 5) {
-        continue;
-      }
       std::vector<std::uint8_t> bytes = {0xf0, group,
                                        static_cast<std::uint8_t>(operation << 3), 0x01};
       if (group == 0x81) {
         bytes.insert(bytes.end(), {0x00, 0x00, 0x00});
       }
-      ok &= expectDecodeFailure(bytes, DiagnosticCode::DecodeUnsupportedPrefix,
-                                "LOCK group-1 operation other than SUB");
+      if (operation == 0 || operation == 2 || operation == 5) {
+        const Opcode opcode = operation == 0 ? Opcode::LockedAdd
+                              : operation == 2 ? Opcode::LockedAdc : Opcode::LockedSub;
+        ok &= expectDecoded(bytes, opcode, static_cast<std::uint8_t>(bytes.size()),
+                            FlowKind::Fallthrough, "LOCK supported group-1 operation");
+      } else {
+        ok &= expectDecodeFailure(bytes, DiagnosticCode::DecodeUnsupportedPrefix,
+                                  "LOCK unsupported group-1 operation");
+      }
     }
   }
   for (const std::uint8_t opcode : {0x28, 0x29, 0x80, 0x81, 0x83}) {

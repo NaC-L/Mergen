@@ -45,14 +45,13 @@ public:
   Result<std::span<const std::uint8_t>> readCodeVa(Va address, std::size_t length) const;
   Result<std::span<const std::uint8_t>> bytesFromVa(Va address,
                                                     std::size_t maximum_length) const;
-  // True when any byte of [address, address + length) lies in an import
-  // address table: the loader overwrites those slots, so their file bytes are
-  // not the runtime values.
+  // The loader overwrites import address tables and Guard CF/XFG slots;
+  // their file bytes do not represent runtime values.
   [[nodiscard]] bool isLoaderBound(Va address, std::size_t length) const noexcept;
-  // Exact full IAT slot only; overlapping bindings or cookie bytes have no identity.
+  // Exact full IAT slot only; overlapping loader writes have no identity.
   [[nodiscard]] const PeImport* importAt(Va slot) const noexcept;
-  // Loader-written IAT and Load Config SecurityCookie bytes cannot supply
-  // image expectations, even when they have file backing.
+  // Loader-bound and Load Config SecurityCookie bytes cannot supply image
+  // expectations, even when they have file backing.
   [[nodiscard]] bool isRuntimeInitialized(Va address, std::size_t length) const noexcept;
 
 private:
@@ -69,6 +68,8 @@ private:
   struct RvaRange {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
+
+    bool overlaps(Va base, Va address, std::size_t length) const noexcept;
   };
 
   Result<Mapping> map(Va address) const;
@@ -79,6 +80,8 @@ private:
   std::uint32_t headers_size_ = 0;
   std::vector<PeSection> sections_;
   std::vector<RvaRange> loader_bound_;
+  std::vector<RvaRange> guard_slots_;
+  std::vector<RvaRange> shared_import_slots_;
   std::vector<PeImport> imports_;
   std::optional<RvaRange> security_cookie_;
 };

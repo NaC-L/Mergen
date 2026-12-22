@@ -22,6 +22,7 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/ModuleSlotTracker.h>
+#include <llvm/IR/ValueMap.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/raw_ostream.h>
@@ -67,38 +68,75 @@ Diagnostic irError(DiagnosticCode code, Va address, std::string message) {
   return makeError(DiagnosticStage::IrEmitter, code, address, std::move(message));
 }
 
-bool sameConditionTree(const llvm::Value* left, const llvm::Value* right) {
-  if (left == right) {
-    return true;
+// Numbers values so that two get the same number exactly when they are the
+// same tree of truncations, integer comparisons and binary operators over
+// identical SSA leaves. Each value is visited once, however often a tree
+// shares it or a path compares it. Flags do not distinguish operators.
+class ConditionNumbers {
+public:
+  bool same(const llvm::Value* left, const llvm::Value* right) {
+    return left == right || number(left) == number(right);
   }
-  if (left == nullptr || right == nullptr || left->getType() != right->getType()) {
-    return false;
+
+private:
+  // Kind, detail (opcode or predicate), type, and operand numbers or a leaf.
+  using Key = std::tuple<unsigned, unsigned, const void*, std::uint64_t, std::uint64_t>;
+
+  static bool isNode(const llvm::Value* value) {
+    return llvm::isa<llvm::TruncInst, llvm::ICmpInst, llvm::BinaryOperator>(value);
   }
-  if (const auto* left_constant = llvm::dyn_cast<llvm::ConstantInt>(left)) {
-    const auto* right_constant = llvm::dyn_cast<llvm::ConstantInt>(right);
-    return right_constant != nullptr && left_constant->getValue() == right_constant->getValue();
+
+  // The number already given to a value; leaves are numbered on demand.
+  std::optional<std::uint64_t> known(const llvm::Value* value) {
+    if (const auto found = numbers_.find(value); found != numbers_.end()) {
+      return found->second;
+    }
+    if (isNode(value)) {
+      return std::nullopt;
+    }
+    return assign(value, {0, 0, value, 0, 0}); // LLVM uniques integer constants.
   }
-  const auto* left_trunc = llvm::dyn_cast<llvm::TruncInst>(left);
-  const auto* right_trunc = llvm::dyn_cast<llvm::TruncInst>(right);
-  if (left_trunc != nullptr || right_trunc != nullptr) {
-    return left_trunc != nullptr && right_trunc != nullptr &&
-           sameConditionTree(left_trunc->getOperand(0), right_trunc->getOperand(0));
+
+  std::uint64_t assign(const llvm::Value* value, const Key& key) {
+    const auto number = keys_.try_emplace(key, keys_.size()).first->second;
+    numbers_[value] = number;
+    return number;
   }
-  const auto* left_compare = llvm::dyn_cast<llvm::ICmpInst>(left);
-  const auto* right_compare = llvm::dyn_cast<llvm::ICmpInst>(right);
-  if (left_compare != nullptr || right_compare != nullptr) {
-    return left_compare != nullptr && right_compare != nullptr &&
-           left_compare->getPredicate() == right_compare->getPredicate() &&
-           sameConditionTree(left_compare->getOperand(0), right_compare->getOperand(0)) &&
-           sameConditionTree(left_compare->getOperand(1), right_compare->getOperand(1));
+
+  std::uint64_t number(const llvm::Value* root) {
+    llvm::SmallVector<const llvm::Value*, 16> pending{root};
+    while (true) {
+      const llvm::Value* const value = pending.back();
+      if (const auto done = known(value)) {
+        pending.pop_back();
+        if (pending.empty()) {
+          return *done;
+        }
+        continue;
+      }
+      const auto* const instruction = llvm::cast<llvm::Instruction>(value);
+      std::array<std::uint64_t, 2> operands{};
+      bool ready = true;
+      for (unsigned index = 0; index < instruction->getNumOperands(); ++index) {
+        if (const auto operand = known(instruction->getOperand(index))) {
+          operands[index] = *operand;
+        } else {
+          pending.push_back(instruction->getOperand(index));
+          ready = false;
+        }
+      }
+      if (ready) {
+        const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(instruction);
+        assign(value, {instruction->getOpcode(), compare ? compare->getPredicate() : 0U,
+                       instruction->getType(), operands[0], operands[1]});
+      }
+    }
   }
-  const auto* left_binary = llvm::dyn_cast<llvm::BinaryOperator>(left);
-  const auto* right_binary = llvm::dyn_cast<llvm::BinaryOperator>(right);
-  return left_binary != nullptr && right_binary != nullptr &&
-         left_binary->getOpcode() == right_binary->getOpcode() &&
-         sameConditionTree(left_binary->getOperand(0), right_binary->getOperand(0)) &&
-         sameConditionTree(left_binary->getOperand(1), right_binary->getOperand(1));
-}
+
+  std::map<Key, std::uint64_t> keys_;
+  // Erased values must not lend their number to a reused address.
+  llvm::ValueMap<const llvm::Value*, std::uint64_t> numbers_;
+};
 
 void deduplicate(std::vector<llvm::APInt>& values) {
   for (std::size_t i = 0; i < values.size(); ++i) {
@@ -294,6 +332,8 @@ struct BoundNode {
   std::array<unsigned, 4> mask_bits{};
   unsigned mask_bit_count = 0;
   bool input = false;
+  // An earlier node computing the same expression over the same SSA leaves.
+  const llvm::Instruction* same_as = nullptr;
 };
 
 const llvm::APInt* evaluateBound(const llvm::Value* value,
@@ -310,6 +350,9 @@ const llvm::APInt* evaluateBound(const llvm::Value* value,
   }
   if (node->value) {
     return &*node->value;
+  }
+  if (node->same_as != nullptr) {
+    return evaluateBound(node->same_as, nodes, count);
   }
   const auto* instruction = node->instruction;
   const llvm::APInt* left = evaluateBound(instruction->getOperand(0), nodes, count);
@@ -564,6 +607,9 @@ IntegerProjection integerProjection(const llvm::Value* value, unsigned width,
     return result;
   }
   const llvm::Value* input = binary->getOperand(0);
+  if (binary->getOpcode() == llvm::Instruction::And && input == binary->getOperand(1)) {
+    return integerProjection(input, width, depth + 1); // TEST reg, reg
+  }
   const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
   if (constant == nullptr && binary->isCommutative()) {
     constant = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(0));
@@ -690,6 +736,56 @@ llvm::ConstantRange comparisonRange(const llvm::Value* expression,
   return full;
 }
 
+// The sign bit test `value < 0` emitted for SF and OF, or nullptr.
+const llvm::Value* signTested(const llvm::Value* flag) {
+  const auto* compare = llvm::dyn_cast<llvm::ICmpInst>(flag);
+  const auto* zero =
+      compare == nullptr ? nullptr : llvm::dyn_cast<llvm::ConstantInt>(compare->getOperand(1));
+  return zero != nullptr && zero->isZero() &&
+                 compare->getPredicate() == llvm::CmpInst::ICMP_SLT
+             ? compare->getOperand(0)
+             : nullptr;
+}
+
+struct SignedLess {
+  const llvm::Value* value;
+  const llvm::ConstantInt* bound;
+};
+
+// SF ^ OF of `value - bound` is exactly `value < bound`, signed. OF must be
+// the sign of (value ^ bound) & (value ^ difference) for the difference SF
+// tests, as emitAluOperation builds it for CMP and SUB.
+std::optional<SignedLess> signedLess(const llvm::BinaryOperator& flags) {
+  const llvm::Value* const difference = signTested(flags.getOperand(0));
+  const llvm::Value* const overflow = signTested(flags.getOperand(1));
+  const auto* const both = llvm::dyn_cast_or_null<llvm::BinaryOperator>(overflow);
+  if (difference == nullptr || both == nullptr ||
+      both->getOpcode() != llvm::Instruction::And) {
+    return std::nullopt;
+  }
+  const auto* const inputs = llvm::dyn_cast<llvm::BinaryOperator>(both->getOperand(0));
+  const auto* const result = llvm::dyn_cast<llvm::BinaryOperator>(both->getOperand(1));
+  if (inputs == nullptr || result == nullptr ||
+      inputs->getOpcode() != llvm::Instruction::Xor ||
+      result->getOpcode() != llvm::Instruction::Xor ||
+      inputs->getOperand(0) != result->getOperand(0) || result->getOperand(1) != difference) {
+    return std::nullopt;
+  }
+  const llvm::Value* const value = inputs->getOperand(0);
+  const auto* const bound = llvm::dyn_cast<llvm::ConstantInt>(inputs->getOperand(1));
+  if (bound == nullptr) {
+    return std::nullopt;
+  }
+  const unsigned width = value->getType()->getIntegerBitWidth();
+  const auto minuend = integerProjection(value, width);
+  const auto computed = integerProjection(difference, width);
+  if (minuend.base != computed.base ||
+      minuend.offset - bound->getValue() != computed.offset) {
+    return std::nullopt;
+  }
+  return SignedLess{value, bound};
+}
+
 llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
                                   const llvm::Value* query, unsigned& nodes,
                                   unsigned depth = 0) {
@@ -715,6 +811,13 @@ llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
                                selected != !constant->isZero(), query, nodes, depth + 1);
         }
       }
+      if (const auto less = signedLess(*binary)) {
+        return comparisonRange(less->value,
+                               llvm::ConstantRange::makeExactICmpRegion(
+                                   selected ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGE,
+                                   less->bound->getValue()),
+                               query);
+      }
     }
     if (binary->getOpcode() == llvm::Instruction::And ||
         binary->getOpcode() == llvm::Instruction::Or) {
@@ -736,9 +839,7 @@ llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
     expression = compare->getOperand(1);
     predicate_kind = llvm::CmpInst::getSwappedPredicate(predicate_kind);
   }
-  if (constant == nullptr ||
-      (!llvm::CmpInst::isUnsigned(predicate_kind) &&
-       !llvm::CmpInst::isEquality(predicate_kind))) {
+  if (constant == nullptr) {
     return full;
   }
   if (!selected) {
@@ -747,6 +848,26 @@ llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
   return comparisonRange(
       expression, llvm::ConstantRange::makeExactICmpRegion(predicate_kind, constant->getValue()),
       query);
+}
+
+// Two separately emitted pure expressions over identical SSA leaves.
+bool sameExpression(const llvm::Value* left, const llvm::Value* right, unsigned depth = 0) {
+  if (left == right) {
+    return true;
+  }
+  const auto* first = llvm::dyn_cast<llvm::Instruction>(left);
+  const auto* second = llvm::dyn_cast<llvm::Instruction>(right);
+  if (depth == 4 || first == nullptr || second == nullptr ||
+      !llvm::isa<llvm::BinaryOperator, llvm::CastInst>(first) ||
+      !first->isSameOperationAs(second)) {
+    return false;
+  }
+  for (unsigned index = 0; index < first->getNumOperands(); ++index) {
+    if (!sameExpression(first->getOperand(index), second->getOperand(index), depth + 1)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::optional<std::vector<llvm::APInt>> boundedValues(
@@ -798,6 +919,16 @@ std::optional<std::vector<llvm::APInt>> boundedValues(
       return false;
     }
     ranges[index] = range;
+    if (llvm::isa<llvm::BinaryOperator, llvm::CastInst>(instruction)) {
+      const auto same = std::find_if(
+          nodes.begin(), nodes.begin() + index, [instruction](const BoundNode& node) {
+            return sameExpression(node.instruction, instruction);
+          });
+      if (same != nodes.begin() + index) {
+        nodes[index].same_as = same->instruction;
+        return true;
+      }
+    }
     const auto range_known = range.toKnownBits();
     known.Zero |= range_known.Zero;
     known.One |= range_known.One;
@@ -822,6 +953,32 @@ std::optional<std::vector<llvm::APInt>> boundedValues(
       }
     } else if (!range.isSizeLargerThan(max_values)) {
       if (!range.isEmptySet()) {
+        // A range alone admits values the operands cannot produce, such as
+        // the odd sums of x + x. Prefer the operands when they cost no more
+        // assignments than the range itself.
+        if (llvm::isa<llvm::BinaryOperator, llvm::CastInst>(instruction)) {
+          const std::size_t saved_count = count;
+          const std::size_t saved_assignments = assignments;
+          const bool saved_incomplete = incomplete;
+          const FiniteValueBudget saved_budget = budget;
+          const std::size_t range_size = (range.getUpper() - range.getLower()).getLimitedValue();
+          const bool collected = std::all_of(
+              instruction->op_begin(), instruction->op_end(),
+              [&](const llvm::Use& operand) { return self(self, operand.get(), depth + 1); });
+          if (collected &&
+              assignments / saved_assignments <= std::max<std::size_t>(range_size, 1)) {
+            return true;
+          }
+          while (count > saved_count) {
+            --count;
+            nodes[count] = {};
+            domains[count].clear();
+            ranges[count].reset();
+          }
+          assignments = saved_assignments;
+          incomplete = saved_incomplete;
+          budget = saved_budget;
+        }
         llvm::APInt candidate = range.getLower();
         do {
           if ((candidate & known.Zero).isZero() && (candidate & known.One) == known.One) {
@@ -988,13 +1145,83 @@ enum class Shape {
   VectorMove64,
   VectorAlu,
   VectorShuffle,
+  VectorShift,
+  VectorMask,
+  VectorPartial,
   ScalarFp,
+  ScalarFpFromInt,
+  Movbe,
+  BmiRotate,
+  BmiMultiply,
   ScalarFpConvert,
   String,
 };
 
 Shape shapeOf(Opcode opcode) {
   switch (opcode) {
+  case Opcode::Pandn:
+  case Opcode::Pcmpeqb:
+  case Opcode::Pcmpeqw:
+  case Opcode::Pcmpeqd:
+  case Opcode::Pcmpgtb:
+  case Opcode::Pcmpgtw:
+  case Opcode::Paddw:
+  case Opcode::Psubb:
+  case Opcode::Psubw:
+  case Opcode::Pmullw:
+  case Opcode::Punpckhbw:
+  case Opcode::Punpckhwd:
+  case Opcode::Punpckhdq:
+  case Opcode::Punpckhqdq:
+  case Opcode::Pmaxub:
+  case Opcode::Pminub:
+  case Opcode::Pmaxsw:
+  case Opcode::Pminsw:
+  case Opcode::Packuswb:
+  case Opcode::Packssdw:
+    return Shape::VectorAlu;
+  case Opcode::Shufps:
+    return Shape::VectorShuffle;
+  case Opcode::Pslldq:
+  case Opcode::Psrldq:
+  case Opcode::Psllw:
+  case Opcode::Pslld:
+  case Opcode::Psllq:
+  case Opcode::Psrlw:
+  case Opcode::Psrld:
+  case Opcode::Psrlq:
+  case Opcode::Psraw:
+  case Opcode::Psrad:
+    return Shape::VectorShift;
+  case Opcode::Pmovmskb:
+  case Opcode::Movmskps:
+  case Opcode::Movmskpd:
+    return Shape::VectorMask;
+  case Opcode::Movss:
+  case Opcode::Movsd:
+  case Opcode::Movhps:
+  case Opcode::Movlps:
+  case Opcode::Movhlps:
+  case Opcode::Movlhps:
+    return Shape::VectorPartial;
+  case Opcode::Cvtsi2sd:
+  case Opcode::Cvtsi2ss:
+    return Shape::ScalarFpFromInt;
+  case Opcode::Cvtss2sd:
+  case Opcode::Cvtsd2ss:
+  case Opcode::Ucomisd:
+  case Opcode::Ucomiss:
+  case Opcode::Comisd:
+  case Opcode::Comiss:
+  case Opcode::Minsd:
+  case Opcode::Minss:
+  case Opcode::Maxsd:
+  case Opcode::Maxss:
+  case Opcode::Divsd:
+  case Opcode::Divss:
+  case Opcode::Sqrtsd:
+  case Opcode::Sqrtss:
+    return Shape::ScalarFp;
   case Opcode::Nop:
   case Opcode::Ret:
   case Opcode::Leave:
@@ -1009,6 +1236,7 @@ Shape shapeOf(Opcode opcode) {
   case Opcode::Popfq:
   case Opcode::Pause:
   case Opcode::Cli:
+  case Opcode::Ud2:
   case Opcode::Int:
   case Opcode::Rdtsc:
   case Opcode::Cpuid:
@@ -1023,6 +1251,8 @@ Shape shapeOf(Opcode opcode) {
   case Opcode::And:
   case Opcode::Sub:
   case Opcode::LockedSub:
+  case Opcode::LockedAdd:
+  case Opcode::LockedAdc:
   case Opcode::Xor:
   case Opcode::Cmp:
   case Opcode::Test:
@@ -1031,6 +1261,8 @@ Shape shapeOf(Opcode opcode) {
   case Opcode::Neg:
   case Opcode::Inc:
   case Opcode::Dec:
+  case Opcode::LockedInc:
+  case Opcode::LockedDec:
   case Opcode::Mul:
   case Opcode::ImulWide:
   case Opcode::Div:
@@ -1096,6 +1328,7 @@ Shape shapeOf(Opcode opcode) {
   case Opcode::Btc:
     return Shape::BitTest;
   case Opcode::Xadd:
+  case Opcode::LockedXadd:
   case Opcode::Cmpxchg:
     return Shape::ExchangeAdd;
   case Opcode::SetO:
@@ -1120,7 +1353,16 @@ Shape shapeOf(Opcode opcode) {
   case Opcode::Pdep:
   case Opcode::Bextr:
   case Opcode::Bzhi:
+  case Opcode::Shlx:
+  case Opcode::Shrx:
+  case Opcode::Sarx:
     return Shape::BmiTriple;
+  case Opcode::Rorx:
+    return Shape::BmiRotate;
+  case Opcode::Mulx:
+    return Shape::BmiMultiply;
+  case Opcode::Movbe:
+    return Shape::Movbe;
   case Opcode::Blsi:
   case Opcode::Blsr:
   case Opcode::Blsmsk:
@@ -1165,6 +1407,8 @@ Shape shapeOf(Opcode opcode) {
   case Opcode::Movs:
   case Opcode::Stos:
   case Opcode::Scas:
+  case Opcode::Lods:
+  case Opcode::Cmps:
     return Shape::String;
   case Opcode::IndirectCall:
   case Opcode::IndirectJmp:
@@ -1190,10 +1434,15 @@ Shape shapeOf(Opcode opcode) {
   case Opcode::Loop:
   case Opcode::Loope:
   case Opcode::Loopne:
+  case Opcode::Jrcxz:
     return Shape::None;
   default:
     return Shape::Unknown;
   }
+}
+
+bool isFaultTerminator(Opcode opcode) {
+  return opcode == Opcode::Cli || opcode == Opcode::Ud2;
 }
 
 bool knownOpcode(Opcode opcode) {
@@ -1408,7 +1657,7 @@ std::uint64_t returnPopBytes(const DecodedInstruction& instruction) {
 bool operandsMatch(const DecodedInstruction& instruction) {
   if (instruction.repeat != DecodedInstruction::Repeat::None &&
       instruction.opcode != Opcode::Movs && instruction.opcode != Opcode::Stos &&
-      instruction.opcode != Opcode::Scas) {
+      instruction.opcode != Opcode::Scas && instruction.opcode != Opcode::Cmps) {
     return false;
   }
   const auto& operands = instruction.operands;
@@ -1424,7 +1673,9 @@ bool operandsMatch(const DecodedInstruction& instruction) {
       }
     }
   }
-  if (memoryOperandCount(instruction) > (instruction.opcode == Opcode::Movs ? 2U : 1U)) {
+  const bool two_memory = instruction.opcode == Opcode::Movs ||
+                          instruction.opcode == Opcode::Cmps;
+  if (memoryOperandCount(instruction) > (two_memory ? 2U : 1U)) {
     return false;
   }
   if (!highBytesAreEncodable(instruction)) {
@@ -1456,7 +1707,8 @@ bool operandsMatch(const DecodedInstruction& instruction) {
     if (!scalarWidth(width) || !isRm(operands[0], width)) {
       return false;
     }
-    if (instruction.opcode == Opcode::LockedSub) {
+    if (instruction.opcode == Opcode::LockedSub ||
+        instruction.opcode == Opcode::LockedAdd || instruction.opcode == Opcode::LockedAdc) {
       return std::holds_alternative<MemoryOperand>(operands[0]) &&
              (isGpr(operands[1], width) || validAluImmediate(operands[1], width));
     }
@@ -1484,7 +1736,10 @@ bool operandsMatch(const DecodedInstruction& instruction) {
       return false;
     }
     const RegisterWidth width = rmWidth(operands[0]);
-    return scalarWidth(width) && isRm(operands[0], width);
+    const bool locked = instruction.opcode == Opcode::LockedInc ||
+                        instruction.opcode == Opcode::LockedDec;
+    return scalarWidth(width) && isRm(operands[0], width) &&
+           (!locked || std::holds_alternative<MemoryOperand>(operands[0]));
   }
   case Shape::Bswap: {
     const RegisterOperand* reg = operands.size() == 1 ? gpr(operands[0]) : nullptr;
@@ -1601,7 +1856,9 @@ bool operandsMatch(const DecodedInstruction& instruction) {
       return false;
     }
     const RegisterOperand* source = gpr(operands[1]);
-    return source != nullptr && isRm(operands[0], source->width);
+    return source != nullptr && isRm(operands[0], source->width) &&
+           (instruction.opcode != Opcode::LockedXadd ||
+            std::holds_alternative<MemoryOperand>(operands[0]));
   }
   case Shape::Setcc:
     return operands.size() == 1 && isRm(operands[0], RegisterWidth::Bits8);
@@ -1614,9 +1871,32 @@ bool operandsMatch(const DecodedInstruction& instruction) {
       return false;
     }
     const RegisterWidth width = destination->width;
-    return instruction.opcode == Opcode::Bextr || instruction.opcode == Opcode::Bzhi
+    return instruction.opcode == Opcode::Bextr || instruction.opcode == Opcode::Bzhi ||
+                   instruction.opcode == Opcode::Shlx || instruction.opcode == Opcode::Shrx ||
+                   instruction.opcode == Opcode::Sarx
                ? isRm(operands[1], width) && isGpr(operands[2], width)
                : isGpr(operands[1], width) && isRm(operands[2], width);
+  }
+  case Shape::BmiRotate:
+  case Shape::BmiMultiply: {
+    const auto* dst = operands.size() == 3 ? gpr(operands[0]) : nullptr;
+    if (!dst || !legacyWidth(dst->width)) {
+      return false;
+    }
+    if (instruction.opcode == Opcode::Mulx) {
+      return isGpr(operands[1], dst->width) && isRm(operands[2], dst->width);
+    }
+    const auto* count = std::get_if<ImmediateOperand>(&operands[2]);
+    return isRm(operands[1], dst->width) && count && count->encoded_bits == 8 &&
+           !count->sign_extended && count->value <= 255;
+  }
+  case Shape::Movbe: {
+    if (operands.size() != 2 || memoryOperandCount(instruction) != 1) {
+      return false;
+    }
+    const RegisterWidth width = rmWidth(operands[0]);
+    return (width == RegisterWidth::Bits16 || legacyWidth(width)) &&
+           isRm(operands[0], width) && isRm(operands[1], width);
   }
   case Shape::BmiSingle: {
     const RegisterOperand* destination = operands.size() == 2 ? gpr(operands[0]) : nullptr;
@@ -1647,10 +1927,43 @@ bool operandsMatch(const DecodedInstruction& instruction) {
     return operands.size() == 2 && isVector(operands[0]) &&
            (isVector(operands[1]) ||
             isVectorMemory(operands[1], RegisterWidth::Bits128));
+  case Shape::VectorMask:
+    return operands.size() == 2 && isGpr(operands[0], RegisterWidth::Bits32) &&
+           isVector(operands[1]);
+  case Shape::VectorPartial: {
+    if (operands.size() != 2) {
+      return false;
+    }
+    const Opcode opcode = instruction.opcode;
+    if (opcode == Opcode::Movhlps || opcode == Opcode::Movlhps) {
+      return isVector(operands[0]) && isVector(operands[1]);
+    }
+    const bool scalar = opcode == Opcode::Movss || opcode == Opcode::Movsd;
+    const auto width = opcode == Opcode::Movss ? RegisterWidth::Bits32 : RegisterWidth::Bits64;
+    return (isVector(operands[0]) &&
+            ((scalar && isVector(operands[1])) || isVectorMemory(operands[1], width))) ||
+           (isVectorMemory(operands[0], width) && isVector(operands[1]));
+  }
+  case Shape::VectorShift: {
+    if (operands.size() != 2 || !isVector(operands[0])) {
+      return false;
+    }
+    if (const auto* count = std::get_if<ImmediateOperand>(&operands[1])) {
+      return count->encoded_bits == 8 && !count->sign_extended && count->value <= 255;
+    }
+    return instruction.opcode != Opcode::Pslldq && instruction.opcode != Opcode::Psrldq &&
+           (isVector(operands[1]) || isVectorMemory(operands[1], RegisterWidth::Bits128));
+  }
+  case Shape::ScalarFpFromInt:
+    return operands.size() == 2 && isVector(operands[0]) &&
+           (isRm(operands[1], RegisterWidth::Bits32) || isRm(operands[1], RegisterWidth::Bits64));
   case Shape::ScalarFp: {
     const RegisterWidth width =
         instruction.opcode == Opcode::Addsd || instruction.opcode == Opcode::Subsd ||
-                instruction.opcode == Opcode::Mulsd
+                instruction.opcode == Opcode::Mulsd || instruction.opcode == Opcode::Minsd ||
+                instruction.opcode == Opcode::Maxsd || instruction.opcode == Opcode::Comisd ||
+                instruction.opcode == Opcode::Ucomisd || instruction.opcode == Opcode::Cvtsd2ss ||
+                instruction.opcode == Opcode::Divsd || instruction.opcode == Opcode::Sqrtsd
             ? RegisterWidth::Bits64
             : RegisterWidth::Bits32;
     return operands.size() == 2 && isVector(operands[0]) &&
@@ -1694,6 +2007,15 @@ bool operandsMatch(const DecodedInstruction& instruction) {
     }
     if (instruction.opcode == Opcode::Movs) {
       return isImplicitMemory(operands[0], Gpr::Rdi, width) &&
+             isImplicitMemory(operands[1], Gpr::Rsi, width);
+    }
+    if (instruction.opcode == Opcode::Cmps) {
+      return isImplicitMemory(operands[0], Gpr::Rsi, width) &&
+             isImplicitMemory(operands[1], Gpr::Rdi, width);
+    }
+    if (instruction.opcode == Opcode::Lods) {
+      const auto* dst = gpr(operands[0]);
+      return dst && dst->reg == Gpr::Rax && !dst->high_byte &&
              isImplicitMemory(operands[1], Gpr::Rsi, width);
     }
     return instruction.opcode == Opcode::Stos
@@ -1746,14 +2068,15 @@ Result<bool> validateSequence(std::span<const DecodedInstruction> instructions, 
     if (instruction.opcode == Opcode::Call || instruction.opcode == Opcode::Jmp ||
         (instruction.opcode >= Opcode::JccO && instruction.opcode <= Opcode::JccG) ||
         instruction.opcode == Opcode::Loop || instruction.opcode == Opcode::Loope ||
-        instruction.opcode == Opcode::Loopne || instruction.target) {
+        instruction.opcode == Opcode::Loopne || instruction.opcode == Opcode::Jrcxz ||
+        instruction.target) {
       return Result<bool>::failure(irError(DiagnosticCode::IrInvalidInstruction,
                                            instruction.address,
                                            "control-flow opcode or target in a linear sequence"));
     }
 
     if (instruction.opcode == Opcode::Ret || instruction.opcode == Opcode::Int ||
-        instruction.opcode == Opcode::Cli) {
+        isFaultTerminator(instruction.opcode)) {
       const FlowKind expected_flow = instruction.opcode == Opcode::Ret
                                          ? FlowKind::Return
                                      : instruction.opcode == Opcode::Int
@@ -1766,7 +2089,7 @@ Result<bool> validateSequence(std::span<const DecodedInstruction> instructions, 
                                                  ? "RET instruction lacks return flow"
                                              : instruction.opcode == Opcode::Int
                                                  ? "INT instruction lacks interrupt flow"
-                                                 : "CLI instruction lacks fallthrough flow"));
+                                                 : "terminal fault instruction lacks fallthrough flow"));
       }
       if (index + 1 != instructions.size()) {
         return Result<bool>::failure(irError(
@@ -1775,7 +2098,7 @@ Result<bool> validateSequence(std::span<const DecodedInstruction> instructions, 
                 ? "RET appears before the end of the decoded sequence"
                 : instruction.opcode == Opcode::Int
                     ? "INT appears before the end of the decoded sequence"
-                    : "CLI appears before the end of the decoded sequence"));
+                    : "terminal fault appears before the end of the decoded sequence"));
       }
     } else if (instruction.flow != FlowKind::Fallthrough) {
       return Result<bool>::failure(irError(
@@ -1799,10 +2122,10 @@ Result<bool> validateSequence(std::span<const DecodedInstruction> instructions, 
 
   if (instructions.back().opcode != Opcode::Ret &&
       instructions.back().opcode != Opcode::Int &&
-      instructions.back().opcode != Opcode::Cli) {
+      !isFaultTerminator(instructions.back().opcode)) {
     return Result<bool>::failure(irError(
         DiagnosticCode::IrMissingReturn, instructions.back().address,
-        "decoded sequence is not terminated by RET, INT, or CLI"));
+        "decoded sequence is not terminated by RET, INT, CLI, or UD2"));
   }
   return Result<bool>::success(true);
 }
@@ -1823,7 +2146,7 @@ Result<bool> validateGraph(std::span<const DecodedInstruction> instructions, Va 
     const Va address = instruction.address;
     if (instruction.repeat != DecodedInstruction::Repeat::None &&
         instruction.opcode != Opcode::Movs && instruction.opcode != Opcode::Stos &&
-        instruction.opcode != Opcode::Scas) {
+        instruction.opcode != Opcode::Scas && instruction.opcode != Opcode::Cmps) {
       return Result<bool>::failure(irError(DiagnosticCode::IrInvalidInstruction, address,
                                            "repeat prefix on non-string instruction"));
     }
@@ -1857,18 +2180,18 @@ Result<bool> validateGraph(std::span<const DecodedInstruction> instructions, Va 
         return Result<bool>::failure(irError(DiagnosticCode::IrInvalidInstruction, address,
                                              "invalid interrupt instruction"));
       }
-    } else if (instruction.opcode == Opcode::Cli) {
+    } else if (isFaultTerminator(instruction.opcode)) {
       has_return = true;
       if (instruction.flow != FlowKind::Fallthrough || instruction.target ||
           !operandsMatch(instruction)) {
         return Result<bool>::failure(irError(DiagnosticCode::IrInvalidInstruction, address,
-                                             "invalid CLI instruction"));
+                                             "invalid CLI or UD2 instruction"));
       }
     } else if (instruction.opcode == Opcode::Jmp ||
                instruction.opcode == Opcode::Call ||
                (instruction.opcode >= Opcode::JccO && instruction.opcode <= Opcode::JccG) ||
                instruction.opcode == Opcode::Loop || instruction.opcode == Opcode::Loope ||
-               instruction.opcode == Opcode::Loopne) {
+               instruction.opcode == Opcode::Loopne || instruction.opcode == Opcode::Jrcxz) {
       const FlowKind expected = instruction.opcode == Opcode::Jmp
                                     ? FlowKind::DirectBranch
                                 : instruction.opcode == Opcode::Call
@@ -1911,7 +2234,7 @@ Result<bool> validateGraph(std::span<const DecodedInstruction> instructions, Va 
     if (instruction.target) {
       pending.push_back(instruction.target->value);
     }
-    if (instruction.opcode != Opcode::Cli &&
+    if (!isFaultTerminator(instruction.opcode) &&
         (instruction.flow == FlowKind::Fallthrough ||
          instruction.flow == FlowKind::ConditionalBranch ||
          instruction.flow == FlowKind::Call)) {
@@ -1924,7 +2247,7 @@ Result<bool> validateGraph(std::span<const DecodedInstruction> instructions, Va 
   }
   if (!has_return) {
     return Result<bool>::failure(irError(DiagnosticCode::IrMissingReturn, entry,
-                                         "reachable graph contains no RET, INT, or CLI"));
+                                         "reachable graph contains no RET, INT, CLI, or UD2"));
   }
   return Result<bool>::success(true);
 }
@@ -2466,6 +2789,7 @@ public:
     return hints_.hasReturnCandidate(image);
   }
   void resume(llvm::BasicBlock* block, const Snapshot& state) {
+    always_faults_ = false;
     builder_.SetInsertPoint(block);
     current_ = state;
     before_ = state;
@@ -2563,6 +2887,12 @@ public:
     return target;
   }
   void unreachable() { builder_.CreateUnreachable(); }
+  // The last lifted instruction faults on every execution of this path.
+  [[nodiscard]] bool alwaysFaults() const { return always_faults_; }
+  // Image ranges this lift writes at constant addresses.
+  [[nodiscard]] const std::vector<std::pair<std::uint64_t, unsigned>>& absoluteWrites() const {
+    return absolute_writes_;
+  }
   llvm::Value* equals(llvm::Value* value, Va constant) {
     auto* const integer_type = llvm::cast<llvm::IntegerType>(value->getType());
     return builder_.CreateICmpEQ(
@@ -3065,6 +3395,10 @@ private:
       if (fact.base != base) {
         if (disjointRelatedRanges(fact, base, offset, size)) {
           kept.push_back(fact);
+        } else if (fact.base == nullptr) {
+          // The value may have changed, but this absolute range was written:
+          // forgetting it would make the original image bytes look current.
+          kept.push_back({nullptr, fact.offset, fact.size, nullptr});
         }
         continue;
       }
@@ -3083,6 +3417,9 @@ private:
       }
     }
     kept.push_back({base, offset, size, value});
+    if (base == nullptr) {
+      absolute_writes_.emplace_back(offset, size);
+    }
     current_.memory_facts = std::move(kept);
     hints_.store(location, size, value);
   }
@@ -3961,6 +4298,8 @@ private:
   std::uint64_t* expansion_instructions_ = nullptr;
   std::uint64_t* expansion_bytes_ = nullptr;
   bool track_memory_facts_ = false;
+  bool always_faults_ = false;
+  std::vector<std::pair<std::uint64_t, unsigned>> absolute_writes_;
   const LiftOptions& options_;
   DispatchHints hints_;
 };
@@ -4048,18 +4387,30 @@ void StateLifter::liftAlu(const DecodedInstruction& instruction) {
   const Operand& destination = instruction.operands[0];
   const RegisterWidth width = widthOf(destination);
   llvm::Value* const rhs = readOperand(instruction.operands[1], width);
-  const bool locked = instruction.opcode == Opcode::LockedSub;
+  Opcode opcode = instruction.opcode;
+  const bool locked = opcode == Opcode::LockedSub || opcode == Opcode::LockedAdd ||
+                      opcode == Opcode::LockedAdc;
+  if (opcode == Opcode::LockedSub) {
+    opcode = Opcode::Sub;
+  } else if (opcode == Opcode::LockedAdd) {
+    opcode = Opcode::Add;
+  } else if (opcode == Opcode::LockedAdc) {
+    opcode = Opcode::Adc;
+  }
+  llvm::Value* const carry_in =
+      opcode == Opcode::Adc || opcode == Opcode::Sbb ? flag(kCarryFlag) : nullptr;
+  llvm::Value* addend = rhs;
+  if (locked && opcode == Opcode::Sub) {
+    addend = builder_.CreateNeg(rhs);
+  } else if (locked && carry_in) {
+    addend = builder_.CreateAdd(rhs, builder_.CreateZExt(carry_in, rhs->getType()));
+  }
   llvm::Value* const lhs =
       locked ? atomicMemory(address(std::get<MemoryOperand>(destination)), width,
-                            GuestAtomicMemoryOperation::Add, builder_.CreateNeg(rhs),
+                            GuestAtomicMemoryOperation::Add, addend,
                             llvm::ConstantInt::get(typeOf(width), 0))
              : readOperand(destination, width);
-  llvm::Value* carry_in = nullptr;
-  if (instruction.opcode == Opcode::Adc || instruction.opcode == Opcode::Sbb) {
-    carry_in = flag(kCarryFlag);
-  }
-  const AluOutcome outcome = emitAluOperation(
-      builder_, locked ? Opcode::Sub : instruction.opcode, lhs, rhs, carry_in);
+  const AluOutcome outcome = emitAluOperation(builder_, opcode, lhs, rhs, carry_in);
   if (!locked && instruction.opcode != Opcode::Cmp && instruction.opcode != Opcode::Test) {
     writeOperand(destination, outcome.result);
   }
@@ -4078,8 +4429,17 @@ void StateLifter::liftUnary(const DecodedInstruction& instruction) {
       widthOf(operand) == RegisterWidth::Bits16) {
     return;
   }
-  llvm::Value* const value = readOperand(operand, widthOf(operand));
-  llvm::Type* const type = value->getType();
+  const RegisterWidth width = widthOf(operand);
+  llvm::Type* const type = typeOf(width);
+  const bool locked = instruction.opcode == Opcode::LockedInc ||
+                      instruction.opcode == Opcode::LockedDec;
+  llvm::Value* const value =
+      locked ? atomicMemory(address(std::get<MemoryOperand>(operand)), width,
+                            GuestAtomicMemoryOperation::Add,
+                            llvm::ConstantInt::get(type, instruction.opcode == Opcode::LockedInc
+                                                            ? 1 : ~std::uint64_t{0}),
+                            llvm::ConstantInt::get(type, 0))
+             : readOperand(operand, width);
 
   switch (instruction.opcode) {
   case Opcode::Not:
@@ -4102,12 +4462,18 @@ void StateLifter::liftUnary(const DecodedInstruction& instruction) {
     return;
   }
   case Opcode::Inc:
-  case Opcode::Dec: {
+  case Opcode::Dec:
+  case Opcode::LockedInc:
+  case Opcode::LockedDec: {
     // INC/DEC set flags like ADD/SUB 1 but preserve CF.
+    const bool increment = instruction.opcode == Opcode::Inc ||
+                           instruction.opcode == Opcode::LockedInc;
     const AluOutcome outcome = emitAluOperation(
-        builder_, instruction.opcode == Opcode::Inc ? Opcode::Add : Opcode::Sub, value,
+        builder_, increment ? Opcode::Add : Opcode::Sub, value,
         llvm::ConstantInt::get(type, 1), nullptr);
-    writeOperand(operand, outcome.result);
+    if (!locked) {
+      writeOperand(operand, outcome.result);
+    }
     FlagUpdate update;
     update.af = outcome.adjust;
     update.of = outcome.overflow;
@@ -4177,6 +4543,12 @@ void StateLifter::liftDivide(const DecodedInstruction& instruction) {
   const auto constant = [&](std::uint64_t value) { return llvm::ConstantInt::get(type, value); };
 
   llvm::Value* const divisor = readOperand(operand, width);
+  if (const auto* zero = llvm::dyn_cast<llvm::ConstantInt>(divisor);
+      zero != nullptr && zero->isZero()) {
+    exitIf(builder_.getTrue(), LiftExitCode::DivideError);
+    always_faults_ = true;
+    return;
+  }
   if (width == RegisterWidth::Bits8) {
     llvm::Value* const ax = read(RegisterOperand{Gpr::Rax, RegisterWidth::Bits16});
     const bool signed_division = instruction.opcode == Opcode::Idiv;
@@ -4788,15 +5160,15 @@ void StateLifter::liftPopfq(const DecodedInstruction& instruction) {
 }
 
 void StateLifter::liftString(const DecodedInstruction& instruction) {
-  const RegisterWidth width = instruction.opcode == Opcode::Scas
-                                  ? std::get<MemoryOperand>(instruction.operands[1]).width
-                                  : std::get<MemoryOperand>(instruction.operands[0]).width;
+  const RegisterWidth width = widthOf(instruction.operands[0]);
+  const bool compare = instruction.opcode == Opcode::Scas ||
+                       instruction.opcode == Opcode::Cmps;
   const RegisterOperand di{Gpr::Rdi, RegisterWidth::Bits64};
   const RegisterOperand si{Gpr::Rsi, RegisterWidth::Bits64};
   const RegisterOperand count{Gpr::Rcx, RegisterWidth::Bits64};
   const RegisterOperand accumulator{Gpr::Rax, width};
   const bool repeated = instruction.repeat != DecodedInstruction::Repeat::None;
-  if (repeated && instruction.opcode != Opcode::Scas &&
+  if (repeated && !compare &&
       expansion_instructions_ != nullptr) {
     const auto* iterations = llvm::dyn_cast<llvm::ConstantInt>(read64(Gpr::Rcx));
     const auto* backwards = llvm::dyn_cast<llvm::ConstantInt>(flag(kDirectionFlag));
@@ -4834,14 +5206,17 @@ void StateLifter::liftString(const DecodedInstruction& instruction) {
     }
   }
   const bool track_memory_facts_before = track_memory_facts_;
-  const bool image_memory_unknown = current_.image_memory_unknown;
-  const bool static_image_after_join = current_.static_image_after_join;
   llvm::BasicBlock* loop = nullptr;
   llvm::BasicBlock* body = nullptr;
   llvm::BasicBlock* done = nullptr;
+  Snapshot unchanged;
   if (repeated) {
     track_memory_facts_ = false;
-    current_.memory_facts.clear();
+    // Values may change, but ranges written earlier never become image bytes.
+    std::erase_if(current_.memory_facts, [](MemoryFact& fact) {
+      fact.value = nullptr;
+      return fact.base != nullptr;
+    });
     // A completed iteration is committed at the original instruction RIP.
     // A later callback fault then exposes precisely the completed prefix.
     storeState(current_, builder_.getInt64(instruction.address.value));
@@ -4850,9 +5225,20 @@ void StateLifter::liftString(const DecodedInstruction& instruction) {
     done = llvm::BasicBlock::Create(builder_.getContext(), "rep.done", function_);
     builder_.CreateBr(loop);
     builder_.SetInsertPoint(loop);
-    current_ = {};
-    current_.image_memory_unknown = image_memory_unknown;
-    current_.static_image_after_join = static_image_after_join;
+    // Only the count, pointers and comparison flags change per iteration. Every
+    // other cached value dominates the loop and was committed above.
+    unchanged = current_;
+    unchanged.dirty = {};
+    unchanged.xmm_dirty = {};
+    unchanged.rflags_dirty = false;
+    unchanged.mxcsr_dirty = false;
+    for (const Gpr reg : {Gpr::Rcx, Gpr::Rsi, Gpr::Rdi}) {
+      unchanged.registers[static_cast<std::size_t>(reg)] = nullptr;
+    }
+    if (compare) {
+      unchanged.rflags = nullptr;
+    }
+    current_ = unchanged;
     before_ = current_;
     llvm::Value* const remaining = read64(Gpr::Rcx);
     builder_.CreateCondBr(builder_.CreateICmpNE(remaining, builder_.getInt64(0)),
@@ -4861,11 +5247,17 @@ void StateLifter::liftString(const DecodedInstruction& instruction) {
     before_ = current_;
   }
 
-  llvm::Value* const di_value = read64(Gpr::Rdi);
   llvm::Value* const step = builder_.CreateSelect(
       flag(kDirectionFlag),
       builder_.getInt64(-(static_cast<std::uint64_t>(width) / 8)),
       builder_.getInt64(static_cast<std::uint64_t>(width) / 8));
+  if (instruction.opcode == Opcode::Lods) {
+    llvm::Value* const si_value = read64(Gpr::Rsi);
+    write(accumulator, load(si_value, width));
+    write(si, builder_.CreateAdd(si_value, step));
+    return;
+  }
+  llvm::Value* const di_value = read64(Gpr::Rdi);
   if (instruction.opcode == Opcode::Movs) {
     llvm::Value* const si_value = read64(Gpr::Rsi);
     llvm::Value* const value = load(si_value, width);
@@ -4874,10 +5266,14 @@ void StateLifter::liftString(const DecodedInstruction& instruction) {
   } else if (instruction.opcode == Opcode::Stos) {
     store(di_value, read(accumulator));
   } else {
-    llvm::Value* const value = load(di_value, width);
-    llvm::Value* const acc_value = read(accumulator);
+    llvm::Value* const si_value = instruction.opcode == Opcode::Cmps ? read64(Gpr::Rsi) : nullptr;
+    llvm::Value* const lhs = si_value ? load(si_value, width) : read(accumulator);
+    llvm::Value* const rhs = load(di_value, width);
+    if (si_value) {
+      write(si, builder_.CreateAdd(si_value, step));
+    }
     const AluOutcome outcome =
-        emitAluOperation(builder_, Opcode::Cmp, acc_value, value, nullptr);
+        emitAluOperation(builder_, Opcode::Cmp, lhs, rhs, nullptr);
     FlagUpdate update;
     update.cf = outcome.carry;
     update.af = outcome.adjust;
@@ -4891,7 +5287,7 @@ void StateLifter::liftString(const DecodedInstruction& instruction) {
   }
   write(count, builder_.CreateSub(read64(Gpr::Rcx), builder_.getInt64(1)));
   storeState(current_, builder_.getInt64(instruction.address.value));
-  if (instruction.opcode == Opcode::Scas) {
+  if (compare) {
     llvm::Value* const equal = flag(kZeroFlag);
     builder_.CreateCondBr(
         instruction.repeat == DecodedInstruction::Repeat::Rep
@@ -4902,9 +5298,7 @@ void StateLifter::liftString(const DecodedInstruction& instruction) {
     builder_.CreateBr(loop);
   }
   builder_.SetInsertPoint(done);
-  current_ = {};
-  current_.image_memory_unknown = image_memory_unknown;
-  current_.static_image_after_join = static_image_after_join;
+  current_ = unchanged;
   before_ = current_;
   track_memory_facts_ = track_memory_facts_before;
 }
@@ -4965,6 +5359,76 @@ void StateLifter::liftVector(const DecodedInstruction& instruction) {
     }
     return;
   }
+  const Opcode opcode = instruction.opcode;
+  if (shapeOf(opcode) == Shape::VectorPartial) {
+    const unsigned bits = opcode == Opcode::Movss ? 32 : 64;
+    llvm::Type* const type = builder_.getIntNTy(bits);
+    llvm::Type* const xmm_type = builder_.getInt128Ty();
+    const unsigned dst_shift = opcode == Opcode::Movhps || opcode == Opcode::Movlhps ? 64 : 0;
+    const unsigned src_shift = opcode == Opcode::Movhlps ? 64 : 0;
+    const auto* src_reg = std::get_if<VectorOperand>(&source);
+    if (const auto* dst_reg = std::get_if<VectorOperand>(&destination)) {
+      llvm::Value* const low = src_reg
+          ? builder_.CreateTrunc(builder_.CreateLShr(readXmm(*src_reg), src_shift), type)
+          : readOperand(source, static_cast<RegisterWidth>(bits));
+      llvm::Value* result = builder_.CreateShl(builder_.CreateZExt(low, xmm_type), dst_shift);
+      if (src_reg || (opcode != Opcode::Movss && opcode != Opcode::Movsd)) {
+        const llvm::APInt keep = ~llvm::APInt::getBitsSet(128, dst_shift, dst_shift + bits);
+        result = builder_.CreateOr(result,
+                                   builder_.CreateAnd(readXmm(*dst_reg),
+                                                      llvm::ConstantInt::get(xmm_type, keep)));
+      }
+      writeXmm(*dst_reg, result);
+    } else {
+      llvm::Value* const value = builder_.CreateLShr(readXmm(*src_reg),
+                                                    opcode == Opcode::Movhps ? 64 : 0);
+      writeOperand(destination, builder_.CreateTrunc(value, type));
+    }
+    return;
+  }
+  if (shapeOf(opcode) == Shape::VectorMask) {
+    const unsigned bits = opcode == Opcode::Pmovmskb ? 8 : opcode == Opcode::Movmskps ? 32 : 64;
+    llvm::Value* const lanes_value = lanes(read128(source), bits);
+    llvm::Value* const signs = builder_.CreateICmpSLT(
+        lanes_value, llvm::Constant::getNullValue(lanes_value->getType()));
+    llvm::Value* const packed = builder_.CreateBitCast(signs, builder_.getIntNTy(128 / bits));
+    write(std::get<RegisterOperand>(destination), builder_.CreateZExt(packed, builder_.getInt32Ty()));
+    return;
+  }
+  if (shapeOf(opcode) == Shape::VectorShift) {
+    const auto& dst = std::get<VectorOperand>(destination);
+    llvm::Value* const lhs = readXmm(dst);
+    const auto* immediate = std::get_if<ImmediateOperand>(&source);
+    const bool left = opcode == Opcode::Pslldq || opcode == Opcode::Psllw ||
+                      opcode == Opcode::Pslld || opcode == Opcode::Psllq;
+    if (opcode == Opcode::Pslldq || opcode == Opcode::Psrldq) {
+      const std::uint64_t bytes = immediate->value;
+      writeXmm(dst, bytes >= 16 ? llvm::ConstantInt::get(lhs->getType(), 0)
+                               : left ? builder_.CreateShl(lhs, 8 * bytes)
+                                      : builder_.CreateLShr(lhs, 8 * bytes));
+      return;
+    }
+    const unsigned bits = opcode == Opcode::Psllw || opcode == Opcode::Psrlw ||
+                                  opcode == Opcode::Psraw ? 16
+                          : opcode == Opcode::Pslld || opcode == Opcode::Psrld ||
+                                  opcode == Opcode::Psrad ? 32 : 64;
+    const bool arithmetic = opcode == Opcode::Psraw || opcode == Opcode::Psrad;
+    llvm::Value* const count = immediate
+        ? builder_.getInt64(immediate->value)
+        : builder_.CreateTrunc(read128(source), builder_.getInt64Ty());
+    llvm::Value* const too_far = builder_.CreateICmpUGE(count, builder_.getInt64(bits));
+    llvm::Value* const safe = builder_.CreateSelect(too_far, builder_.getInt64(bits - 1), count);
+    llvm::Value* const counts = builder_.CreateVectorSplat(
+        128 / bits, builder_.CreateTruncOrBitCast(safe, builder_.getIntNTy(bits)));
+    llvm::Value* const elements = lanes(lhs, bits);
+    llvm::Value* const shifted =
+        whole(left ? builder_.CreateShl(elements, counts)
+                   : arithmetic ? builder_.CreateAShr(elements, counts)
+                                : builder_.CreateLShr(elements, counts));
+    writeXmm(dst, arithmetic ? shifted : builder_.CreateSelect(
+        too_far, llvm::ConstantInt::get(lhs->getType(), 0), shifted));
+    return;
+  }
   llvm::Value* const rhs = read128(source);
   if (instruction.opcode == Opcode::Movdqa || instruction.opcode == Opcode::Movdqu ||
       instruction.opcode == Opcode::Movaps || instruction.opcode == Opcode::Movups) {
@@ -4996,11 +5460,12 @@ void StateLifter::liftVector(const DecodedInstruction& instruction) {
     return;
   }
   llvm::Value* const lhs = readXmm(dst_vec);
-  // PUNPCKL*: interleave the low halves, lane i of lhs then lane i of rhs.
-  const auto interleaveLow = [&](unsigned bits) {
+  // PUNPCK*: interleave matching halves, lane i of lhs then lane i of rhs.
+  const auto interleave = [&](unsigned bits, bool high = false) {
     const int count = static_cast<int>(128 / bits);
+    const int start = high ? count / 2 : 0;
     llvm::SmallVector<int, 16> mask;
-    for (int lane = 0; lane < count / 2; ++lane) {
+    for (int lane = start; lane < start + count / 2; ++lane) {
       mask.push_back(lane);
       mask.push_back(lane + count);
     }
@@ -5009,6 +5474,7 @@ void StateLifter::liftVector(const DecodedInstruction& instruction) {
   llvm::Value* result = nullptr;
   switch (instruction.opcode) {
   case Opcode::Pand: result = builder_.CreateAnd(lhs, rhs); break;
+  case Opcode::Pandn: result = builder_.CreateAnd(builder_.CreateNot(lhs), rhs); break;
   case Opcode::Por: result = builder_.CreateOr(lhs, rhs); break;
   case Opcode::Pxor: result = builder_.CreateXor(lhs, rhs); break;
   case Opcode::Punpcklqdq:
@@ -5017,9 +5483,25 @@ void StateLifter::liftVector(const DecodedInstruction& instruction) {
                             builder_.getIntNTy(128)),
         builder_.CreateShl(rhs, 64));
     break;
-  case Opcode::Punpcklbw: result = interleaveLow(8); break;
-  case Opcode::Punpcklwd: result = interleaveLow(16); break;
-  case Opcode::Punpckldq: result = interleaveLow(32); break;
+  case Opcode::Punpcklbw: result = interleave(8); break;
+  case Opcode::Punpcklwd: result = interleave(16); break;
+  case Opcode::Punpckldq: result = interleave(32); break;
+  case Opcode::Punpckhbw: result = interleave(8, true); break;
+  case Opcode::Punpckhwd: result = interleave(16, true); break;
+  case Opcode::Punpckhdq: result = interleave(32, true); break;
+  case Opcode::Punpckhqdq: result = interleave(64, true); break;
+  case Opcode::Paddw:
+    result = whole(builder_.CreateAdd(lanes(lhs, 16), lanes(rhs, 16)));
+    break;
+  case Opcode::Psubb:
+    result = whole(builder_.CreateSub(lanes(lhs, 8), lanes(rhs, 8)));
+    break;
+  case Opcode::Psubw:
+    result = whole(builder_.CreateSub(lanes(lhs, 16), lanes(rhs, 16)));
+    break;
+  case Opcode::Pmullw:
+    result = whole(builder_.CreateMul(lanes(lhs, 16), lanes(rhs, 16)));
+    break;
   case Opcode::Paddb:
     result = whole(builder_.CreateAdd(lanes(lhs, 8), lanes(rhs, 8)));
     break;
@@ -5043,10 +5525,61 @@ void StateLifter::liftVector(const DecodedInstruction& instruction) {
                                       builder_.CreateAnd(lanes(rhs, 64), low32)));
     break;
   }
-  case Opcode::Pcmpgtd: {
-    llvm::Value* const lhs32 = lanes(lhs, 32);
-    result = whole(builder_.CreateSExt(builder_.CreateICmpSGT(lhs32, lanes(rhs, 32)),
-                                       lhs32->getType()));
+  case Opcode::Pcmpgtb:
+  case Opcode::Pcmpgtw:
+  case Opcode::Pcmpgtd:
+  case Opcode::Pcmpeqb:
+  case Opcode::Pcmpeqw:
+  case Opcode::Pcmpeqd: {
+    const unsigned bits = opcode == Opcode::Pcmpgtb || opcode == Opcode::Pcmpeqb ? 8
+                          : opcode == Opcode::Pcmpgtw || opcode == Opcode::Pcmpeqw ? 16 : 32;
+    const bool equal = opcode == Opcode::Pcmpeqb || opcode == Opcode::Pcmpeqw ||
+                       opcode == Opcode::Pcmpeqd;
+    llvm::Value* const a = lanes(lhs, bits);
+    llvm::Value* const b = lanes(rhs, bits);
+    result = whole(builder_.CreateSExt(equal ? builder_.CreateICmpEQ(a, b)
+                                             : builder_.CreateICmpSGT(a, b), a->getType()));
+    break;
+  }
+  case Opcode::Pmaxub:
+  case Opcode::Pminub:
+  case Opcode::Pmaxsw:
+  case Opcode::Pminsw: {
+    const bool bytes = opcode == Opcode::Pmaxub || opcode == Opcode::Pminub;
+    llvm::Value* const a = lanes(lhs, bytes ? 8 : 16);
+    llvm::Value* const b = lanes(rhs, bytes ? 8 : 16);
+    llvm::Value* const greater = bytes ? builder_.CreateICmpUGT(a, b) : builder_.CreateICmpSGT(a, b);
+    const bool max = opcode == Opcode::Pmaxub || opcode == Opcode::Pmaxsw;
+    result = whole(builder_.CreateSelect(greater, max ? a : b, max ? b : a));
+    break;
+  }
+  case Opcode::Shufps: {
+    const auto order = std::get<ImmediateOperand>(instruction.operands[2]).value;
+    const int mask[] = {static_cast<int>(order & 3), static_cast<int>((order >> 2) & 3),
+                        4 + static_cast<int>((order >> 4) & 3),
+                        4 + static_cast<int>((order >> 6) & 3)};
+    result = whole(builder_.CreateShuffleVector(lanes(lhs, 32), lanes(rhs, 32), mask));
+    break;
+  }
+  case Opcode::Packuswb:
+  case Opcode::Packssdw: {
+    const bool bytes = opcode == Opcode::Packuswb;
+    const unsigned bits = bytes ? 16 : 32;
+    const unsigned count = 128 / bits;
+    llvm::Type* const narrowed = llvm::FixedVectorType::get(builder_.getIntNTy(bits / 2), count);
+    const auto saturate = [&](llvm::Value* value) {
+      value = lanes(value, bits);
+      auto* const lo = llvm::ConstantInt::get(value->getType(), bytes ? 0 : 0xffff8000U);
+      auto* const hi = llvm::ConstantInt::get(value->getType(), bytes ? 255 : 32767);
+      value = builder_.CreateSelect(builder_.CreateICmpSLT(value, lo), lo, value);
+      value = builder_.CreateSelect(builder_.CreateICmpSGT(value, hi), hi, value);
+      return builder_.CreateTrunc(value, narrowed);
+    };
+    llvm::SmallVector<int, 16> mask;
+    for (unsigned lane = 0; lane < 2 * count; ++lane) {
+      mask.push_back(static_cast<int>(lane));
+    }
+    result = whole(builder_.CreateShuffleVector(saturate(lhs), saturate(rhs), mask));
     break;
   }
   default: llvm_unreachable("validated SSE2 opcode lacks semantics");
@@ -5068,10 +5601,13 @@ void StateLifter::liftScalarFp(const DecodedInstruction& instruction) {
   constexpr unsigned kPrecision = 5;
   const Operand& destination = instruction.operands[0];
   const Operand& source = instruction.operands[1];
-  const bool is_double = instruction.opcode == Opcode::Addsd ||
-                         instruction.opcode == Opcode::Subsd ||
-                         instruction.opcode == Opcode::Mulsd ||
-                         instruction.opcode == Opcode::Cvttsd2si;
+  const Opcode opcode = instruction.opcode;
+  const bool is_double = opcode == Opcode::Addsd || opcode == Opcode::Subsd ||
+                         opcode == Opcode::Mulsd || opcode == Opcode::Cvttsd2si ||
+                         opcode == Opcode::Cvtsi2sd || opcode == Opcode::Cvtsd2ss ||
+                         opcode == Opcode::Comisd || opcode == Opcode::Ucomisd ||
+                         opcode == Opcode::Minsd || opcode == Opcode::Maxsd ||
+                         opcode == Opcode::Divsd || opcode == Opcode::Sqrtsd;
   const bool is_add = instruction.opcode == Opcode::Addsd || instruction.opcode == Opcode::Addss;
   const bool is_sub = instruction.opcode == Opcode::Subsd || instruction.opcode == Opcode::Subss;
   const bool is_add_sub = is_add || is_sub;
@@ -5147,6 +5683,58 @@ void StateLifter::liftScalarFp(const DecodedInstruction& instruction) {
     exitIf(trap, LiftExitCode::SimdFloatingPointException, faulted);
   };
 
+  const auto writeScalar = [&](llvm::Value* value, llvm::Value* raised) {
+    const auto& dst = std::get<VectorOperand>(destination);
+    const unsigned out_bits = value->getType()->getIntegerBitWidth();
+    llvm::Type* const xmm_type = builder_.getInt128Ty();
+    const auto keep = llvm::APInt::getHighBitsSet(128, 128 - out_bits);
+    writeXmm(dst,
+             builder_.CreateOr(builder_.CreateAnd(readXmm(dst), llvm::ConstantInt::get(xmm_type, keep)),
+                               builder_.CreateZExt(value, xmm_type)));
+    writeMxcsr(builder_.CreateOr(mxcsr, raised));
+  };
+
+  if (opcode == Opcode::Cvtsi2sd || opcode == Opcode::Cvtsi2ss) {
+    llvm::Value* const integer =
+        builder_.CreateSExtOrBitCast(readOperand(source, widthOf(source)), builder_.getInt64Ty());
+    llvm::Value* const negative = builder_.CreateICmpSLT(integer, builder_.getInt64(0));
+    llvm::Value* const absolute = builder_.CreateSelect(negative, builder_.CreateNeg(integer), integer);
+    llvm::Value* const zero = builder_.CreateICmpEQ(absolute, builder_.getInt64(0));
+    llvm::Value* const clz = builder_.CreateIntrinsic(llvm::Intrinsic::ctlz, {builder_.getInt64Ty()},
+                                                     {absolute, builder_.getFalse()});
+    llvm::Value* const top = builder_.CreateSelect(
+        zero, builder_.getInt64(0), builder_.CreateSub(builder_.getInt64(63), clz));
+    llvm::Value* const wide = builder_.CreateICmpUGT(top, builder_.getInt64(mantissa));
+    llvm::Value* const drop = builder_.CreateSelect(
+        wide, builder_.CreateSub(top, builder_.getInt64(mantissa)), builder_.getInt64(0));
+    llvm::Value* const pad = builder_.CreateSelect(
+        wide, builder_.getInt64(0), builder_.CreateSub(builder_.getInt64(mantissa), top));
+    llvm::Value* const scale = builder_.CreateShl(builder_.getInt64(1), drop);
+    llvm::Value* const kept = builder_.CreateShl(builder_.CreateLShr(absolute, drop), pad);
+    llvm::Value* const remainder =
+        builder_.CreateAnd(absolute, builder_.CreateSub(scale, builder_.getInt64(1)));
+    llvm::Value* const inexact = builder_.CreateICmpNE(remainder, builder_.getInt64(0));
+    llvm::Value* const twice = builder_.CreateShl(remainder, 1);
+    llvm::Value* const odd = builder_.CreateICmpNE(builder_.CreateAnd(kept, 1), builder_.getInt64(0));
+    llvm::Value* const ties_even = builder_.CreateOr(
+        builder_.CreateICmpUGT(twice, scale),
+        builder_.CreateAnd(builder_.CreateICmpEQ(twice, scale), odd));
+    llvm::Value* const increment = builder_.CreateSelect(
+        round_nearest, ties_even,
+        builder_.CreateAnd(inexact, builder_.CreateSelect(negative, round_down, round_up)));
+    llvm::Value* const exponent = builder_.CreateShl(
+        builder_.CreateAdd(top, builder_.getInt64(is_double ? 1022 : 126)), mantissa);
+    llvm::Value* const rounded = builder_.CreateAdd(
+        builder_.CreateAdd(exponent, kept), builder_.CreateZExt(increment, builder_.getInt64Ty()));
+    llvm::Value* const encoded = builder_.CreateOr(
+        builder_.CreateTruncOrBitCast(rounded, int_type),
+        builder_.CreateSelect(negative, constant(sign_bit), constant(0)));
+    llvm::Value* const raised = flagIf(inexact, kPrecision);
+    trapUnmasked(raised);
+    writeScalar(builder_.CreateSelect(zero, constant(0), encoded), raised);
+    return;
+  }
+
   llvm::Value* const b_raw =
       std::holds_alternative<VectorOperand>(source)
           ? builder_.CreateTrunc(readXmm(std::get<VectorOperand>(source)), int_type)
@@ -5181,6 +5769,98 @@ void StateLifter::liftScalarFp(const DecodedInstruction& instruction) {
     return;
   }
 
+  if (opcode == Opcode::Cvtss2sd || opcode == Opcode::Cvtsd2ss) {
+    llvm::Value* const source_bits = flushSource(b_raw);
+    llvm::Value* const nan = isNan(source_bits);
+    llvm::Value* const pre = builder_.CreateOr(
+        flagIf(isSignalingNan(source_bits), kInvalid),
+        flagIf(isDenormal(source_bits), kDenormal));
+    trapUnmasked(pre);
+    llvm::Value* const value = builder_.CreateBitCast(source_bits, fp_type);
+    if (opcode == Opcode::Cvtss2sd) {
+      llvm::Value* const extended = builder_.CreateBitCast(
+          builder_.CreateFPExt(value, wide_type), builder_.getInt64Ty());
+      llvm::Value* const sign = builder_.CreateAnd(source_bits, constant(sign_bit));
+      llvm::Value* const payload = builder_.CreateAnd(source_bits, constant(fraction_mask));
+      llvm::Value* const quiet_nan = builder_.CreateOr(
+          builder_.CreateOr(builder_.CreateShl(builder_.CreateZExt(sign, builder_.getInt64Ty()), 32),
+                            builder_.CreateShl(builder_.CreateZExt(payload, builder_.getInt64Ty()), 29)),
+          builder_.getInt64(0x7ff8000000000000ULL));
+      writeScalar(builder_.CreateSelect(nan, quiet_nan, extended), pre);
+      return;
+    }
+    llvm::Value* const nearest = builder_.CreateFPTrunc(value, builder_.getFloatTy());
+    llvm::Value* const nearest_bits = builder_.CreateBitCast(nearest, builder_.getInt32Ty());
+    llvm::Value* const nearest_wide = builder_.CreateFPExt(nearest, wide_type);
+    llvm::Value* const negative = builder_.CreateICmpNE(
+        builder_.CreateAnd(source_bits, constant(sign_bit)), constant(0));
+    llvm::Value* const abs_nearest = builder_.CreateAnd(nearest_bits, 0x7fffffff);
+    llvm::Value* const away = builder_.CreateSelect(negative, round_down, round_up);
+    llvm::Value* const finite = builder_.CreateNot(builder_.CreateOr(nan, isInf(source_bits)));
+    llvm::Value* const more_magnitude = builder_.CreateFCmpOGT(
+        builder_.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, value),
+        builder_.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, nearest_wide));
+    llvm::Value* const inexact = builder_.CreateFCmpONE(value, nearest_wide);
+    llvm::Value* const rounded = builder_.CreateSelect(
+        builder_.CreateOr(round_nearest, builder_.CreateNot(inexact)), abs_nearest,
+        builder_.CreateSelect(away,
+            builder_.CreateAdd(abs_nearest, builder_.CreateZExt(more_magnitude, builder_.getInt32Ty())),
+            builder_.CreateSub(abs_nearest, builder_.CreateZExt(builder_.CreateNot(more_magnitude),
+                                                               builder_.getInt32Ty()))));
+    llvm::Value* const abs_value = builder_.CreateUnaryIntrinsic(llvm::Intrinsic::fabs, value);
+    llvm::Value* const overflow = builder_.CreateAnd(finite, builder_.CreateOr(
+        builder_.CreateICmpEQ(rounded, builder_.getInt32(0x7f800000)),
+        builder_.CreateFCmpOGE(abs_value, wideConstant(0x1p128))));
+    constexpr double min_normal = 0x1p-126;
+    constexpr double subnormal_grid = 0x1p-150;
+    llvm::Value* const reaches_normal = builder_.CreateSelect(
+        round_nearest,
+        builder_.CreateFCmpOGE(abs_value, wideConstant(min_normal - subnormal_grid / 2)),
+        builder_.CreateAnd(away,
+                           builder_.CreateFCmpOGT(abs_value, wideConstant(min_normal - subnormal_grid))));
+    llvm::Value* const tiny = builder_.CreateAnd(
+        builder_.CreateAnd(builder_.CreateFCmpOLT(abs_value, wideConstant(min_normal)),
+                           builder_.CreateFCmpONE(abs_value, wideConstant(0))),
+        builder_.CreateNot(reaches_normal));
+    llvm::Value* const underflow_masked = builder_.CreateNot(unmasked(kUnderflow));
+    llvm::Value* const flush = builder_.CreateAnd(builder_.CreateAnd(ftz, underflow_masked), tiny);
+    llvm::Value* const underflow = builder_.CreateOr(flush, builder_.CreateAnd(
+        tiny, builder_.CreateOr(inexact, builder_.CreateNot(underflow_masked))));
+    llvm::Value* const range_trap = builder_.CreateOr(
+        builder_.CreateAnd(overflow, unmasked(kOverflow)),
+        builder_.CreateAnd(underflow, unmasked(kUnderflow)));
+    llvm::Value* unbounded_inexact = builder_.CreateICmpNE(
+        builder_.CreateAnd(source_bits, constant((std::uint64_t{1} << 29) - 1)), constant(0));
+    // With DAZ disabled, a binary64 subnormal can have fewer than 24
+    // significant bits even when those bits are in the low payload field.
+    llvm::Value* const fraction = builder_.CreateAnd(source_bits, constant(fraction_mask));
+    llvm::Value* const leading = builder_.CreateIntrinsic(llvm::Intrinsic::ctlz, {int_type},
+                                                         {fraction, builder_.getFalse()});
+    llvm::Value* const normalized = builder_.CreateShl(
+        fraction, builder_.CreateAnd(builder_.CreateSub(leading, constant(11)), constant(63)));
+    unbounded_inexact = builder_.CreateSelect(
+        isDenormal(source_bits),
+        builder_.CreateICmpNE(builder_.CreateAnd(normalized, constant((1ULL << 29) - 1)),
+                             constant(0)),
+        unbounded_inexact);
+    llvm::Value* const precision = builder_.CreateSelect(
+        range_trap, unbounded_inexact, builder_.CreateOr(inexact, flush));
+    llvm::Value* const raised = builder_.CreateOr(pre, builder_.CreateOr(
+        flagIf(overflow, kOverflow),
+        builder_.CreateOr(flagIf(underflow, kUnderflow), flagIf(precision, kPrecision))));
+    trapUnmasked(raised);
+    llvm::Value* const sign = builder_.CreateSelect(negative, builder_.getInt32(0x80000000),
+                                                   builder_.getInt32(0));
+    llvm::Value* const payload = builder_.CreateTrunc(
+        builder_.CreateLShr(builder_.CreateAnd(source_bits, constant(fraction_mask)), 29),
+        builder_.getInt32Ty());
+    llvm::Value* const encoded = builder_.CreateSelect(
+        nan, builder_.CreateOr(payload, 0x7fc00000),
+        builder_.CreateSelect(flush, builder_.getInt32(0), rounded));
+    writeScalar(builder_.CreateOr(sign, encoded), raised);
+    return;
+  }
+
   const auto& dst_vec = std::get<VectorOperand>(destination);
   llvm::Value* const dst_xmm = readXmm(dst_vec);
   llvm::Value* const a_raw = builder_.CreateTrunc(dst_xmm, int_type);
@@ -5190,6 +5870,201 @@ void StateLifter::liftScalarFp(const DecodedInstruction& instruction) {
 
   // Pre-computation exceptions: #I and #D.
   llvm::Value* const any_nan = builder_.CreateOr(isNan(a), isNan(b));
+  const bool compare = opcode == Opcode::Comisd || opcode == Opcode::Comiss ||
+                       opcode == Opcode::Ucomisd || opcode == Opcode::Ucomiss;
+  const bool minimum = opcode == Opcode::Minsd || opcode == Opcode::Minss;
+  const bool maximum = opcode == Opcode::Maxsd || opcode == Opcode::Maxss;
+  if (compare || minimum || maximum) {
+    const bool quiet = opcode == Opcode::Ucomisd || opcode == Opcode::Ucomiss;
+    llvm::Value* const invalid = quiet
+        ? builder_.CreateOr(isSignalingNan(a), isSignalingNan(b)) : any_nan;
+    llvm::Value* const denormal = builder_.CreateAnd(
+        builder_.CreateNot(any_nan), builder_.CreateOr(isDenormal(a), isDenormal(b)));
+    llvm::Value* const raised =
+        builder_.CreateOr(flagIf(invalid, kInvalid), flagIf(denormal, kDenormal));
+    trapUnmasked(raised);
+    llvm::Value* const lhs = builder_.CreateBitCast(a, fp_type);
+    llvm::Value* const rhs = builder_.CreateBitCast(b, fp_type);
+    if (compare) {
+      FlagUpdate flags;
+      flags.zf = builder_.CreateFCmpUEQ(lhs, rhs);
+      flags.cf = builder_.CreateFCmpULT(lhs, rhs);
+      flags.pf = any_nan;
+      flags.of = flags.sf = flags.af = builder_.getFalse();
+      updateFlags(flags);
+      writeMxcsr(builder_.CreateOr(mxcsr, raised));
+    } else {
+      llvm::Value* const take_left = minimum ? builder_.CreateFCmpOLT(lhs, rhs)
+                                             : builder_.CreateFCmpOGT(lhs, rhs);
+      writeScalar(builder_.CreateSelect(take_left, a, b), raised);
+    }
+    return;
+  }
+  const bool division = opcode == Opcode::Divsd || opcode == Opcode::Divss;
+  const bool square_root = opcode == Opcode::Sqrtsd || opcode == Opcode::Sqrtss;
+  if (division || square_root) {
+    constexpr unsigned kZeroDivide = 2;
+    const auto sign = [&](llvm::Value* x) {
+      return builder_.CreateAnd(x, constant(sign_bit));
+    };
+    llvm::Value* const lhs_negative = builder_.CreateICmpNE(sign(a), constant(0));
+    llvm::Value* const rhs_negative = builder_.CreateICmpNE(sign(b), constant(0));
+    llvm::Value* const negative = division ? builder_.CreateXor(lhs_negative, rhs_negative)
+                                           : rhs_negative;
+    llvm::Value* const used_nan = division ? any_nan : isNan(b);
+    llvm::Value* const invalid_operation = division
+        ? builder_.CreateOr(builder_.CreateAnd(isZero(a), isZero(b)),
+                            builder_.CreateAnd(isInf(a), isInf(b)))
+        : builder_.CreateAnd(rhs_negative, builder_.CreateNot(builder_.CreateOr(isZero(b), isNan(b))));
+    llvm::Value* const signaling = division
+        ? builder_.CreateOr(isSignalingNan(a), isSignalingNan(b)) : isSignalingNan(b);
+    llvm::Value* const invalid = builder_.CreateOr(invalid_operation, signaling);
+    llvm::Value* const divide_zero = division
+        ? builder_.CreateAnd(isZero(b), builder_.CreateNot(builder_.CreateOr(isZero(a),
+                                                                              builder_.CreateOr(isInf(a), isNan(a)))))
+        : builder_.getFalse();
+    llvm::Value* const denormal_input =
+        division ? builder_.CreateOr(isDenormal(a), isDenormal(b)) : isDenormal(b);
+    llvm::Value* const denormal = builder_.CreateAnd(denormal_input, builder_.CreateNot(
+        builder_.CreateOr(builder_.CreateOr(invalid, used_nan), divide_zero)));
+    const auto pre = builder_.CreateOr(flagIf(invalid, kInvalid),
+        builder_.CreateOr(flagIf(denormal, kDenormal), flagIf(divide_zero, kZeroDivide)));
+    trapUnmasked(pre);
+
+    llvm::Value* const rhs_fp = builder_.CreateBitCast(b, fp_type);
+    llvm::Value* const nearest = division
+        ? builder_.CreateFDiv(builder_.CreateBitCast(a, fp_type), rhs_fp)
+        : builder_.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, rhs_fp);
+    llvm::Value* const nearest_abs = magnitude(builder_.CreateBitCast(nearest, int_type));
+
+    // Compare a normalized exact numerator against a product. Integer
+    // significands fit in 54 bits even at a rounding midpoint, and their
+    // products fit in 108; comparing exponents first avoids huge shifts.
+    struct Normalized {
+      llvm::Value* significand;
+      llvm::Value* exponent;
+    };
+    const auto normalize = [&](llvm::Value* x) -> Normalized {
+      const auto i32 = [&](int n) { return builder_.getInt32(static_cast<std::uint32_t>(n)); };
+      llvm::Value* const fraction = builder_.CreateAnd(x, constant(fraction_mask));
+      llvm::Value* const field = builder_.CreateTruncOrBitCast(
+          builder_.CreateLShr(magnitude(x), mantissa), builder_.getInt32Ty());
+      llvm::Value* const subnormal = builder_.CreateICmpEQ(field, i32(0));
+      llvm::Value* const lz = builder_.CreateIntrinsic(llvm::Intrinsic::ctlz, {int_type},
+                                                      {fraction, builder_.getFalse()});
+      llvm::Value* const shift = builder_.CreateSub(lz, constant(bits - mantissa - 1));
+      llvm::Value* const significand = builder_.CreateSelect(
+          subnormal, builder_.CreateShl(fraction, shift),
+          builder_.CreateOr(fraction, constant(fraction_mask + 1)));
+      llvm::Value* const exponent = builder_.CreateSub(
+          builder_.CreateSub(builder_.CreateSelect(subnormal, i32(1), field),
+                             i32(is_double ? 1023 : 127)),
+          builder_.CreateSelect(subnormal, builder_.CreateTruncOrBitCast(shift, builder_.getInt32Ty()),
+                                i32(0)));
+      return {significand, exponent};
+    };
+    const auto numerator = normalize(division ? a : b);
+    const auto divisor = normalize(division ? b : nearest_abs);
+    const auto estimate = division ? normalize(nearest_abs) : divisor;
+    const auto compareProduct = [&](Normalized candidate, unsigned sig_mantissa,
+                                    bool greater, bool or_equal = false) {
+      llvm::Type* const wide = builder_.getInt128Ty();
+      llvm::Value* const product = builder_.CreateMul(
+          builder_.CreateZExt(candidate.significand, wide),
+          builder_.CreateZExt(divisor.significand, wide));
+      // Nonzero products have a leading bit at the sum of the two
+      // significand widths, or one bit above it.
+      const unsigned top = sig_mantissa + mantissa;
+      llvm::Value* const high = builder_.CreateICmpUGE(
+          product, llvm::ConstantInt::get(wide, llvm::APInt::getOneBitSet(128, top + 1)));
+      llvm::Value* const product_exponent = builder_.CreateAdd(
+          builder_.CreateAdd(candidate.exponent, divisor.exponent),
+          builder_.CreateZExt(high, builder_.getInt32Ty()));
+      llvm::Value* const target = builder_.CreateShl(
+          builder_.CreateZExt(numerator.significand, wide), sig_mantissa + 1);
+      llvm::Value* const normalized = builder_.CreateSelect(high, product, builder_.CreateShl(product, 1));
+      llvm::Value* const exponent_diff = greater
+          ? builder_.CreateICmpSGT(numerator.exponent, product_exponent)
+          : builder_.CreateICmpSLT(numerator.exponent, product_exponent);
+      llvm::Value* const mantissa_diff = greater
+          ? (or_equal ? builder_.CreateICmpUGE(target, normalized)
+                      : builder_.CreateICmpUGT(target, normalized))
+          : builder_.CreateICmpULT(target, normalized);
+      return builder_.CreateOr(exponent_diff, builder_.CreateAnd(
+          builder_.CreateICmpEQ(numerator.exponent, product_exponent), mantissa_diff));
+    };
+    llvm::Value* const nearest_zero = isZero(nearest_abs);
+    llvm::Value* const nearest_infinite = isInf(nearest_abs);
+    llvm::Value* const above = builder_.CreateAnd(builder_.CreateNot(nearest_infinite),
+        builder_.CreateOr(nearest_zero, compareProduct(estimate, mantissa, true)));
+    llvm::Value* const below = builder_.CreateAnd(builder_.CreateNot(nearest_zero),
+        builder_.CreateOr(nearest_infinite, compareProduct(estimate, mantissa, false)));
+    llvm::Value* const finite = division
+        ? builder_.CreateNot(builder_.CreateOr(
+            builder_.CreateOr(builder_.CreateOr(isZero(a), isZero(b)), builder_.CreateOr(isInf(a), isInf(b))),
+            used_nan))
+        : builder_.CreateNot(builder_.CreateOr(
+            builder_.CreateOr(isZero(b), isInf(b)), builder_.CreateOr(rhs_negative, used_nan)));
+    llvm::Value* const away = builder_.CreateSelect(negative, round_down, round_up);
+    llvm::Value* const directed = builder_.CreateSelect(away,
+        builder_.CreateAdd(nearest_abs, builder_.CreateZExt(above, int_type)),
+        builder_.CreateSub(nearest_abs, builder_.CreateZExt(below, int_type)));
+    llvm::Value* rounded = builder_.CreateSelect(
+        builder_.CreateAnd(finite, builder_.CreateNot(round_nearest)), directed, nearest_abs);
+    llvm::Value* const inexact = builder_.CreateAnd(finite, builder_.CreateOr(above, below));
+    llvm::Value* post = flagIf(inexact, kPrecision);
+    if (division) {
+      const unsigned bias = is_double ? 1023 : 127;
+      const auto edge = [&](unsigned m, int exponent) -> Normalized {
+        return {constant((std::uint64_t{1} << (m + 1)) - 1),
+                builder_.getInt32(static_cast<std::uint32_t>(exponent))};
+      };
+      llvm::Value* const far_overflow = compareProduct(
+          {constant(1), builder_.getInt32(bias + 1)}, 0, true, true);
+      llvm::Value* const overflow = builder_.CreateAnd(
+          finite, builder_.CreateOr(isInf(rounded), far_overflow));
+      const int emin = 1 - static_cast<int>(bias);
+      llvm::Value* const below_normal = compareProduct(
+          {constant(1), builder_.getInt32(static_cast<std::uint32_t>(emin))}, 0, false);
+      llvm::Value* const below_midpoint = compareProduct(edge(mantissa + 1, emin - 1), mantissa + 1, false);
+      llvm::Value* const above_floor = compareProduct(edge(mantissa, emin - 1), mantissa, true);
+      llvm::Value* const tiny = builder_.CreateAnd(finite, builder_.CreateSelect(
+          round_nearest, below_midpoint,
+          builder_.CreateAnd(below_normal, builder_.CreateNot(builder_.CreateAnd(away, above_floor)))));
+      llvm::Value* const masked_underflow = builder_.CreateNot(unmasked(kUnderflow));
+      llvm::Value* const flush = builder_.CreateAnd(tiny, builder_.CreateAnd(ftz, masked_underflow));
+      llvm::Value* const underflow = builder_.CreateOr(flush,
+          builder_.CreateAnd(tiny, builder_.CreateOr(inexact, builder_.CreateNot(masked_underflow))));
+      rounded = builder_.CreateSelect(flush, constant(0), rounded);
+      llvm::Value* const range_trap = builder_.CreateOr(
+          builder_.CreateAnd(overflow, unmasked(kOverflow)),
+          builder_.CreateAnd(underflow, unmasked(kUnderflow)));
+      // After removing factors of two from the divisor significand, an
+      // exact quotient exists iff the remaining odd part divides the
+      // numerator significand. Guard the modulus even on nonnumeric paths.
+      llvm::Value* const ctz = builder_.CreateIntrinsic(llvm::Intrinsic::cttz, {int_type},
+                                                       {divisor.significand, builder_.getFalse()});
+      llvm::Value* const odd = builder_.CreateOr(constant(1), builder_.CreateLShr(
+          divisor.significand, builder_.CreateAnd(ctz, constant(bits - 1))));
+      llvm::Value* const unbounded_inexact = builder_.CreateICmpNE(
+          builder_.CreateURem(numerator.significand, odd), constant(0));
+      llvm::Value* const precision = builder_.CreateSelect(
+          range_trap, unbounded_inexact, builder_.CreateOr(inexact, builder_.CreateOr(overflow, flush)));
+      post = builder_.CreateOr(flagIf(precision, kPrecision),
+               builder_.CreateOr(flagIf(overflow, kOverflow), flagIf(underflow, kUnderflow)));
+    }
+    llvm::Value* const raised = builder_.CreateOr(pre, post);
+    trapUnmasked(raised);
+    llvm::Value* const source_nan = division
+        ? builder_.CreateSelect(isNan(a), a, b) : b;
+    llvm::Value* const nan_value = builder_.CreateSelect(
+        used_nan, builder_.CreateOr(source_nan, constant(quiet_bit)),
+        constant(sign_bit | exponent_mask | quiet_bit));
+    writeScalar(builder_.CreateSelect(builder_.CreateOr(invalid, used_nan), nan_value,
+        builder_.CreateOr(builder_.CreateSelect(negative, constant(sign_bit), constant(0)), rounded)),
+        raised);
+    return;
+  }
   llvm::Value* invalid = builder_.CreateOr(isSignalingNan(a), isSignalingNan(b));
   invalid = builder_.CreateOr(
       invalid,
@@ -5484,20 +6359,14 @@ void StateLifter::liftScalarFp(const DecodedInstruction& instruction) {
                                           flagIf(precision, kPrecision))));
   llvm::Value* const raised = builder_.CreateOr(pre, post);
   trapUnmasked(raised);
-  llvm::Value* const value = builder_.CreateSelect(special, nan_result, result);
-  llvm::Type* const xmm_type = builder_.getIntNTy(128);
-  writeXmm(dst_vec,
-           builder_.CreateOr(
-               builder_.CreateAnd(dst_xmm, llvm::ConstantInt::get(
-                                               xmm_type, llvm::APInt::getHighBitsSet(
-                                                             128, 128 - bits))),
-               builder_.CreateZExt(value, xmm_type)));
-  writeMxcsr(builder_.CreateOr(mxcsr, raised));
+  writeScalar(builder_.CreateSelect(special, nan_result, result), raised);
 }
 
 void StateLifter::liftSystem(const DecodedInstruction& instruction) {
-  if (instruction.opcode == Opcode::Cli) {
-    exitIf(builder_.getTrue(), LiftExitCode::PrivilegedInstruction);
+  if (isFaultTerminator(instruction.opcode)) {
+    exitIf(builder_.getTrue(), instruction.opcode == Opcode::Ud2
+                                  ? LiftExitCode::InvalidInstruction
+                                  : LiftExitCode::PrivilegedInstruction);
     return;
   }
   llvm::Type* const pointer = llvm::PointerType::getUnqual(builder_.getContext());
@@ -5564,6 +6433,22 @@ void StateLifter::liftSystem(const DecodedInstruction& instruction) {
 
 llvm::Value* StateLifter::depositExtract(llvm::Value* source, llvm::Value* mask,
                                          bool deposit) {
+  const auto* const constant_source = llvm::dyn_cast<llvm::ConstantInt>(source);
+  const auto* const constant_mask = llvm::dyn_cast<llvm::ConstantInt>(mask);
+  if (constant_source != nullptr && constant_mask != nullptr) {
+    const llvm::APInt& bits = constant_source->getValue();
+    llvm::APInt result(bits.getBitWidth(), 0);
+    unsigned rank = 0;
+    for (unsigned position = 0; position < bits.getBitWidth(); ++position) {
+      if (constant_mask->getValue()[position]) {
+        if (bits[deposit ? rank : position]) {
+          result.setBit(deposit ? position : rank);
+        }
+        ++rank;
+      }
+    }
+    return llvm::ConstantInt::get(source->getType(), result);
+  }
   llvm::BasicBlock* const origin = builder_.GetInsertBlock();
   llvm::BasicBlock* const iterate =
       llvm::BasicBlock::Create(builder_.getContext(), "bit.iterate", function_);
@@ -5611,7 +6496,30 @@ void StateLifter::liftBmi(const DecodedInstruction& instruction) {
   llvm::Type* const type = typeOf(width);
   auto* const zero = llvm::ConstantInt::get(type, 0);
   auto* const one = llvm::ConstantInt::get(type, 1);
+  const Opcode opcode = instruction.opcode;
+  if (opcode == Opcode::Mulx) {
+    llvm::Type* const wide = intType(2 * bits);
+    llvm::Value* const multiplier = readOperand(instruction.operands[2], width);
+    llvm::Value* const multiplicand = read(RegisterOperand{Gpr::Rdx, width});
+    llvm::Value* const product = builder_.CreateMul(builder_.CreateZExt(multiplier, wide),
+                                                    builder_.CreateZExt(multiplicand, wide));
+    write(std::get<RegisterOperand>(instruction.operands[1]), builder_.CreateTrunc(product, type));
+    write(destination, builder_.CreateTrunc(builder_.CreateLShr(product, bits), type));
+    return;
+  }
   llvm::Value* const source = readOperand(instruction.operands[1], width);
+  if (opcode == Opcode::Shlx || opcode == Opcode::Shrx ||
+      opcode == Opcode::Sarx || opcode == Opcode::Rorx) {
+    llvm::Value* const count = builder_.CreateAnd(
+        readOperand(instruction.operands[2], width), llvm::ConstantInt::get(type, bits - 1));
+    llvm::Value* const result =
+        opcode == Opcode::Shlx ? builder_.CreateShl(source, count)
+        : opcode == Opcode::Shrx ? builder_.CreateLShr(source, count)
+        : opcode == Opcode::Sarx ? builder_.CreateAShr(source, count)
+        : pureIntrinsic(llvm::Intrinsic::fshr, {source, source, count});
+    write(destination, result);
+    return;
+  }
   llvm::Value* result = nullptr;
   FlagUpdate update;
   switch (instruction.opcode) {
@@ -5751,6 +6659,7 @@ void StateLifter::lift(const DecodedInstruction& instruction) {
     liftPopfq(instruction);
     return;
   case Opcode::Cli:
+  case Opcode::Ud2:
   case Opcode::Rdtsc:
   case Opcode::Cpuid:
   case Opcode::Xgetbv:
@@ -5759,11 +6668,18 @@ void StateLifter::lift(const DecodedInstruction& instruction) {
   case Opcode::Movs:
   case Opcode::Stos:
   case Opcode::Scas:
+  case Opcode::Lods:
+  case Opcode::Cmps:
     liftString(instruction);
     return;
-  case Opcode::Mov: {
+  case Opcode::Mov:
+  case Opcode::Movbe: {
     const Operand& destination = instruction.operands[0];
-    writeOperand(destination, readOperand(instruction.operands[1], widthOf(destination)));
+    llvm::Value* value = readOperand(instruction.operands[1], widthOf(destination));
+    if (instruction.opcode == Opcode::Movbe) {
+      value = pureIntrinsic(llvm::Intrinsic::bswap, {value});
+    }
+    writeOperand(destination, value);
     return;
   }
   case Opcode::Movzx:
@@ -5792,6 +6708,46 @@ void StateLifter::lift(const DecodedInstruction& instruction) {
   case Opcode::Punpckldq:
   case Opcode::Pshufd:
   case Opcode::Pshuflw:
+  case Opcode::Pandn:
+  case Opcode::Pcmpeqb:
+  case Opcode::Pcmpeqw:
+  case Opcode::Pcmpeqd:
+  case Opcode::Pcmpgtb:
+  case Opcode::Pcmpgtw:
+  case Opcode::Paddw:
+  case Opcode::Psubb:
+  case Opcode::Psubw:
+  case Opcode::Pmullw:
+  case Opcode::Punpckhbw:
+  case Opcode::Punpckhwd:
+  case Opcode::Punpckhdq:
+  case Opcode::Punpckhqdq:
+  case Opcode::Pmaxub:
+  case Opcode::Pminub:
+  case Opcode::Pmaxsw:
+  case Opcode::Pminsw:
+  case Opcode::Packuswb:
+  case Opcode::Packssdw:
+  case Opcode::Shufps:
+  case Opcode::Pslldq:
+  case Opcode::Psrldq:
+  case Opcode::Psllw:
+  case Opcode::Pslld:
+  case Opcode::Psllq:
+  case Opcode::Psrlw:
+  case Opcode::Psrld:
+  case Opcode::Psrlq:
+  case Opcode::Psraw:
+  case Opcode::Psrad:
+  case Opcode::Pmovmskb:
+  case Opcode::Movmskps:
+  case Opcode::Movmskpd:
+  case Opcode::Movss:
+  case Opcode::Movsd:
+  case Opcode::Movhps:
+  case Opcode::Movlps:
+  case Opcode::Movhlps:
+  case Opcode::Movlhps:
     liftVector(instruction);
     return;
   case Opcode::Addsd:
@@ -5802,6 +6758,22 @@ void StateLifter::lift(const DecodedInstruction& instruction) {
   case Opcode::Mulss:
   case Opcode::Cvttsd2si:
   case Opcode::Cvttss2si:
+  case Opcode::Cvtss2sd:
+  case Opcode::Cvtsd2ss:
+  case Opcode::Ucomisd:
+  case Opcode::Ucomiss:
+  case Opcode::Comisd:
+  case Opcode::Comiss:
+  case Opcode::Minsd:
+  case Opcode::Minss:
+  case Opcode::Maxsd:
+  case Opcode::Maxss:
+  case Opcode::Divsd:
+  case Opcode::Divss:
+  case Opcode::Sqrtsd:
+  case Opcode::Sqrtss:
+  case Opcode::Cvtsi2sd:
+  case Opcode::Cvtsi2ss:
     liftScalarFp(instruction);
     return;
   case Opcode::Popcnt:
@@ -5822,6 +6794,7 @@ void StateLifter::lift(const DecodedInstruction& instruction) {
     liftBitTest(instruction);
     return;
   case Opcode::Xadd:
+  case Opcode::LockedXadd:
     liftXadd(instruction);
     return;
   case Opcode::Cmpxchg:
@@ -5904,6 +6877,8 @@ void StateLifter::lift(const DecodedInstruction& instruction) {
   case Opcode::And:
   case Opcode::Sub:
   case Opcode::LockedSub:
+  case Opcode::LockedAdd:
+  case Opcode::LockedAdc:
   case Opcode::Xor:
   case Opcode::Cmp:
   case Opcode::Test:
@@ -5926,12 +6901,19 @@ void StateLifter::lift(const DecodedInstruction& instruction) {
   case Opcode::Blsi:
   case Opcode::Blsr:
   case Opcode::Blsmsk:
+  case Opcode::Shlx:
+  case Opcode::Shrx:
+  case Opcode::Sarx:
+  case Opcode::Rorx:
+  case Opcode::Mulx:
     liftBmi(instruction);
     return;
   case Opcode::Not:
   case Opcode::Neg:
   case Opcode::Inc:
   case Opcode::Dec:
+  case Opcode::LockedInc:
+  case Opcode::LockedDec:
   case Opcode::Bswap:
     liftUnary(instruction);
     return;
@@ -5979,6 +6961,9 @@ void StateLifter::branch(llvm::BasicBlock* target, Va address) {
 }
 
 llvm::Value* StateLifter::branchPredicate(const DecodedInstruction& instruction) {
+  if (instruction.opcode == Opcode::Jrcxz) {
+    return builder_.CreateICmpEQ(read64(Gpr::Rcx), builder_.getInt64(0));
+  }
   llvm::Value* predicate = nullptr;
   if (instruction.opcode >= Opcode::JccO && instruction.opcode <= Opcode::JccG) {
     predicate = condition(static_cast<unsigned>(instruction.opcode) -
@@ -6305,11 +7290,22 @@ Result<EmittedIr> IrEmitter::emit(std::span<const DecodedInstruction> instructio
   if (has_branches) {
     std::map<std::uint64_t, llvm::BasicBlock*> blocks;
     std::map<std::uint64_t, llvm::BasicBlock*> continuations;
+    std::set<std::uint64_t> pops;
     for (const auto& instruction : instructions) {
       blocks.emplace(instruction.address.value, lifter.makeBlock(instruction.address));
+      if (instruction.opcode == Opcode::Pop) {
+        pops.insert(instruction.address.value);
+      }
     }
+    // CALL to a POP at its own continuation reads the program counter: the
+    // return address is consumed as data and no frame remains.
+    const auto pushes_address = [&](const DecodedInstruction& instruction) {
+      const std::uint64_t next = instruction.address.value + instruction.length;
+      return instruction.flow == FlowKind::Call && instruction.target->value == next &&
+             pops.contains(next);
+    };
     for (const auto& instruction : instructions) {
-      if (instruction.flow == FlowKind::Call) {
+      if (instruction.flow == FlowKind::Call && !pushes_address(instruction)) {
         const auto continuation = instruction.address.value + instruction.length;
         continuations.emplace(continuation, blocks.at(continuation));
       }
@@ -6330,7 +7326,7 @@ Result<EmittedIr> IrEmitter::emit(std::span<const DecodedInstruction> instructio
         }
       } else if (instruction.flow == FlowKind::Interrupt) {
         lifter.finishInterrupt(instruction.address);
-      } else if (instruction.opcode == Opcode::Cli) {
+      } else if (isFaultTerminator(instruction.opcode)) {
         lifter.lift(instruction);
         lifter.unreachable();
       } else if (instruction.flow == FlowKind::DirectBranch) {
@@ -6344,7 +7340,7 @@ Result<EmittedIr> IrEmitter::emit(std::span<const DecodedInstruction> instructio
         lifter.event("conditional_branch", RecoveryEvidence::Proven,
                      Va{instruction.address.value + instruction.length});
       } else if (instruction.flow == FlowKind::Call) {
-        lifter.pushCall(instruction);
+        lifter.pushCall(instruction, !pushes_address(instruction));
         lifter.branch(blocks.at(instruction.target->value), instruction.address);
         lifter.event("direct_call", RecoveryEvidence::Proven, instruction.target);
       } else {
@@ -6361,7 +7357,7 @@ Result<EmittedIr> IrEmitter::emit(std::span<const DecodedInstruction> instructio
     auto provenance = lifter.guest(instructions.back());
     if (instructions.back().flow == FlowKind::Interrupt) {
       lifter.finishInterrupt(instructions.back().address);
-    } else if (instructions.back().opcode == Opcode::Cli) {
+    } else if (isFaultTerminator(instructions.back().opcode)) {
       lifter.lift(instructions.back());
       lifter.unreachable();
     } else {
@@ -6377,7 +7373,8 @@ namespace {
 enum class LoopJoins { Disabled, CycleLocal, RuntimeParent };
 
 Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
-                                   const LiftOptions& options, LoopJoins joins) {
+                                   const LiftOptions& options, LoopJoins joins,
+                                   const JumpTargets& known_jumps) {
   const bool runtime_joins = joins != LoopJoins::Disabled;
   const bool profiled = !options.dispatch_targets.empty();
   if (limits.max_instructions == std::numeric_limits<std::uint64_t>::max() ||
@@ -6443,6 +7440,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     std::size_t generic_constant_context = 0;
     std::size_t header_key = 0;
   };
+  ConditionNumbers condition_numbers;
   std::vector<Visit> pending;
   pending.push_back({entry, lifter.makeBlock(entry), lifter.snapshot(), {}, {}});
   lifter.enter(pending.back().block, true);
@@ -6984,6 +7982,23 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       if (node.edges.size() == 2) {
         const auto selected = lifter.hintPredicate(node.predicate);
         const auto state = work.state;
+        const auto repeats = [&](const GenericKey& destination) {
+          for (std::size_t ancestor = parent; ancestor != no_history;
+               ancestor = hint_history[ancestor].parent) {
+            if (hint_history[ancestor].key == destination) {
+              return true;
+            }
+          }
+          return false;
+        };
+        if (!selected && repeats(node.edges[0]) && !repeats(node.edges[1])) {
+          // The work list is a stack. A loop whose exit stays undecided yields
+          // new witnesses on every trip and would use up the whole allowance,
+          // so queue the exit last to visit it first.
+          send(node.edges[0], state);
+          send(node.edges[1], state);
+          return;
+        }
         if (!selected || !*selected) {
           send(node.edges[1], state);
         }
@@ -7007,15 +8022,28 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     }
   };
   const auto shareGuardedTargets = [&] {
-    using Site = std::pair<std::uint64_t, std::size_t>;
+    // CALL targets stay within one return context. JMP targets are shared by
+    // every context: two calls of a function can take different cases of its
+    // switch, and witnesses may find each case in only one of them.
+    using Site = std::pair<std::uint64_t, std::optional<std::size_t>>;
     std::map<Site, std::set<std::uint64_t>> candidates;
+    const auto site = [&](const GenericNode& node) {
+      return Site{node.instruction.address.value,
+                  node.flow == FlowKind::IndirectBranch
+                      ? std::nullopt
+                      : std::optional{returnContext(*node.returns)}};
+    };
+    for (const auto& [jump, targets] : known_jumps) {
+      for (const Va target : targets) {
+        candidates[{jump.value, std::nullopt}].insert(target.value);
+      }
+    }
     const auto collect = [&](const GenericNode& node) {
       if (node.ready && node.advisory && node.dispatch != nullptr &&
           (node.flow == FlowKind::IndirectBranch ||
            node.flow == FlowKind::IndirectCall)) {
         for (const auto& [target, arm] : node.cases) {
-          candidates[{node.instruction.address.value, returnContext(*node.returns)}]
-              .insert(target);
+          candidates[site(node)].insert(target);
         }
       }
     };
@@ -7034,8 +8062,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
            node.flow != FlowKind::IndirectCall)) {
         return;
       }
-      const auto found =
-          candidates.find({node.instruction.address.value, returnContext(*node.returns)});
+      const auto found = candidates.find(site(node));
       if (found != candidates.end()) {
         for (const std::uint64_t target : found->second) {
           if (!node.cases.contains(target)) {
@@ -7135,12 +8162,37 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       }
       decode_window[decode_window_size] = byte.value().front();
     }
+    // Code this path has overwritten executes as written, not as in the file.
+    std::size_t known_code_bytes = decode_window_size;
+    for (const auto& fact : visit.state.memory_facts) {
+      if (fact.base != nullptr) {
+        continue;
+      }
+      const auto* const written = llvm::dyn_cast_or_null<llvm::ConstantInt>(fact.value);
+      for (unsigned index = 0; index < fact.size; ++index) {
+        const std::uint64_t position = fact.offset + index - address.value;
+        if (position >= decode_window_size) {
+          continue;
+        }
+        if (written != nullptr) {
+          decode_window[position] =
+              static_cast<std::uint8_t>(written->getValue().extractBitsAsZExtValue(8, index * 8));
+        } else {
+          known_code_bytes = std::min<std::size_t>(known_code_bytes, position);
+        }
+      }
+    }
     auto decoded = decoder.decode(
         std::span<const std::uint8_t>(decode_window.data(), decode_window_size), address);
     if (!decoded) {
       return Result<EmittedIr>::failure(std::move(decoded).error());
     }
     instruction = std::move(decoded).value();
+    if (instruction.length > known_code_bytes) {
+      return Result<EmittedIr>::failure(irError(
+          DiagnosticCode::IrUnsupportedInstruction, address,
+          "instruction bytes were overwritten with a value the lift cannot determine"));
+    }
     if (instruction.length == 0 || instruction.length > Decoder::maximumInstructionLength ||
         address.value > std::numeric_limits<std::uint64_t>::max() - instruction.length) {
       return Result<EmittedIr>::failure(makeError(
@@ -7179,7 +8231,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
                          instruction.opcode <= Opcode::JccG) ||
                         instruction.opcode == Opcode::Loop ||
                         instruction.opcode == Opcode::Loope ||
-                        instruction.opcode == Opcode::Loopne;
+                        instruction.opcode == Opcode::Loopne ||
+                        instruction.opcode == Opcode::Jrcxz;
     const bool indirect = instruction.opcode == Opcode::IndirectCall ||
                           instruction.opcode == Opcode::IndirectJmp;
     if (instruction.opcode == Opcode::Ret) {
@@ -7310,7 +8363,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       if (instruction.flow == FlowKind::Interrupt) {
         lifter.finishInterrupt(address);
         has_return = true;
-      } else if (instruction.opcode == Opcode::Cli) {
+      } else if (isFaultTerminator(instruction.opcode)) {
         lifter.lift(instruction);
         lifter.unreachable();
         has_return = true;
@@ -7642,7 +8695,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       lifter.finishInterrupt(address);
       continue;
     }
-    if (instruction.opcode == Opcode::Cli) {
+    if (isFaultTerminator(instruction.opcode)) {
       lifter.lift(instruction);
       lifter.unreachable();
       has_return = true;
@@ -7750,6 +8803,11 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     }
     if (instruction.flow == FlowKind::Fallthrough) {
       lifter.lift(instruction);
+      if (lifter.alwaysFaults()) {
+        lifter.unreachable();
+        has_return = true;
+        continue;
+      }
       const Successor edge = successor(next, visit.returns);
       lifter.branch(edge.block, address);
       enqueue(next, edge, std::move(visit.returns), std::move(visit.constraints));
@@ -7759,7 +8817,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       llvm::Value* predicate = lifter.branchPredicate(instruction);
       for (auto constraint = visit.constraints.rbegin(); constraint != visit.constraints.rend();
            ++constraint) {
-        if (sameConditionTree(constraint->first, predicate)) {
+        if (condition_numbers.same(constraint->first, predicate)) {
           predicate = llvm::ConstantInt::get(predicate->getType(), constraint->second ? 1 : 0);
           break;
         }
@@ -7864,7 +8922,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
 
     if (selector != nullptr) {
       for (const auto& [condition, value] : visit.constraints) {
-        if (sameConditionTree(condition, selector)) {
+        if (condition_numbers.same(condition, selector)) {
           target = value ? target : alternative;
           selector = nullptr;
           break;
@@ -7903,6 +8961,11 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       has_return = true;
       if (options.host_calls && instruction.flow == FlowKind::IndirectCall) {
         lifter.hostCall(instruction, target_expression, nullptr);
+        if (runtime_joins) {
+          // The host decides what the continuation observes, so a loop around
+          // the call is a runtime loop even without a conditional branch.
+          ++runtime_edges;
+        }
         const Successor edge = successor(next, visit.returns);
         lifter.branch(edge.block, next);
         enqueue(next, edge, visit.returns, {});
@@ -7987,6 +9050,18 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         DiagnosticCode::IrMissingReturn, entry,
         "reachable symbolic paths contain no top-level RET, interrupt, or privilege exit"));
   }
+  if (runtime_joins || profiled) {
+    // A join forgets stores, so code after it was decoded from file bytes.
+    for (const auto& [written, size] : lifter.absoluteWrites()) {
+      const auto following = decoded_ranges.lower_bound(written + size);
+      if (following != decoded_ranges.begin() &&
+          std::prev(following)->first + std::prev(following)->second > written) {
+        return Result<EmittedIr>::failure(irError(
+            DiagnosticCode::IrUnsupportedInstruction, Va{std::prev(following)->first},
+            "lifted code is modified inside a runtime loop"));
+      }
+    }
+  }
   lifter.publishLiveState();
   emitted.used_image_bytes = lifter.usedImageBytes();
   return finishEmission(std::move(emitted), entry);
@@ -8023,18 +9098,22 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
     return !result && (result.error().code == DiagnosticCode::LiftInstructionLimitExceeded ||
                        result.error().code == DiagnosticCode::LiftByteLimitExceeded);
   };
-  auto result = emitPathsAttempt(image, entry, limits, options, LoopJoins::Disabled);
-  if (!allow_runtime_joins || !exhausted(result)) {
-    return result;
+  if (!allow_runtime_joins || !start_joined_) {
+    auto separate =
+        emitPathsAttempt(image, entry, limits, options, LoopJoins::Disabled, known_jumps_);
+    if (!allow_runtime_joins || !exhausted(separate)) {
+      return separate;
+    }
   }
   // Preserve complete specialization and then complete cycle-local joins.
   // Only resource exhaustion permits a broader runtime-parent retry; every
   // stage keeps the same limits and returns no partial IR.
-  result = emitPathsAttempt(image, entry, limits, options, LoopJoins::CycleLocal);
+  auto result =
+      emitPathsAttempt(image, entry, limits, options, LoopJoins::CycleLocal, known_jumps_);
   if (!exhausted(result)) {
     return result;
   }
-  return emitPathsAttempt(image, entry, limits, options, LoopJoins::RuntimeParent);
+  return emitPathsAttempt(image, entry, limits, options, LoopJoins::RuntimeParent, known_jumps_);
 }
 
 namespace {

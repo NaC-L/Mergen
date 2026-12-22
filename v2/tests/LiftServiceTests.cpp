@@ -373,6 +373,42 @@ bool testRecoveryReportContract() {
   return ok;
 }
 
+// A store that may overwrite a saved jump target makes Guarded retry with
+// recovery. A recovery that fails must leave the first result in place.
+bool testGuardedRecoveryRetry() {
+  std::vector<std::uint8_t> code = {
+      0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, handler
+      0x50,                               // push rax
+      0x48, 0x89, 0x0a,                   // mov [rdx], rcx
+      0x58,                               // pop rax
+      0xff, 0xe0,                         // jmp rax
+      0xb8, 0x2a, 0, 0, 0,                // handler: mov eax, 42
+      0xc3,                               // ret
+  };
+  constexpr std::size_t handler = 17;
+  for (unsigned byte = 0; byte < 8; ++byte) {
+    code[2 + byte] = static_cast<std::uint8_t>((kEntryVa + handler) >> (8 * byte));
+  }
+  LiftService service;
+  const auto lift = [&](bool recover_dispatch) {
+    LiftRequest request{makePe(code), Va{kEntryVa}};
+    request.options.recover_dispatch = recover_dispatch;
+    return service.lift(request);
+  };
+  const auto automatic = lift(false);
+  const auto explicit_recovery = lift(true);
+  bool ok = expect(automatic && explicit_recovery &&
+                       automatic.value().recovery.options.recover_dispatch &&
+                       automatic.value().optimized_ir == explicit_recovery.value().optimized_ir,
+                   "guarded lift retries an unresolved jump with recovery");
+  code[handler] = 0x06; // not an instruction in 64-bit mode
+  const auto original = lift(false);
+  ok &= expect(!lift(true), "recovery fails on a junk jump target");
+  ok &= expect(original && !original.value().recovery.options.recover_dispatch,
+               "a failed recovery retry keeps the original lift");
+  return ok;
+}
+
 // Static mode unrolls a bounded loop; prefer_loops returns the smaller loop.
 bool testPreferLoops() {
   const std::vector<std::uint8_t> code = {
@@ -417,6 +453,7 @@ int main() {
   ok &= testReachableControlFlow();
   ok &= testCallContinuationReachability();
   ok &= testTerminalInterruptHandoffs();
+  ok &= testGuardedRecoveryRetry();
   ok &= testTerminalCli();
   ok &= testRecoveryReportContract();
   ok &= testPreferLoops();

@@ -122,6 +122,7 @@ The exit codes are:
 | 10 | `ReturnTargetPending` | An unmatched or profile-mode RET was executed; `state.rip` is the runtime target and RSP is advanced. The host resumes at that target. |
 | 11 | `IndirectTargetPending` | An unbounded indirect transfer committed, a profile-mode conditional successor was unlisted, or an opt-in host call declined/stopped outside its continuation. The host resumes at the actual `state.rip` without replaying committed effects; LOOP-family decrements are retained. |
 | 12 | `InterruptPending` | INT3 / INT imm8 stopped before execution; the host performs delivery at `state.rip`. |
+| 13 | `InvalidInstruction` | UD2 raised #UD; `state.rip` identifies UD2 and all preceding effects are committed. |
 
 
 `ReturnTargetPending` and `IndirectTargetPending` are not faults: the

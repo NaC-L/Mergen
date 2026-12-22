@@ -15,8 +15,11 @@ state: all exceptions masked, round to nearest, DAZ and FTZ clear. A
 zero-initialized MXCSR unmasks every exception.
 
 Lifted `ADDSD`, `ADDSS`, `SUBSD`, `SUBSS`, `MULSD`, `MULSS`,
-`CVTTSD2SI`, and `CVTTSS2SI` follow the architecture bit for bit (both
-conversions support 32- and 64-bit destinations):
+`CVTTSD2SI`, `CVTTSS2SI`, `CVTSI2SS`, `CVTSI2SD`, `CVTSS2SD`, `CVTSD2SS`,
+`COMISS`, `COMISD`, `UCOMISS`, `UCOMISD`, `MINSS`, `MINSD`, `MAXSS`, and
+`MAXSD`, `DIVSS`, `DIVSD`, `SQRTSS`, and `SQRTSD` use the guest MXCSR.
+Integer conversions accept 32- and 64-bit
+integer operands:
 
 - The rounding control (bits 13-14), DAZ (bit 6), and FTZ (bit 15) select the
   result. Exception flags (bits 0-5) are sticky and OR-ed into MXCSR.
@@ -25,7 +28,10 @@ conversions support 32- and 64-bit destinations):
   an invalid operation without a NaN source returns the default negative QNaN.
   `CVTTSD2SI` and `CVTTSS2SI` return the integer indefinite value for NaN or
   out-of-range sources; conversions apply DAZ but do not raise the
-  denormal-operand exception.
+  denormal-operand exception. Widening and narrowing floating-point conversions
+  recognize denormal operands, and preserve the NaN sign and available payload.
+  Scalar compares set ZF/PF/CF from the relation and clear OF/SF/AF. Scalar
+  minimum and maximum select the second operand for unordered or equal inputs.
 - Overflow, underflow (tininess after rounding with an unbounded exponent),
   and precision are detected after computation. With underflow masked, the
   underflow flag requires an inexact tiny result, and FTZ replaces a tiny
@@ -36,11 +42,10 @@ conversions support 32- and 64-bit destinations):
   An unmasked overflow or underflow reports precision only when rounding with
   an unbounded exponent is inexact.
 
-The emitted IR uses LLVM's round-to-nearest `fadd`, `fsub`, `fmul`, and `fptrunc`
-and derives directed rounding and every flag from exact error terms (TwoSum
-for additions and subtractions, the exact double significand product for
-`MULSD`, and the exact double product for single-precision `MULSS`), so it
-contains no target intrinsics. It therefore requires the host to run lifted
+The emitted IR uses LLVM's round-to-nearest floating-point operations and
+derives directed rounding and flags from exact error terms or integer
+significand comparisons. It uses no target intrinsics. It therefore requires
+the host to run lifted
 code in LLVM's default floating-point environment: round to nearest with FTZ
 and DAZ clear. Host exception masks and flags are neither read nor changed.
 

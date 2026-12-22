@@ -169,6 +169,9 @@ enum class LiftExitCode : std::uint32_t {
   // INT3 / INT imm8 have not executed. RIP identifies the interrupt opcode;
   // the host performs delivery, with all prior instruction effects committed.
   InterruptPending = 12,
+  // UD2 raises #UD before execution. RIP identifies UD2 and earlier effects
+  // are committed.
+  InvalidInstruction = 13,
 };
 
 } // namespace mergen::v2

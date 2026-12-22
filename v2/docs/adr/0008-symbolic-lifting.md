@@ -15,14 +15,29 @@ it restarts from the entry with path-sensitive lifting. This preserves compact
 direct-graph output for functions with no pushed stack values while making
 bounded VM dispatch unrolling automatic.
 
-If decoding fails after the direct traversal has seen a direct `CALL`, it
-also restarts through path-sensitive lifting with the remaining instruction
-and byte budgets. The direct graph assumes every callee returns to its
-continuation; VM entry stubs can instead use CALL as push+jump with
-undecodable continuation bytes. The path lifter still rejects every
-unsupported instruction it reaches, including a continuation actually
-reached by a returning callee. With no preceding direct CALL, decode
-failures retain their original diagnostics.
+A `PUSH` and `RET` alone usually mean a function that saves a register. If
+path-sensitive lifting of such a graph exhausts its limits, and the graph has
+no indirect transfer and decoded completely, the direct graph is returned
+instead. It stays exact: every `RET` either returns to the continuation on the
+shadow stack or stops for the host. `recover_dispatch` never uses this fallback.
+A direct `CALL` whose continuation is `UD2` is lifted in the same order, because
+its callee is not expected to return there.
+
+If reading or decoding an instruction fails after the direct traversal has seen
+a direct `CALL`, a conditional branch or a `DIV`/`IDIV`, it also restarts
+through path-sensitive lifting with the remaining instruction and byte budgets.
+The direct graph assumes every callee returns to its continuation, both branch
+directions are possible and a divide can succeed; obfuscated code places junk
+where that is false. In Guarded mode the same applies when reachable
+instructions overlap. The path lifter still rejects every unsupported
+instruction it reaches, including a continuation actually reached by a
+returning callee. A divide by a constant zero ends its path. Without a direct
+`CALL`, a failed restart reports the original diagnostic.
+
+A graph that writes its own instructions at a constant address is lifted
+path-sensitively. Instructions decode from the bytes that path stored; an
+unknown stored value, or such a write under a runtime join, is a typed failure.
+Writes through computed addresses are not detected (ADR 0003).
 
 Path-sensitive states retain separate register and flag values and carry
 conditional path constraints. Register-indirect targets may be resolved from a
@@ -33,7 +48,8 @@ bitwise OR/XOR, and constant shifts.
 
 Finite address/target evaluation also intersects up to 64 recent selected
 branch constraints with finite/mask domains and KnownBits before applying the
-16-value cap. It recognizes unsigned/equality CMP outcomes, including the
+16-value cap. It recognizes unsigned/equality CMP outcomes and signed
+comparisons with a constant (`SF xor OF` of that same subtraction), including the
 emitted JA/JBE/JAE/JB/JE/JNE flag expressions through NOT/AND/OR; conservative
 unions never invent a restriction from an unknown component. Integer
 extensions, low-bit projections, masks, and modular constant ADD/SUB

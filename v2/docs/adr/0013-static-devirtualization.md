@@ -93,10 +93,14 @@ After O2, a bounded pure-integer simplifier recovers modular MBA identities:
 XOR/AND addition, OR/AND sum and difference, and complement-based subtraction.
 Complement proofs respect the bits demanded by each modular coefficient.
 Small bit-0 truth tables eliminate proven parity predicates, including widened
-products; they never replace the full product or a multi-bit mask. Fresh
-arithmetic replaces value uses without merging memory reads or changing
-independent guest-flag computations. Finite-state dispatcher recovery and
-scalar cleanup follow; the resulting module is verified.
+products. Exact signatures over at most three word leaves can reduce linear
+bitwise combinations; this proof declines nonuniform constant masks. Product
+identities compare coefficients of formal products of assignment masks, not
+just the values attained on uniform words. A modulo-eight residue check can
+refute polynomial equalities over at most two leaves. Fresh arithmetic
+replaces value uses without merging memory reads or changing independent
+guest-flag computations. Finite-state dispatcher recovery and scalar cleanup
+follow; the resulting module is verified.
 
 The `deobfuscation` CTest checks every `rewrite_smoke` sample against native
 execution in one `--static --flat --live-out=rax` lift; `cpp_virtual_dispatch`

@@ -4,6 +4,7 @@
 #include "support/TestSupport.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -44,6 +45,29 @@ bool testValidMapping() {
                             code.begin(), code.end()),
                  "mapped entry bytes match the synthetic code");
   }
+  return ok;
+}
+
+bool testRawSectorMapping() {
+  constexpr auto section = kOptionalHeaderOffset + 0xf0;
+  auto image = makePe({0xc3}, kAmd64Machine, 0x400);
+  image.resize(kSectionRawOffset + 0x400);
+  writeU32(image, section + 20, kSectionRawOffset + 0x10);
+  writeU32(image, section + 16, 0x1f8);
+  image[kSectionRawOffset + 0x210] = 0x7b;
+  auto parsed = PeImage::parse(image);
+  if (!expect(static_cast<bool>(parsed), "high-alignment raw extent parses")) {
+    return false;
+  }
+  auto mapped = parsed.value().readCodeVa(Va{kEntryVa + 0x210}, 1);
+  bool ok = expect(parsed.value().sections()[0].raw_size == 0x400 &&
+                       mapped && mapped.value().front() == 0x7b,
+                   "high-alignment sections cover both sectors intersecting the raw range");
+  writeU32(image, kOptionalHeaderOffset + 32, 0x200);
+  parsed = PeImage::parse(std::move(image));
+  ok &= expect(parsed && parsed.value().sections()[0].raw_offset == kSectionRawOffset + 0x10 &&
+                   parsed.value().sections()[0].raw_size == 0x1f8,
+               "low-alignment raw offset and extent are unchanged");
   return ok;
 }
 
@@ -203,6 +227,34 @@ bool testBoundAndAmbiguousImports() {
   return ok;
 }
 
+bool testShiftedImportExpansion() {
+  constexpr unsigned descriptors = 40;
+  constexpr unsigned entries = 120;
+  constexpr std::uint32_t directory = 0x20;
+  constexpr std::uint32_t table = 0x400;
+  constexpr std::uint32_t dll = 0x800;
+  auto image = makePe({0xc3}, kAmd64Machine, 0xa00);
+  image.resize(kSectionRawOffset + 0xa00);
+  writeU32(image, kOptionalHeaderOffset + 0xf0 + 16, 0xa00);
+  writeU32(image, kOptionalHeaderOffset + 120, kSectionRva + directory);
+  writeU32(image, kOptionalHeaderOffset + 124, (descriptors + 1) * 20);
+  image[kSectionRawOffset + dll] = 'a';
+  for (unsigned index = 0; index < entries; ++index) {
+    writeU64(image, kSectionRawOffset + table + index * 8, 0x8000000000000001ULL);
+  }
+  for (unsigned index = 0; index < descriptors; ++index) {
+    const auto offset = kSectionRawOffset + directory + index * 20;
+    writeU32(image, offset + 12, kSectionRva + dll);
+    writeU32(image, offset + 16, kSectionRva + table + index * 8);
+  }
+  // Every descriptor has a different, individually valid suffix of the table.
+  // Counting each suffix independently would exceed the entire file's slots.
+  auto parsed = PeImage::parse(std::move(image));
+  return expect(!parsed && parsed.error().stage == DiagnosticStage::PeLoader &&
+                    parsed.error().code == DiagnosticCode::PeMalformedImportDirectory,
+                "large overlaps between distinct IAT starts exceed slot capacity");
+}
+
 constexpr std::uint32_t kLoadConfigRva = kSectionRva + 0x100;
 constexpr std::size_t kLoadConfigOffset = kSectionRawOffset + 0x100;
 constexpr Va kCookieVa{kEntryVa + 0x170};
@@ -293,6 +345,30 @@ bool testAbsentAndShortLoadConfig() {
   parsed = PeImage::parse(std::move(missing_directory));
   ok &= expect(parsed && !parsed.value().isRuntimeInitialized(kCookieVa, 8),
                "directory 10 is absent when NumberOfRvaAndSizes excludes it");
+  return ok;
+}
+
+bool testGuardSlots() {
+  constexpr std::array<std::size_t, 5> offsets{112, 120, 280, 288, 296};
+  bool ok = true;
+  for (const auto field : offsets) {
+    auto image = makeImportPe({0xc3}, true);
+    image.resize(kSectionRawOffset + 0x400);
+    writeU32(image, kOptionalHeaderOffset + 0xf0 + 16, 0x400);
+    const auto directory_size = static_cast<std::uint32_t>(field + 8);
+    setLoadConfig(image, static_cast<std::uint32_t>(field), Va{}, directory_size);
+    const Va slot{kImageBase + kImportIatRva - 4};
+    writeU64(image, kLoadConfigOffset + field, slot.value);
+    auto parsed = PeImage::parse(image);
+    ok &= expect(parsed && parsed.value().importAt(Va{kImageBase + kImportIatRva}) &&
+                     !parsed.value().isRuntimeInitialized(slot, 1),
+                 "guard pointer outside advertised Size has no effect");
+    writeU32(image, kLoadConfigOffset, directory_size);
+    parsed = PeImage::parse(std::move(image));
+    ok &= expect(parsed && !parsed.value().importAt(Va{kImageBase + kImportIatRva}) &&
+                     parsed.value().isLoaderBound(slot, 1),
+                 "present guard pointer excludes its entire slot and ambiguous import");
+  }
   return ok;
 }
 
@@ -478,12 +554,15 @@ bool testMalformedImports() {
 int main() {
   bool ok = true;
   ok &= testValidMapping();
+  ok &= testRawSectorMapping();
   ok &= testRejectedImagesAndVirtualOnlyMapping();
   ok &= testLoaderBoundImports();
   ok &= testMalformedImports();
   ok &= testBoundAndAmbiguousImports();
+  ok &= testShiftedImportExpansion();
   ok &= testRuntimeInitializedCookie();
   ok &= testAbsentAndShortLoadConfig();
+  ok &= testGuardSlots();
   ok &= testMalformedLoadConfig();
   ok &= testRuntimeInitializedVaBoundaries();
   return ok ? 0 : 1;

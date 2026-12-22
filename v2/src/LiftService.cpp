@@ -9,9 +9,11 @@
 #include <array>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <span>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace mergen::v2 {
@@ -26,18 +28,148 @@ bool hasUnresolvedExit(const RecoveryReport& report) {
   });
 }
 
-} // namespace
+bool comesFrom(const RecoveryReport& report, const RecoveryEvent& event, FlowKind flow) {
+  return std::any_of(report.instructions.begin(), report.instructions.end(),
+                     [&](const auto& instruction) {
+                       return instruction.address == event.source && instruction.flow == flow;
+                     });
+}
 
-Result<LiftResult> LiftService::lift(LiftRequest request) const {
-  const Va entry = request.entry;
-  const LiftLimits limits = request.limits;
-  const LiftOptions& options = request.options;
-  auto parsed_image = PeImage::parse(std::move(request.image));
-  if (!parsed_image) {
-    return Result<LiftResult>::failure(std::move(parsed_image).error());
+bool isUnresolvedJump(const RecoveryReport& report, const RecoveryEvent& event) {
+  return event.kind == "handoff" &&
+         event.exit_code == static_cast<std::uint32_t>(LiftExitCode::IndirectTargetPending) &&
+         comesFrom(report, event, FlowKind::IndirectBranch);
+}
+
+bool hasUnresolvedJump(const RecoveryReport& report) {
+  return std::any_of(report.events.begin(), report.events.end(), [&](const auto& event) {
+    return isUnresolvedJump(report, event);
+  });
+}
+
+// Recovery also routes RETs: a root RET may execute and exit with
+// ReturnTargetPending, or call the host. Callers have to ask for that.
+bool routesReturns(const RecoveryReport& report) {
+  return std::any_of(report.events.begin(), report.events.end(), [&](const auto& event) {
+    return (event.kind == "handoff" &&
+            event.exit_code ==
+                static_cast<std::uint32_t>(LiftExitCode::ReturnTargetPending)) ||
+           (event.kind == "host_call" && comesFrom(report, event, FlowKind::Return));
+  });
+}
+
+JumpTargets jumpTargets(const RecoveryReport& report) {
+  JumpTargets targets;
+  for (const auto& event : report.events) {
+    if (event.kind == "indirect_target" && event.target &&
+        comesFrom(report, event, FlowKind::IndirectBranch)) {
+      targets[event.source].push_back(*event.target);
+    }
   }
-  PeImage image = std::move(parsed_image).value();
-  IrEmitter emitter;
+  return targets;
+}
+
+// Following every path separately multiplies code. A result this many times the
+// size of the guest code is worth a second lift that joins paths.
+constexpr std::uint64_t kOversizedFactor = 32;
+
+bool isOversized(const LiftResult& result) {
+  return result.optimized_instructions / kOversizedFactor >
+         result.recovery.instructions.size();
+}
+
+// Recovery always keeps its exit for unmatched targets, so progress means a
+// checked target at a jump that had stopped, not the absence of that exit, or
+// much smaller code. It also trades exact target proofs for witnesses, so it
+// must not lose a target.
+bool improves(const LiftResult& retried, const LiftResult& first) {
+  const RecoveryReport& recovered = retried.recovery;
+  const RecoveryReport& original = first.recovery;
+  if (routesReturns(recovered) && !routesReturns(original)) {
+    return false;
+  }
+  const bool keeps_targets = std::all_of(
+      original.events.begin(), original.events.end(), [&](const auto& known) {
+        return known.kind != "indirect_target" || !known.target ||
+               std::any_of(recovered.events.begin(), recovered.events.end(),
+                           [&](const auto& event) {
+                             return event.source == known.source &&
+                                    event.kind == known.kind && event.target == known.target;
+                           });
+      });
+  if (!keeps_targets) {
+    return false;
+  }
+  if (isOversized(first) &&
+      retried.optimized_instructions < first.optimized_instructions / 2) {
+    return true;
+  }
+  return std::any_of(
+      original.events.begin(), original.events.end(), [&](const auto& stopped) {
+        return isUnresolvedJump(original, stopped) &&
+               std::any_of(recovered.events.begin(), recovered.events.end(),
+                           [&](const auto& event) {
+                             return event.source == stopped.source &&
+                                    event.kind == "indirect_target" && event.target &&
+                                    event.evidence == RecoveryEvidence::RuntimeGuarded;
+                           });
+      });
+}
+
+bool exhausted(const Diagnostic& error) {
+  return error.code == DiagnosticCode::LiftInstructionLimitExceeded ||
+         error.code == DiagnosticCode::LiftByteLimitExceeded;
+}
+
+// The constant address an instruction writes, when it has one. The direct
+// graph is decoded from file bytes and cannot follow writes to its own code.
+std::optional<std::pair<std::uint64_t, unsigned>>
+absoluteWrite(const DecodedInstruction& instruction) {
+  switch (instruction.opcode) {
+  case Opcode::Cmp:
+  case Opcode::Test:
+  case Opcode::Push:
+  case Opcode::Bt:
+  case Opcode::Mul:
+  case Opcode::ImulWide:
+  case Opcode::Div:
+  case Opcode::Idiv:
+  case Opcode::IndirectCall:
+  case Opcode::IndirectJmp:
+    return std::nullopt;
+  default:
+    break;
+  }
+  const auto* const memory = instruction.operands.empty()
+                                 ? nullptr
+                                 : std::get_if<MemoryOperand>(&instruction.operands[0]);
+  if (memory == nullptr || memory->base || memory->index || memory->gs_relative) {
+    return std::nullopt;
+  }
+  const std::uint64_t base =
+      memory->rip_relative ? instruction.address.value + instruction.length : 0;
+  return std::pair{base + static_cast<std::uint64_t>(memory->displacement),
+                   static_cast<unsigned>(memory->width) / 8};
+}
+
+bool writesOwnCode(const std::vector<DecodedInstruction>& instructions) {
+  std::vector<std::pair<std::uint64_t, unsigned>> writes;
+  for (const auto& instruction : instructions) {
+    if (const auto write = absoluteWrite(instruction)) {
+      writes.push_back(*write);
+    }
+  }
+  return !writes.empty() &&
+         std::any_of(instructions.begin(), instructions.end(), [&](const auto& instruction) {
+           return std::any_of(writes.begin(), writes.end(), [&](const auto& write) {
+             return write.first - instruction.address.value < instruction.length ||
+                    instruction.address.value - write.first < write.second;
+           });
+         });
+}
+
+Result<LiftResult> liftImage(const PeImage& image, Va entry, const LiftLimits& limits,
+                             const LiftOptions& options, const IrEmitter& emitter) {
   const auto complete = [&](Result<EmittedIr> emitted) {
     if (!emitted) {
       return Result<LiftResult>::failure(std::move(emitted).error());
@@ -68,12 +200,45 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
   std::unordered_set<std::uint64_t> visited;
   std::uint64_t decoded_bytes = 0;
   bool has_exit = false;
+  // Set when path-sensitive lifting should come first, usually because the
+  // graph holds both a PUSH and a RET: the RET may transfer to a pushed target.
+  std::optional<LiftLimits> pushed_return_limits;
+  const auto reaches = [&instructions](auto&& matches) {
+    return std::any_of(instructions.begin(), instructions.end(), matches);
+  };
+  // The direct graph assumes that every CALL returns, that both branch
+  // directions are possible and that DIV can succeed. Obfuscated code puts
+  // junk where that is false. Path-sensitive lifting decodes only what it
+  // reaches, so any instruction it actually needs still fails closed.
+  const auto unreadable = [&](Diagnostic error) {
+    if (pushed_return_limits) {
+      return complete(emitter.emitPaths(image, entry, *pushed_return_limits, options, true));
+    }
+    const LiftLimits remaining{limits.max_instructions - instructions.size(),
+                               limits.max_bytes - decoded_bytes};
+    if (reaches([](const auto& previous) { return previous.flow == FlowKind::Call; })) {
+      return complete(emitter.emitPaths(image, entry, remaining, options, true));
+    }
+    if (reaches([](const auto& previous) {
+          return previous.flow == FlowKind::ConditionalBranch ||
+                 previous.opcode == Opcode::Div || previous.opcode == Opcode::Idiv;
+        })) {
+      if (auto paths = emitter.emitPaths(image, entry, remaining, options, true)) {
+        return complete(std::move(paths));
+      }
+    }
+    return Result<LiftResult>::failure(std::move(error));
+  };
 
   while (!pending.empty()) {
     const Va current = pending.back();
     pending.pop_back();
     if (!visited.insert(current.value).second) {
       continue;
+    }
+    if (pushed_return_limits && (instructions.size() >= limits.max_instructions ||
+                                 decoded_bytes >= limits.max_bytes)) {
+      return complete(emitter.emitPaths(image, entry, *pushed_return_limits, options, true));
     }
     if (instructions.size() >= limits.max_instructions) {
       return Result<LiftResult>::failure(makeError(
@@ -97,7 +262,7 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
       auto checked_byte = image.readCodeVa(byte_address, 1);
       if (!checked_byte) {
         if (decode_window_size == 0) {
-          return Result<LiftResult>::failure(std::move(checked_byte).error());
+          return unreadable(std::move(checked_byte).error());
         }
         break;
       }
@@ -107,19 +272,7 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
     auto decoded = decoder.decode(
         std::span<const std::uint8_t>(decode_window.data(), decode_window_size), current);
     if (!decoded) {
-      if (std::none_of(instructions.begin(), instructions.end(),
-                       [](const auto& previous) {
-                         return previous.flow == FlowKind::Call;
-                       })) {
-        return Result<LiftResult>::failure(std::move(decoded).error());
-      }
-      // The direct graph assumes every CALL returns to its continuation;
-      // obfuscated code often uses CALL as push+jump over undecodable bytes.
-      // Path-sensitive lifting decodes only bytes its shadow-stack model
-      // reaches, so any instruction it actually needs still fails closed.
-      const LiftLimits remaining_limits{limits.max_instructions - instructions.size(),
-                                        limits.max_bytes - decoded_bytes};
-      return complete(emitter.emitPaths(image, entry, remaining_limits, options, true));
+      return unreadable(std::move(decoded).error());
     }
 
     DecodedInstruction instruction = std::move(decoded).value();
@@ -135,8 +288,12 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
             return previous.flow == FlowKind::Return;
           });
     }
-    if (instruction.flow == FlowKind::IndirectBranch ||
-        instruction.flow == FlowKind::IndirectCall || pushed_return) {
+    const bool indirect = instruction.flow == FlowKind::IndirectBranch ||
+                          instruction.flow == FlowKind::IndirectCall;
+    if (indirect && pushed_return_limits) {
+      return complete(emitter.emitPaths(image, entry, *pushed_return_limits, options, true));
+    }
+    if (indirect || (pushed_return && !pushed_return_limits)) {
       const std::uint64_t consumed_instructions = instructions.size() + 1;
       if (instruction.length > limits.max_bytes - decoded_bytes) {
         return Result<LiftResult>::failure(makeError(
@@ -146,9 +303,15 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
       const LiftLimits remaining_limits{
           limits.max_instructions - consumed_instructions,
           limits.max_bytes - decoded_bytes - instruction.length};
-      return complete(emitter.emitPaths(image, entry, remaining_limits, options, true));
+      if (indirect || options.recover_dispatch) {
+        return complete(emitter.emitPaths(image, entry, remaining_limits, options, true));
+      }
+      pushed_return_limits = remaining_limits;
     }
     const std::uint8_t length = instruction.length;
+    if (length > limits.max_bytes - decoded_bytes && pushed_return_limits) {
+      return complete(emitter.emitPaths(image, entry, *pushed_return_limits, options, true));
+    }
     if (length > limits.max_bytes - decoded_bytes) {
       return Result<LiftResult>::failure(
           makeError(DiagnosticStage::LiftService, DiagnosticCode::LiftByteLimitExceeded, current,
@@ -156,7 +319,8 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
     }
     decoded_bytes += length;
     if (instruction.flow == FlowKind::Return ||
-        instruction.flow == FlowKind::Interrupt || instruction.opcode == Opcode::Cli) {
+        instruction.flow == FlowKind::Interrupt || instruction.opcode == Opcode::Cli ||
+        instruction.opcode == Opcode::Ud2) {
       has_exit = true;
     } else {
       if (length == 0 ||
@@ -180,6 +344,34 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
       }
     }
     instructions.push_back(std::move(instruction));
+  }
+  if (!pushed_return_limits &&
+      reaches([&](const auto& call) {
+        return call.flow == FlowKind::Call && reaches([&](const auto& next) {
+                 return next.opcode == Opcode::Ud2 &&
+                        next.address.value == call.address.value + call.length;
+               });
+      })) {
+    // UD2 after a CALL marks a callee that never returns there: a noreturn
+    // function, or CALL used as push+jump. Follow what the callee does.
+    pushed_return_limits = limits;
+  }
+  if (writesOwnCode(instructions)) {
+    return complete(emitter.emitPaths(image, entry, pushed_return_limits.value_or(limits),
+                                      options, true));
+  }
+  if (pushed_return_limits) {
+    auto paths = emitter.emitPaths(image, entry, *pushed_return_limits, options, true);
+    if (paths || !exhausted(paths.error()) || !has_exit) {
+      return complete(std::move(paths));
+    }
+    // Too many paths, typically an ordinary function that saves a register.
+    // The complete direct graph stays exact: each RET either returns to its
+    // caller's continuation or stops for the host before executing.
+    if (auto direct = emitter.emit(instructions, entry, options)) {
+      return complete(std::move(direct));
+    }
+    return complete(std::move(paths));
   }
   if (!has_exit) {
     return Result<LiftResult>::failure(makeError(
@@ -213,7 +405,45 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
       return specialized;
     }
   }
-  return complete(emitter.emit(instructions, entry, options));
+  auto direct = emitter.emit(instructions, entry, options);
+  if (!direct && options.mode == LiftMode::Guarded &&
+      direct.error().code == DiagnosticCode::IrInvalidInstruction) {
+    // Overlapping instructions: one of them may be junk no path executes.
+    return unreadable(std::move(direct).error());
+  }
+  return complete(std::move(direct));
+}
+
+} // namespace
+
+Result<LiftResult> LiftService::lift(LiftRequest request) const {
+  const auto image = PeImage::parse(std::move(request.image));
+  if (!image) {
+    return Result<LiftResult>::failure(image.error());
+  }
+  LiftOptions& options = request.options;
+  auto result = liftImage(image.value(), request.entry, request.limits, options, IrEmitter{});
+  if (!result || options.mode != LiftMode::Guarded || options.recover_dispatch ||
+      !options.retry_recovery || !options.dispatch_targets.empty() ||
+      (!hasUnresolvedJump(result.value().recovery) && !isOversized(result.value()))) {
+    return result;
+  }
+  // ADR 0009: a jump table behind a runtime join, or paths that multiplied. A
+  // wrong candidate can fail the retry, so the first result stands unless
+  // recovery gets further or produces much less code.
+  options.recover_dispatch = true;
+  LiftLimits limits = request.limits;
+  if (!hasUnresolvedJump(result.value().recovery)) {
+    // Only size is at stake, and a larger budget would allow the same growth.
+    limits.max_instructions =
+        std::min<std::uint64_t>(limits.max_instructions,
+                                kOversizedFactor * result.value().recovery.instructions.size());
+  }
+  auto recovered = liftImage(image.value(), request.entry, limits, options,
+                             IrEmitter{jumpTargets(result.value().recovery), true});
+  return recovered && improves(recovered.value(), result.value())
+             ? std::move(recovered)
+             : std::move(result);
 }
 
 } // namespace mergen::v2

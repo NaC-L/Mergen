@@ -36,9 +36,11 @@ void handler(Bytes& code) {
 }
 
 std::optional<LiftResult> lift(const Bytes& code, LiftMode mode,
-                               LiftLimits limits = {}, MemoryModel memory = MemoryModel::Callback) {
+                               LiftLimits limits = {}, MemoryModel memory = MemoryModel::Callback,
+                               bool retry_recovery = true) {
   LiftRequest request{makePe(code), Va{kEntryVa}, limits};
   request.options.mode = mode;
+  request.options.retry_recovery = retry_recovery;
   request.options.memory = memory;
   auto result = LiftService{}.lift(std::move(request));
   if (!expect(static_cast<bool>(result), "stack precision fixture lifts" +
@@ -107,7 +109,7 @@ bool testAlignedDisjointSavedSlot() {
   return ok;
 }
 
-bool testUnprovedAliasesInvalidate() {
+bool testUnprovedAliasesInvalidate(bool retry_recovery) {
   bool ok = true;
   for (const bool independent : {false, true}) {
     Bytes code{0x48, 0x89, 0xe3, 0x48, 0xb8};
@@ -121,7 +123,7 @@ bool testUnprovedAliasesInvalidate() {
     code.insert(code.end(), {0x48, 0x89, 0x0b, 0x58, 0xff, 0xe0}); // store rcx; pop; jmp
     handler(code);
     for (const auto mode : {LiftMode::Guarded, LiftMode::Static}) {
-      auto lifted = lift(code, mode);
+      auto lifted = lift(code, mode, {}, MemoryModel::Callback, retry_recovery);
       if (!lifted) {
         return false;
       }
@@ -139,6 +141,12 @@ bool testUnprovedAliasesInvalidate() {
           state.gpr[1] = kEntryVa + kHandler + 1;
           state.rflags = 2;
           const auto exit = compiled->function(&state, &memory);
+          if (retry_recovery && mode == LiftMode::Guarded && !aliases) {
+            ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                             state.rip == kEntryVa + kHandler + 5 && state.gpr[0] == 42,
+                         "retried recovery runs the handler when the runtime target matches");
+            continue;
+          }
           ok &= expect(exit == static_cast<unsigned>(LiftExitCode::IndirectTargetPending) &&
                            state.rip == kEntryVa + kHandler + (aliases ? 1 : 0) &&
                            state.gpr[0] == state.rip,
@@ -370,6 +378,7 @@ bool testRepSequentialAndFaultPrefixes() {
 }
 
 bool testRepZeroAndBudgetFallbacks() {
+  constexpr unsigned count = 8;
   bool ok = true;
   for (const unsigned variant : {0u, 1u, 2u, 3u}) {
     const bool zero = variant == 0;
@@ -377,14 +386,15 @@ bool testRepZeroAndBudgetFallbacks() {
     Bytes code{0x49, 0xbb};
     immediate64(code, kEntryVa + kHandler);
     if (!unknown) {
-      code.insert(code.end(), {0xb9, static_cast<std::uint8_t>(zero ? 0 : 4), 0, 0, 0});
+      code.insert(code.end(), {0xb9, static_cast<std::uint8_t>(zero ? 0 : count), 0, 0, 0});
     }
     code.insert(code.end(), {0xfc, 0xf3, 0xa4, 0x41, 0xff, 0xe3});
     handler(code);
     // The service spends five instructions / 21 bytes before restarting
-    // path lifting at the indirect JMP.
-    const LiftLimits limits = variant == 2 ? LiftLimits{11, 1000}
-                              : variant == 3 ? LiftLimits{64, 44} : LiftLimits{};
+    // path lifting at the indirect JMP. The paths need seven instructions /
+    // 27 bytes; expanding the REP would need seven more visits / 14 bytes.
+    const LiftLimits limits = variant == 2 ? LiftLimits{13, 1000}
+                              : variant == 3 ? LiftLimits{64, 49} : LiftLimits{};
     for (const auto mode : {LiftMode::Guarded, LiftMode::Static}) {
       auto lifted = lift(code, mode, limits);
       if (!lifted) {
@@ -396,26 +406,25 @@ bool testRepZeroAndBudgetFallbacks() {
           return false;
         }
         Memory backing;
-        for (unsigned index = 0; index < 5; ++index) {
+        for (unsigned index = 0; index < count + 1; ++index) {
           backing.put(0x8000 + index, 0x70 + index, 1);
         }
         GuestCpuStateV1 state{};
-        state.gpr[1] = 4;
+        state.gpr[1] = count;
         state.gpr[6] = 0x8000;
         state.gpr[7] = 0x8001;
         state.gpr[8] = 0x123456789abcdef0ULL;
         state.rflags = 2;
         GuestMemoryV1 memory{&backing, &readMemory, &writeMemory};
         const auto exit = compiled->function(&state, &memory);
-        ok &= expect(exit == static_cast<unsigned>(zero ? LiftExitCode::ReturnPending
-                                                        : LiftExitCode::IndirectTargetPending) &&
-                         state.rip == kEntryVa + kHandler + (zero ? 5 : 0) &&
-                         state.gpr[1] == 0 && state.gpr[6] == 0x8000 + (zero ? 0 : 4) &&
-                         state.gpr[7] == 0x8001 + (zero ? 0 : 4) &&
+        const unsigned copied = zero ? 0 : count;
+        ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                         state.rip == kEntryVa + kHandler + 5 && state.gpr[0] == 42 &&
+                         state.gpr[1] == 0 && state.gpr[6] == 0x8000 + copied &&
+                         state.gpr[7] == 0x8001 + copied &&
                          state.gpr[8] == 0x123456789abcdef0ULL &&
-                         backing.reads == (zero ? 0 : 4) &&
-                         backing.writes == (zero ? 0 : 4),
-                     "zero REP preserves facts; unknown and instruction/byte-unaffordable REP use bounded runtime fallback");
+                         backing.reads == copied && backing.writes == copied,
+                     "zero, unknown and unaffordable REP counts keep registers the loop does not change");
       }
     }
   }
@@ -1054,7 +1063,8 @@ int main() {
   llvm::InitializeNativeTargetAsmPrinter();
   bool ok = true;
   ok &= testAlignedDisjointSavedSlot();
-  ok &= testUnprovedAliasesInvalidate();
+  ok &= testUnprovedAliasesInvalidate(false);
+  ok &= testUnprovedAliasesInvalidate(true);
   ok &= testCorrelatedAlignedCopy();
   ok &= testLongWidenedStackSpine();
   ok &= testComplementAffineAndIdempotence();
