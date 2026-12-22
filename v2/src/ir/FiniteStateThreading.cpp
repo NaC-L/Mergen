@@ -1,6 +1,7 @@
 #include "FiniteStateThreading.hpp"
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/InstructionSimplify.h>
@@ -442,7 +443,9 @@ bool expandSelectEdges(llvm::PHINode& root, unsigned& blocks_left,
   return changed;
 }
 
-using Definitions = llvm::DenseMap<llvm::Instruction*,
+// Insertion-ordered: repairEscapingValues creates PHIs while iterating, so
+// pointer order would make the emitted IR differ from run to run.
+using Definitions = llvm::MapVector<llvm::Instruction*,
     llvm::SmallVector<std::pair<llvm::BasicBlock*, llvm::Value*>, 8>>;
 
 void createRouteBranch(llvm::BasicBlock* destination, llvm::BasicBlock* block,
