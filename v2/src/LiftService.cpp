@@ -1,5 +1,6 @@
 #include "mergen/v2/LiftService.hpp"
 
+#include "mergen/v2/CpuStateAbi.hpp"
 #include "mergen/v2/Decoder.hpp"
 #include "mergen/v2/IrEmitter.hpp"
 #include "mergen/v2/PeImage.hpp"
@@ -14,6 +15,18 @@
 #include <vector>
 
 namespace mergen::v2 {
+namespace {
+
+// A handoff other than the ordinary pending RET: the lift stops before the
+// guest function has finished.
+bool hasUnresolvedExit(const RecoveryReport& report) {
+  return std::any_of(report.events.begin(), report.events.end(), [](const auto& event) {
+    return event.kind == "handoff" &&
+           event.exit_code != static_cast<std::uint32_t>(LiftExitCode::ReturnPending);
+  });
+}
+
+} // namespace
 
 Result<LiftResult> LiftService::lift(LiftRequest request) const {
   const Va entry = request.entry;
@@ -37,7 +50,10 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
     }
     auto optimized_ir = std::move(optimized).value();
     result.optimized_ir = std::move(optimized_ir.ir);
+    result.optimized_instructions = optimized_ir.instruction_count;
     result.recovery = std::move(optimized_ir.recovery);
+    // Chosen here, not by the emitter, so the module metadata omits it.
+    result.recovery.options.prefer_loops = options.prefer_loops;
     result.status = LiftStatus::Complete;
     result.termination = LiftTermination::Return;
     return Result<LiftResult>::success(std::move(result));
@@ -180,7 +196,21 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
                                         return instruction.flow == FlowKind::Call;
                                       });
     if (auto unrolled = emitter.emitPaths(image, entry, limits, options, has_call)) {
-      return complete(std::move(unrolled));
+      const bool used_image_bytes = unrolled.value().used_image_bytes;
+      auto specialized = complete(std::move(unrolled));
+      // The direct graph is emitted without the image, so constant data that
+      // specialization resolved, such as VM bytecode, would be read at runtime
+      // and its interpreter would survive.
+      if (!options.prefer_loops || !specialized || used_image_bytes) {
+        return specialized;
+      }
+      auto looping = complete(emitter.emit(instructions, entry, options));
+      if (looping && !hasUnresolvedExit(looping.value().recovery) &&
+          looping.value().optimized_instructions <=
+              specialized.value().optimized_instructions) {
+        return looping;
+      }
+      return specialized;
     }
   }
   return complete(emitter.emit(instructions, entry, options));

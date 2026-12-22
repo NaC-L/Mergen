@@ -46,6 +46,7 @@ struct RecoveryReport {
 struct OptimizedIr {
   std::string ir;
   RecoveryReport recovery;
+  std::uint64_t instruction_count = 0;
 };
 
 } // namespace mergen::v2

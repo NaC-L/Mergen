@@ -145,6 +145,7 @@ set_tests_properties(cli_baseline PROPERTIES TIMEOUT 300)
 # rewrite_smoke checks full-ABI lifted/native equivalence. deobfuscation checks
 # --static --flat --live-out=rax equivalence on the same corpus and also
 # requires canonical MBA arithmetic and removal of bounded VM interpretation.
+# prefer_loops repeats the deobfuscation checks with --prefer-loops.
 # obf_* and loop_* add flattened dispatch, opaque/MBA while conditions,
 # encrypted constants, bounded do/while nests, irreducible cycles, and exits.
 # vm_*_bytecode_bounded adds stack/register, encoded, handler-table, nested,
@@ -210,7 +211,10 @@ if(WIN32)
         add_test(NAME deobfuscation
             COMMAND mergen_v2_rewrite_smoke_tests
                 "${rewrite_smoke_source_dir}" "${rewrite_smoke_binary_dir}" --deobfuscate)
-        set_tests_properties(deobfuscation PROPERTIES TIMEOUT 600)
+        add_test(NAME prefer_loops
+            COMMAND mergen_v2_rewrite_smoke_tests
+                "${rewrite_smoke_source_dir}" "${rewrite_smoke_binary_dir}" --prefer-loops)
+        set_tests_properties(deobfuscation prefer_loops PROPERTIES TIMEOUT 600)
 
         # Third-party algorithm adaptations use the same per-source PE/map
         # layout at both optimization levels, with native known-vector checks.

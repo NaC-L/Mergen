@@ -2533,6 +2533,8 @@ public:
                  builder_.getInt64(continuation));
   }
 
+  [[nodiscard]] bool usedImageBytes() const noexcept { return used_image_bytes_; }
+
   // The exact tracked qword at [RSP], constant or not, or nullptr.
   llvm::Value* trackedStackReturn() {
     const auto [base, offset] = canonicalAddress(read64(Gpr::Rsp));
@@ -3225,6 +3227,7 @@ private:
     if (addresses->size() > 1 && !llvm::isa<llvm::ConstantInt>(expected)) {
       bounded_image_values_.try_emplace(expected, true);
     }
+    used_image_bytes_ = true;
     return expected;
   }
 
@@ -3949,6 +3952,7 @@ private:
   const PeImage* speculative_image_ = nullptr;
   PathConstraints constraints_;
   llvm::DenseMap<const llvm::Value*, bool> bounded_image_values_;
+  bool used_image_bytes_ = false;
   llvm::DenseMap<const llvm::Value*, const PeImport*> import_loads_;
   llvm::DenseMap<llvm::Value*, std::optional<AffineAddress>> affine_addresses_;
   std::map<std::tuple<llvm::Value*, std::uint64_t, std::uint64_t>,
@@ -6268,6 +6272,7 @@ EmittedIr::EmittedIr(EmittedIr&&) noexcept = default;
 
 EmittedIr& EmittedIr::operator=(EmittedIr&& other) noexcept {
   text = std::move(other.text);
+  used_image_bytes = other.used_image_bytes;
   module = std::move(other.module);
   context = std::move(other.context);
   return *this;
@@ -7983,6 +7988,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         "reachable symbolic paths contain no top-level RET, interrupt, or privilege exit"));
   }
   lifter.publishLiveState();
+  emitted.used_image_bytes = lifter.usedImageBytes();
   return finishEmission(std::move(emitted), entry);
 }
 
@@ -8432,7 +8438,8 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry) {
   llvm::raw_string_ostream output(optimized);
   module.print(output, nullptr);
   output.flush();
-  return Result<OptimizedIr>::success(OptimizedIr{std::move(optimized), std::move(recovery)});
+  return Result<OptimizedIr>::success(
+      OptimizedIr{std::move(optimized), std::move(recovery), module.getInstructionCount()});
 }
 
 } // namespace

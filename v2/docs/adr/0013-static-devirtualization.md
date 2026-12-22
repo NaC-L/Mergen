@@ -67,6 +67,19 @@ IAT reads are never folded from ordinal/name lookup file bytes, regardless of se
 
 Static mode first tries join-free path-sensitive lifting for completed direct graphs with the full limits, unrolling concrete loops such as VM dispatch over read-only image bytecode. Graphs containing a direct CALL also permit the bounded runtime-join retries (ADR 0017), preserving exact shadow-return contexts around inner runtime loops instead of merging shared-callee RET dispatch. No-CALL graphs still request only join-free specialization. Any path failure falls back to the already-complete, guard-free direct graph. Guarded mode keeps the direct fast path.
 
+`LiftOptions::prefer_loops` (CLI `--prefer-loops`, off by default) also lifts
+and optimizes that direct graph after a successful path lift. The direct graph
+is returned when it has no unresolved exit (a handoff other than the ordinary
+pending `RET`) and no more optimized instructions than the path lift. Runtime
+loops then stay loops instead of becoming one copy per possible iteration.
+A path lift that used image bytes is always kept: the direct graph has no
+image, so it would read that data at runtime and keep an interpreter over
+constant bytecode. Size alone does not detect this, because callback memory
+expansion can make the devirtualized form the larger one. Bytecode built only
+from stored immediates is not covered by the image rule. The option costs a
+second lift and optimization, and has no effect in Guarded mode or when no
+direct graph was completed.
+
 Both modes produce `raw_ir`, `optimized_ir`, and a typed `RecoveryReport`. The
 optimized text is verified after an LLVM O2 per-module pipeline and is written
 to `output.ll`; `output_no_opts.ll` remains raw IR. The CLI also publishes

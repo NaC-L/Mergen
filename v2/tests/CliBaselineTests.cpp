@@ -379,9 +379,10 @@ bool expectDefaultOptions(const llvm::json::Object& response, const std::string&
   ok &= expect(text(options, "mode") == "guarded" && text(options, "memory") == "callback" &&
                    options.getBoolean("host_calls") == std::optional<bool>(false) &&
                    options.getBoolean("recover_dispatch") == std::optional<bool>(false) &&
+                   options.getBoolean("prefer_loops") == std::optional<bool>(false) &&
                    options.getInteger("dispatch_profile_pairs") ==
                        std::optional<std::int64_t>(0) &&
-                   options.size() == 6,
+                   options.size() == 7,
                context + ": reports default options: " + compact(options));
   ok &= expect(texts(options, "live_out") == kAllLiveFields,
                context + ": default live_out lists every field in ABI order: " +
@@ -470,7 +471,7 @@ bool testCombinedOptions(Harness& harness) {
   const fs::path leaf = directory / "all options";
   const auto combined = expectLifted(
       harness.run({"--static", "--flat", "--host-calls", "--recover-dispatch",
-                   "--live-out=rip,rax", "--max-instructions=64",
+                   "--prefer-loops", "--live-out=rip,rax", "--max-instructions=64",
                    "--max-bytes=18446744073709551615", "--output-dir=" + utf8(leaf), "--json",
                    utf8(directory / "input.pe"), kEntry}),
       leaf, "combined options");
@@ -481,6 +482,7 @@ bool testCombinedOptions(Harness& harness) {
     ok &= expect(text(options, "mode") == "static" && text(options, "memory") == "flat" &&
                      options.getBoolean("host_calls") == std::optional<bool>(true) &&
                      options.getBoolean("recover_dispatch") == std::optional<bool>(true) &&
+                     options.getBoolean("prefer_loops") == std::optional<bool>(true) &&
                      options.getInteger("dispatch_profile_pairs") ==
                          std::optional<std::int64_t>(0),
                  "combined options are reported as effective: " + compact(options));

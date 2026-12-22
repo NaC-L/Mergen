@@ -69,6 +69,11 @@ struct LiftOptions {
   // checks. Unknown targets still hand off; witnesses never fold guest state.
   // A witnessed root RET may execute once before returning code 10.
   bool recover_dispatch = false;
+  // Static mode only: also lift the direct graph, which keeps runtime loops,
+  // and return it unless it is larger, has unresolved exits, or would read
+  // image bytes that specialization resolved (ADR 0013).
+  // Guarded mode already keeps loops, so this changes nothing there.
+  bool prefer_loops = false;
   // Native-observed destinations, guarded against actual guest targets.
   // An empty profile preserves ordinary lifting and unknown-target handoff.
   std::map<Va, std::vector<Va>> dispatch_targets;

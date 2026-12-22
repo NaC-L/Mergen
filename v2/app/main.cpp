@@ -397,6 +397,7 @@ std::string renderRecoveryReport(const mergen::v2::RecoveryReport& report) {
   writeJsonString(output, memoryName(report.options.memory));
   output << ", \"host_calls\": " << (report.options.host_calls ? "true" : "false")
          << ", \"recover_dispatch\": " << (report.options.recover_dispatch ? "true" : "false")
+         << ", \"prefer_loops\": " << (report.options.prefer_loops ? "true" : "false")
          << ", \"dispatch_targets\": [";
   bool first_target = true;
   for (const auto& [source, destinations] : report.options.dispatch_targets) {
@@ -501,6 +502,7 @@ std::string renderLiftResponse(const mergen::v2::RecoveryReport& recovery,
   }
   output << ",\"host_calls\":" << (options.host_calls ? "true" : "false")
          << ",\"recover_dispatch\":" << (options.recover_dispatch ? "true" : "false")
+         << ",\"prefer_loops\":" << (options.prefer_loops ? "true" : "false")
          << ",\"dispatch_profile_pairs\":" << profile_pairs << ",\"live_out\":[";
   bool first_field = true;
   const auto liveField = [&output, &first_field](bool live, std::string_view name) {
@@ -722,6 +724,8 @@ int main(int argc, char** argv) {
       options.host_calls = true;
     } else if (argument == "--recover-dispatch") {
       options.recover_dispatch = true;
+    } else if (argument == "--prefer-loops") {
+      options.prefer_loops = true;
     } else if (argument.starts_with(profile_prefix)) {
       dispatch_profile = argument.substr(profile_prefix.size());
     } else if (argument.starts_with(instructions_prefix) ||
@@ -749,7 +753,7 @@ int main(int argc, char** argv) {
     return report.fail(
         "cli", "cli.invalid_arguments", 0,
         "usage: mergen_v2 [--json] [--output-dir=<path>] [--static] [--flat] "
-        "[--host-calls] [--recover-dispatch] [--dispatch-profile=<path>] "
+        "[--host-calls] [--recover-dispatch] [--prefer-loops] [--dispatch-profile=<path>] "
         "[--live-out=<fields>] [--max-instructions=<count>] [--max-bytes=<count>] "
         "<pe-file> <entry-va>");
   }

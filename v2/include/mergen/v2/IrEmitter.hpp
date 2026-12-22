@@ -27,6 +27,8 @@ struct EmittedIr {
   ~EmittedIr();
 
   std::string text;
+  // Some guest reads were replaced by, or guarded against, image bytes.
+  bool used_image_bytes = false;
   // The module must be destroyed before its context.
   std::unique_ptr<llvm::LLVMContext> context;
   std::unique_ptr<llvm::Module> module;

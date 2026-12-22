@@ -373,6 +373,39 @@ bool testRecoveryReportContract() {
   return ok;
 }
 
+// Static mode unrolls a bounded loop; prefer_loops returns the smaller loop.
+bool testPreferLoops() {
+  const std::vector<std::uint8_t> code = {
+      0x89, 0xc8,       // mov eax, ecx
+      0x83, 0xe1, 0x0f, // and ecx, 15
+      0x74, 0x0a,       // je ret
+      0x6b, 0xc0, 0x0d, // loop: imul eax, eax, 13
+      0x83, 0xc0, 0x05, // add eax, 5
+      0xff, 0xc9,       // dec ecx
+      0x75, 0xf6,       // jne loop
+      0xc3,             // ret
+  };
+  LiftService service;
+  LiftRequest request{makePe(code), Va{kEntryVa}};
+  request.options.mode = mergen::v2::LiftMode::Static;
+  request.options.live = {1, false, false, false, false};
+  const auto unrolled = service.lift(request);
+  request.options.prefer_loops = true;
+  const auto looping = service.lift(request);
+  if (!expect(unrolled && looping, "bounded loop lifts with and without prefer_loops")) {
+    return false;
+  }
+  bool ok = expect(looping.value().optimized_instructions <
+                       unrolled.value().optimized_instructions,
+                   "prefer_loops keeps the loop instead of its unrolled copies: " +
+                       std::to_string(looping.value().optimized_instructions) + " vs " +
+                       std::to_string(unrolled.value().optimized_instructions));
+  ok &= expect(looping.value().recovery.options.prefer_loops &&
+                   !unrolled.value().recovery.options.prefer_loops,
+               "the recovery report records prefer_loops");
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -386,5 +419,6 @@ int main() {
   ok &= testTerminalInterruptHandoffs();
   ok &= testTerminalCli();
   ok &= testRecoveryReportContract();
+  ok &= testPreferLoops();
   return ok ? 0 : 1;
 }

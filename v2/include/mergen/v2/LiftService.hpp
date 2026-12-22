@@ -20,6 +20,7 @@ struct LiftResult {
   std::string raw_ir;
   // raw_ir after the LLVM O2 module pipeline; same ABI and exit codes.
   std::string optimized_ir;
+  std::uint64_t optimized_instructions = 0;
   RecoveryReport recovery;
   std::vector<Diagnostic> diagnostics;
   LiftStatus status = LiftStatus::Complete;

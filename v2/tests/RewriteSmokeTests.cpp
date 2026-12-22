@@ -1088,14 +1088,18 @@ Outcome runSample(const fs::path& source, const fs::path& samples,
 int main(int argc, char** argv) {
   if (argc != 3 && argc != 4) {
     std::cerr << "usage: " << argv[0]
-              << " <corpus-source-dir> <built-samples-dir> [<plain-samples-dir>|--deobfuscate]\n";
+              << " <corpus-source-dir> <built-samples-dir> "
+                 "[<plain-samples-dir>|--deobfuscate|--prefer-loops]\n";
     return 2;
   }
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
 
   const fs::path corpus_dir = argv[1];
-  const bool deobfuscate = argc == 4 && std::string_view{argv[3]} == "--deobfuscate";
+  // --prefer-loops is the --deobfuscate run with LiftOptions::prefer_loops.
+  const bool prefer_loops = argc == 4 && std::string_view{argv[3]} == "--prefer-loops";
+  const bool deobfuscate =
+      prefer_loops || (argc == 4 && std::string_view{argv[3]} == "--deobfuscate");
   const fs::path plain_samples = argc == 4 && !deobfuscate ? fs::path(argv[3]) : fs::path{};
   if (argc == 4 && !deobfuscate && plain_samples.empty()) {
     std::cerr << "plain-samples-dir must not be empty\n";
@@ -1119,6 +1123,7 @@ int main(int argc, char** argv) {
     if (deobfuscate) {
       LiftOptions options;
       options.mode = LiftMode::Static;
+      options.prefer_loops = prefer_loops;
       bool passed = true;
       if (isBytecodeSample(stem)) {
         passed = runSample(source, argv[2], options, true) == Outcome::Equivalent;
@@ -1159,6 +1164,7 @@ int main(int argc, char** argv) {
   }
   ok &= expect(selected != 0, "no selected samples in " + corpus_dir.string());
   std::cout << corpus_dir.string() << (deobfuscate ? " [static/flat/RAX]" : "")
+            << (prefer_loops ? " [prefer-loops]" : "")
             << ": " << selected << " samples, " << equivalent
             << " equivalent to native\n";
   return ok ? 0 : 1;
