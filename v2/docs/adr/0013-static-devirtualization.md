@@ -85,9 +85,11 @@ arithmetic replaces value uses without merging memory reads or changing
 independent guest-flag computations. Finite-state dispatcher recovery and
 scalar cleanup follow; the resulting module is verified.
 
-The `deobfuscation` CTest checks four in-house MBA samples and six bounded
-bytecode interpreters against native execution. MBA checks use
-`--static --flat --live-out=rax`; VM checks additionally require ordinary
+The `deobfuscation` CTest checks every `rewrite_smoke` sample against native
+execution in one `--static --flat --live-out=rax` lift; `cpp_virtual_dispatch`
+adds `--recover-dispatch` because its call target is runtime data. The four MBA
+samples and six bounded bytecode interpreters also have structural checks: MBA
+output must be canonical arithmetic, and VM checks additionally require ordinary
 callback-memory Static mode with every output live, no guest-read callbacks,
 no runtime interpreter cycles, and no unresolved/speculative handoffs.
 Writes and their fault exits remain architectural effects. These cases do

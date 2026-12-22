@@ -1115,10 +1115,6 @@ int main(int argc, char** argv) {
   std::size_t selected = 0;
   for (const auto& source : sources) {
     const std::string stem = source.stem().string();
-    if (deobfuscate && !isMbaSample(stem) && !isBytecodeSample(stem) &&
-        !isFlattenedLoopSample(stem)) {
-      continue;
-    }
     ++selected;
     if (deobfuscate) {
       LiftOptions options;
@@ -1129,6 +1125,9 @@ int main(int argc, char** argv) {
       }
       options.memory = MemoryModel::Flat;
       options.live = {1, false, false, false, false};
+      // The vtable target is runtime data: without recovery a single lift
+      // correctly stops at an IndirectTargetPending handoff.
+      options.recover_dispatch = stem == "cpp_virtual_dispatch";
       passed &= runSample(source, argv[2], options, true) == Outcome::Equivalent;
       if (passed) {
         ++equivalent;

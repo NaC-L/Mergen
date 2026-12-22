@@ -2549,33 +2549,6 @@ public:
     }
     return nullptr;
   }
-  void traceReturn(Va address, llvm::Value* target = nullptr) {
-    const auto [base, offset] = canonicalAddress(read64(Gpr::Rsp));
-    llvm::errs() << "RETTRACE address=" << address.value << " stack=";
-    if (base != nullptr) {
-      base->printAsOperand(llvm::errs(), false);
-    }
-    llvm::errs() << " offset=" << static_cast<std::int64_t>(offset) << '\n';
-    std::set<llvm::Value*> seen;
-    const auto trace = [&](const auto& self, llvm::Value* value, unsigned depth) -> void {
-      if (value == nullptr || depth > 32 || seen.size() >= 128 ||
-          !seen.insert(value).second) {
-        return;
-      }
-      if (auto* instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
-        instruction->print(llvm::errs());
-        llvm::errs() << '\n';
-        if (instruction->getOpcode() != llvm::Instruction::Load) {
-          for (llvm::Value* operand : instruction->operands()) {
-            if (operand->getType()->isIntegerTy()) {
-              self(self, operand, depth + 1);
-            }
-          }
-        }
-      }
-    };
-    trace(trace, target, 0);
-  }
 
   llvm::Value* popTrackedStackReturn(const DecodedInstruction& instruction) {
     instruction_ = &instruction;
@@ -6055,7 +6028,6 @@ void StateLifter::pushCall(const DecodedInstruction& instruction, bool track_sha
                                 call_depth_, llvm::Align(4));
   }
   write(RegisterOperand{Gpr::Rsp, RegisterWidth::Bits64}, top);
-  traceReturn(instruction.address);
 }
 
 void StateLifter::returnFromCall(
@@ -7766,7 +7738,6 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         visit.returns.pop_back();
         const Successor edge = successor(continuation, visit.returns, false,
                                          returnPopBytes(instruction));
-        lifter.traceReturn(address, tracked_value);
         lifter.returnFromCall(instruction, {{continuation.value, edge.block}}, nullptr);
         enqueue(continuation, edge, std::move(visit.returns), std::move(visit.constraints));
       }

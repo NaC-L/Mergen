@@ -142,7 +142,8 @@ set_tests_properties(cli_baseline PROPERTIES TIMEOUT 300)
 # available. NASM-only samples are not included in this test.
 # cpp_mba_* samples exercise linear/nested MBA and opaque predicates at /Od.
 # Their mains also compare native results with plain unsigned references;
-# rewrite_smoke checks full-ABI lifted/native equivalence; deobfuscation also
+# rewrite_smoke checks full-ABI lifted/native equivalence. deobfuscation checks
+# --static --flat --live-out=rax equivalence on the same corpus and also
 # requires canonical MBA arithmetic and removal of bounded VM interpretation.
 # obf_* and loop_* add flattened dispatch, opaque/MBA while conditions,
 # encrypted constants, bounded do/while nests, irreducible cycles, and exits.
