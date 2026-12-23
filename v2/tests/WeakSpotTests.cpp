@@ -422,6 +422,17 @@ std::vector<Case> cases() {
                  "4189d54183e50341ffc541ffcd0f85f7ffffff4881c400020000c3")),
       {{0, 1}, {1, 3}, {3, 0}}, returns({0x14000104f, 0x140001068, 0x140001072}))
       .map_image = true;
+  // main calls g twice, g calls f twice, and f is a switch on eax & 3 that
+  // leaves the case address in RAX. Conditional jumps between the calls multiply
+  // the paths past the instruction limit; the retry joins them instead.
+  run("limit_refusal_recovered", Config::GuardedFlat,
+      makePe(hex("89c84881ec00020000e97c0000004881ec80000000e9460000004881ec8000000083e003488d0d09"
+                 "000000486304814801c8ffe010000000150000001a0000001f000000e90f000000e90a000000e905"
+                 "000000e9000000004881c480000000c3e8b5ffffffe8b0ffffff85d50f8a0e0000006644014c2411"
+                 "4110d4e90000000089c34881c480000000c3e87fffffffe87affffff6631f14080e300448b5424204881c4000200004839c8c3")),
+      {{0, 5}, {1, 5}, {2, 5}, {3, 5}},
+      returns({0x140001044, 0x140001049, 0x14000104e, 0x140001053}))
+      .map_image = true;
   // for (i = 9; i; --i, ecx = ror(ecx, 1)) if (ecx & 1) r10d += ecx; then a
   // jump through RAX to the next instruction. The 512 paths fit the instruction
   // limit, so only the retry for oversized results joins them.

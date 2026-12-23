@@ -423,9 +423,21 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
   }
   LiftOptions& options = request.options;
   auto result = liftImage(image.value(), request.entry, request.limits, options, IrEmitter{});
-  if (!result || options.mode != LiftMode::Guarded || options.recover_dispatch ||
-      !options.retry_recovery || !options.dispatch_targets.empty() ||
-      (!hasUnresolvedJump(result.value().recovery) && !isOversized(result.value()))) {
+  if (options.mode != LiftMode::Guarded || options.recover_dispatch ||
+      !options.retry_recovery || !options.dispatch_targets.empty()) {
+    return result;
+  }
+  if (!result) {
+    if (!exhausted(result.error())) {
+      return result;
+    }
+    // No lift to compare with: any complete one is better than the refusal.
+    options.recover_dispatch = true;
+    auto recovered =
+        liftImage(image.value(), request.entry, request.limits, options, IrEmitter{{}, true});
+    return recovered ? std::move(recovered) : std::move(result);
+  }
+  if (!hasUnresolvedJump(result.value().recovery) && !isOversized(result.value())) {
     return result;
   }
   // ADR 0009: a jump table behind a runtime join, or paths that multiplied. A

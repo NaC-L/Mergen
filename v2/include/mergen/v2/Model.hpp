@@ -69,8 +69,8 @@ struct LiftOptions {
   // checks. Unknown targets still hand off; witnesses never fold guest state.
   // A witnessed root RET may execute once before returning code 10.
   bool recover_dispatch = false;
-  // Guarded lifts that leave an indirect JMP unresolved, or whose code grew far
-  // beyond the guest code, try recover_dispatch with joined paths on their own;
+  // Guarded lifts that leave an indirect JMP unresolved, reach a lift limit, or
+  // grow far beyond the guest code try recover_dispatch with joined paths;
   // the recovery report records whether that result was used. Clear this to get
   // every such handoff, for example to resolve targets in the host.
   bool retry_recovery = true;
