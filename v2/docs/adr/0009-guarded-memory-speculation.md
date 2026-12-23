@@ -143,10 +143,12 @@ visit at most 32 instruction states per guest instruction; otherwise the limits
 are the same. After a refusal any successful second lift is used, and if it
 fails too the first diagnostic is returned. Otherwise the second result is used
 only if it adds a guarded target at such a JMP or halves an oversized result,
-keeps every indirect target the first one had, and does not newly route RETs
-(exit code 10 or a host call at a RET). Recovery replaces some exact target
-proofs with witnesses, so on its own it can lose targets; the second lift
-therefore starts with the JMP targets of the first as additional candidates. JMP
+and keeps every indirect target the first one had. Unlike requested recovery,
+the second lift leaves every root RET at its code-1 boundary and never calls the
+host at a RET. Code 10 keeps its ordinary meaning there: a nested RET whose
+return address changed. Recovery replaces some exact target proofs with
+witnesses, so on its own it can lose targets; the second lift therefore starts
+with the JMP targets of the first as additional candidates. JMP
 candidates are shared by every return context of the same instruction, CALL
 candidates only within one, and each is still compared with the actual target.
 Otherwise, including when the second lift fails, the first result is returned

@@ -1,3 +1,4 @@
+#include "mergen/v2/CpuStateAbi.hpp"
 #include "mergen/v2/LiftService.hpp"
 
 #include "support/PeFixtureBuilder.hpp"
@@ -409,6 +410,53 @@ bool testGuardedRecoveryRetry() {
   return ok;
 }
 
+// Requested recovery may execute a root RET whose target it has seen and exit
+// with code 10. The automatic retry has to stop before it, with code 1.
+bool testGuardedRetryKeepsRootReturn() {
+  using mergen::v2::LiftExitCode;
+  constexpr std::size_t handler = 17;
+  constexpr std::size_t root_ret = handler + 14;
+  std::vector<std::uint8_t> code;
+  const auto push = [&](std::size_t offset) {
+    code.insert(code.end(), {0x48, 0xb8}); // mov rax, target
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>((kEntryVa + offset) >> (8 * byte)));
+    }
+    code.insert(code.end(), {0x50, 0x48, 0x89, 0x0a}); // push rax; mov [rdx], rcx
+  };
+  push(handler);
+  code.insert(code.end(), {0x58, 0xff, 0xe0}); // pop rax; jmp rax
+  push(root_ret + 1);
+  code.push_back(0xc3);                                 // ret
+  code.insert(code.end(), {0xb8, 0x2a, 0, 0, 0, 0xc3}); // mov eax, 42; ret
+  bool ok = true;
+  for (const bool host_calls : {false, true}) {
+    for (const bool recover_dispatch : {false, true}) {
+      LiftRequest request{makePe(code), Va{kEntryVa}};
+      request.options.recover_dispatch = recover_dispatch;
+      request.options.host_calls = host_calls;
+      const auto lifted = LiftService{}.lift(std::move(request));
+      if (!expect(lifted && lifted.value().recovery.options.recover_dispatch,
+                  "recovery resolves the jump before the root RET")) {
+        return false;
+      }
+      bool stops = false;
+      bool routed = false;
+      for (const auto& event : lifted.value().recovery.events) {
+        if (event.source == Va{kEntryVa + root_ret}) {
+          stops |= event.exit_code == static_cast<std::uint32_t>(LiftExitCode::ReturnPending);
+          routed |= event.kind == "host_call" || event.kind == "return_target" ||
+                    event.exit_code ==
+                        static_cast<std::uint32_t>(LiftExitCode::ReturnTargetPending);
+        }
+      }
+      ok &= expect(routed == recover_dispatch && stops != recover_dispatch,
+                   "only requested recovery executes a root RET");
+    }
+  }
+  return ok;
+}
+
 // Static mode unrolls a bounded loop; prefer_loops returns the smaller loop.
 bool testPreferLoops() {
   const std::vector<std::uint8_t> code = {
@@ -454,6 +502,7 @@ int main() {
   ok &= testCallContinuationReachability();
   ok &= testTerminalInterruptHandoffs();
   ok &= testGuardedRecoveryRetry();
+  ok &= testGuardedRetryKeepsRootReturn();
   ok &= testTerminalCli();
   ok &= testRecoveryReportContract();
   ok &= testPreferLoops();

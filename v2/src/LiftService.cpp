@@ -47,17 +47,6 @@ bool hasUnresolvedJump(const RecoveryReport& report) {
   });
 }
 
-// Recovery also routes RETs: a root RET may execute and exit with
-// ReturnTargetPending, or call the host. Callers have to ask for that.
-bool routesReturns(const RecoveryReport& report) {
-  return std::any_of(report.events.begin(), report.events.end(), [&](const auto& event) {
-    return (event.kind == "handoff" &&
-            event.exit_code ==
-                static_cast<std::uint32_t>(LiftExitCode::ReturnTargetPending)) ||
-           (event.kind == "host_call" && comesFrom(report, event, FlowKind::Return));
-  });
-}
-
 JumpTargets jumpTargets(const RecoveryReport& report) {
   JumpTargets targets;
   for (const auto& event : report.events) {
@@ -85,9 +74,6 @@ bool isOversized(const LiftResult& result) {
 bool improves(const LiftResult& retried, const LiftResult& first) {
   const RecoveryReport& recovered = retried.recovery;
   const RecoveryReport& original = first.recovery;
-  if (routesReturns(recovered) && !routesReturns(original)) {
-    return false;
-  }
   const bool keeps_targets = std::all_of(
       original.events.begin(), original.events.end(), [&](const auto& known) {
         return known.kind != "indirect_target" || !known.target ||

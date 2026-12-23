@@ -7374,7 +7374,7 @@ enum class LoopJoins { Disabled, CycleLocal, RuntimeParent };
 
 Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
                                    const LiftOptions& options, LoopJoins joins,
-                                   const JumpTargets& known_jumps) {
+                                   const JumpTargets& known_jumps, bool route_returns) {
   const bool runtime_joins = joins != LoopJoins::Disabled;
   const bool profiled = !options.dispatch_targets.empty();
   if (limits.max_instructions == std::numeric_limits<std::uint64_t>::max() ||
@@ -7908,7 +7908,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       // Reuse a single witness scope across the actual acyclic linear region.
       // Canonical entries, shadow changes and forks still end the segment.
       if (node.flow == FlowKind::Return) {
-        if (node.target == nullptr && !node.step.unsupported &&
+        if (route_returns && node.target == nullptr && !node.step.unsupported &&
             (lifter.hasHintReturnCandidate(image) ||
              (options.host_calls &&
               !lifter.hintReturnCandidates(
@@ -7926,7 +7926,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
           return;
         }
         const auto candidates = lifter.advisoryTargets(node.target, image);
-        const auto host_candidates = options.host_calls
+        const auto host_candidates = options.host_calls && route_returns
             ? lifter.hintReturnCandidates(image) : std::vector<Va>{};
         const auto state = work.state;
         for (Va candidate : candidates) {
@@ -8702,7 +8702,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       continue;
     }
     if (instruction.flow == FlowKind::Return) {
-      if (options.recover_dispatch && options.host_calls &&
+      if (options.recover_dispatch && options.host_calls && route_returns &&
           !lifter.hintReturnCandidates(image, returnPopBytes(instruction)).empty()) {
         // Reuse the same architectural RET bridge for specialized callers.
         // Only this eligible boundary loses precision; its actual state is
@@ -9098,9 +9098,12 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
     return !result && (result.error().code == DiagnosticCode::LiftInstructionLimitExceeded ||
                        result.error().code == DiagnosticCode::LiftByteLimitExceeded);
   };
-  if (!allow_runtime_joins || !start_joined_) {
-    auto separate =
-        emitPathsAttempt(image, entry, limits, options, LoopJoins::Disabled, known_jumps_);
+  const auto attempt = [&](LoopJoins joins) {
+    return emitPathsAttempt(image, entry, limits, options, joins, known_jumps_,
+                            !automatic_retry_);
+  };
+  if (!allow_runtime_joins || !automatic_retry_) {
+    auto separate = attempt(LoopJoins::Disabled);
     if (!allow_runtime_joins || !exhausted(separate)) {
       return separate;
     }
@@ -9108,12 +9111,11 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
   // Preserve complete specialization and then complete cycle-local joins.
   // Only resource exhaustion permits a broader runtime-parent retry; every
   // stage keeps the same limits and returns no partial IR.
-  auto result =
-      emitPathsAttempt(image, entry, limits, options, LoopJoins::CycleLocal, known_jumps_);
+  auto result = attempt(LoopJoins::CycleLocal);
   if (!exhausted(result)) {
     return result;
   }
-  return emitPathsAttempt(image, entry, limits, options, LoopJoins::RuntimeParent, known_jumps_);
+  return attempt(LoopJoins::RuntimeParent);
 }
 
 namespace {

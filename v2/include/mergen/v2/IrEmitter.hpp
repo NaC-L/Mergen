@@ -44,9 +44,11 @@ class IrEmitter {
 public:
   // `known_jumps` are extra candidates for recover_dispatch. Lifted code still
   // compares each with the actual target, so they need not be complete or right.
-  // `start_joined` skips the attempt to follow every path separately.
-  explicit IrEmitter(JumpTargets known_jumps = {}, bool start_joined = false)
-      : known_jumps_(std::move(known_jumps)), start_joined_(start_joined) {}
+  // `automatic_retry` skips the attempt to follow every path separately. It also
+  // leaves root RETs at their code-1 boundary and never calls the host at a RET:
+  // callers have to ask for that with recover_dispatch.
+  explicit IrEmitter(JumpTargets known_jumps = {}, bool automatic_retry = false)
+      : known_jumps_(std::move(known_jumps)), automatic_retry_(automatic_retry) {}
   Result<EmittedIr> emit(std::span<const DecodedInstruction> instructions, Va entry,
                          const LiftOptions& options = {}) const;
   Result<EmittedIr> emitPaths(const PeImage& image, Va entry, LiftLimits limits,
@@ -56,7 +58,7 @@ public:
 
 private:
   JumpTargets known_jumps_;
-  bool start_joined_ = false;
+  bool automatic_retry_ = false;
 };
 
 } // namespace mergen::v2
