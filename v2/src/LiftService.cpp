@@ -62,18 +62,17 @@ JumpTargets jumpTargets(const RecoveryReport& report) {
 // size of the guest code is worth a second lift that joins paths.
 constexpr std::uint64_t kOversizedFactor = 32;
 
-bool isOversized(const LiftResult& result) {
-  return result.optimized_instructions / kOversizedFactor >
-         result.recovery.instructions.size();
+bool isOversized(std::uint64_t instructions, const RecoveryReport& report) {
+  return instructions / kOversizedFactor > report.instructions.size();
 }
 
 // Recovery always keeps its exit for unmatched targets, so progress means a
 // checked target at a jump that had stopped, not the absence of that exit, or
 // much smaller code. It also trades exact target proofs for witnesses, so it
-// must not lose a target.
-bool improves(const LiftResult& retried, const LiftResult& first) {
+// must not lose a target. `instructions` is the size of the original lift.
+bool improves(const LiftResult& retried, const RecoveryReport& original,
+              std::uint64_t instructions) {
   const RecoveryReport& recovered = retried.recovery;
-  const RecoveryReport& original = first.recovery;
   const bool keeps_targets = std::all_of(
       original.events.begin(), original.events.end(), [&](const auto& known) {
         return known.kind != "indirect_target" || !known.target ||
@@ -86,8 +85,8 @@ bool improves(const LiftResult& retried, const LiftResult& first) {
   if (!keeps_targets) {
     return false;
   }
-  if (isOversized(first) &&
-      retried.optimized_instructions < first.optimized_instructions / 2) {
+  if (isOversized(instructions, original) &&
+      retried.optimized_instructions < instructions / 2) {
     return true;
   }
   return std::any_of(
@@ -155,14 +154,15 @@ bool writesOwnCode(const std::vector<DecodedInstruction>& instructions) {
 }
 
 Result<LiftResult> liftImage(const PeImage& image, Va entry, const LiftLimits& limits,
-                             const LiftOptions& options, const IrEmitter& emitter) {
+                             const LiftOptions& options, const IrEmitter& emitter,
+                             const OptimizePreview& abandon = {}) {
   const auto complete = [&](Result<EmittedIr> emitted) {
     if (!emitted) {
       return Result<LiftResult>::failure(std::move(emitted).error());
     }
     LiftResult result;
     result.raw_ir = std::move(emitted.value().text);
-    auto optimized = emitter.optimize(std::move(emitted).value(), entry);
+    auto optimized = emitter.optimize(std::move(emitted).value(), entry, abandon);
     if (!optimized) {
       return Result<LiftResult>::failure(std::move(optimized).error());
     }
@@ -407,41 +407,57 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
   if (!image) {
     return Result<LiftResult>::failure(image.error());
   }
-  LiftOptions& options = request.options;
-  auto result = liftImage(image.value(), request.entry, request.limits, options, IrEmitter{});
+  const LiftOptions& options = request.options;
   if (options.mode != LiftMode::Guarded || options.recover_dispatch ||
       !options.retry_recovery || !options.dispatch_targets.empty()) {
-    return result;
+    return liftImage(image.value(), request.entry, request.limits, options, IrEmitter{});
+  }
+  LiftOptions recovering = options;
+  recovering.recover_dispatch = true;
+  // ADR 0009: a jump table behind a runtime join, or paths that multiplied. A
+  // wrong candidate can fail the retry, so the first lift stands unless recovery
+  // gets further or produces much less code. The retry runs as soon as either
+  // reason is certain, so a superseded lift is not optimized to the end.
+  std::optional<Result<LiftResult>> retried;
+  const auto superseded = [&](const RecoveryReport& first, std::uint64_t instructions) {
+    const bool unresolved = hasUnresolvedJump(first);
+    if (!unresolved && !isOversized(instructions, first)) {
+      return false;
+    }
+    if (!retried) {
+      LiftLimits limits = request.limits;
+      if (!unresolved) {
+        // Only size is at stake, and a larger budget would allow the same growth.
+        limits.max_instructions = std::min<std::uint64_t>(
+            limits.max_instructions, kOversizedFactor * first.instructions.size());
+      }
+      retried = liftImage(image.value(), request.entry, limits, recovering,
+                          IrEmitter{jumpTargets(first), true});
+    }
+    return *retried && improves(retried->value(), first, instructions);
+  };
+  bool abandoned = false;
+  auto result = liftImage(image.value(), request.entry, request.limits, options, IrEmitter{},
+                          [&](const RecoveryReport& first, std::uint64_t instructions) {
+                            abandoned = superseded(first, instructions);
+                            return abandoned;
+                          });
+  if (abandoned) {
+    return std::move(*retried);
   }
   if (!result) {
     if (!exhausted(result.error())) {
       return result;
     }
     // No lift to compare with: any complete one is better than the refusal.
-    options.recover_dispatch = true;
-    auto recovered =
-        liftImage(image.value(), request.entry, request.limits, options, IrEmitter{{}, true});
+    auto recovered = liftImage(image.value(), request.entry, request.limits, recovering,
+                               IrEmitter{{}, true});
     return recovered ? std::move(recovered) : std::move(result);
   }
-  if (!hasUnresolvedJump(result.value().recovery) && !isOversized(result.value())) {
-    return result;
+  if (superseded(result.value().recovery, result.value().optimized_instructions)) {
+    return std::move(*retried);
   }
-  // ADR 0009: a jump table behind a runtime join, or paths that multiplied. A
-  // wrong candidate can fail the retry, so the first result stands unless
-  // recovery gets further or produces much less code.
-  options.recover_dispatch = true;
-  LiftLimits limits = request.limits;
-  if (!hasUnresolvedJump(result.value().recovery)) {
-    // Only size is at stake, and a larger budget would allow the same growth.
-    limits.max_instructions =
-        std::min<std::uint64_t>(limits.max_instructions,
-                                kOversizedFactor * result.value().recovery.instructions.size());
-  }
-  auto recovered = liftImage(image.value(), request.entry, limits, options,
-                             IrEmitter{jumpTargets(result.value().recovery), true});
-  return recovered && improves(recovered.value(), result.value())
-             ? std::move(recovered)
-             : std::move(result);
+  return result;
 }
 
 } // namespace mergen::v2

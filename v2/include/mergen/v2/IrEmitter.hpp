@@ -4,6 +4,8 @@
 #include "mergen/v2/RecoveryReport.hpp"
 #include "mergen/v2/Result.hpp"
 
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -37,6 +39,11 @@ struct EmittedIr {
   std::unique_ptr<llvm::Module> module;
 };
 
+// Called while a module is optimized, with its report and a low estimate of the
+// final instruction count, 0 while that is unknown. Returning true abandons the
+// module: optimize then succeeds without IR.
+using OptimizePreview = std::function<bool(const RecoveryReport&, std::uint64_t instructions)>;
+
 // Targets of indirect JMPs, by JMP address.
 using JumpTargets = std::map<Va, std::vector<Va>>;
 
@@ -53,7 +60,8 @@ public:
                          const LiftOptions& options = {}) const;
   Result<EmittedIr> emitPaths(const PeImage& image, Va entry, LiftLimits limits,
                               const LiftOptions& options, bool allow_runtime_joins) const;
-  Result<OptimizedIr> optimize(EmittedIr emitted, Va entry) const;
+  Result<OptimizedIr> optimize(EmittedIr emitted, Va entry,
+                               const OptimizePreview& abandon = {}) const;
   Result<OptimizedIr> optimize(std::string_view raw_ir, Va entry) const;
 
 private:

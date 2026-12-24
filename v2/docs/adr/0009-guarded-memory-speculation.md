@@ -156,6 +156,12 @@ unchanged. The recovery report's `recover_dispatch` tells which one was used.
 Static lifts, dispatch profiles and unresolved indirect CALLs alone never
 trigger the second lift.
 
+The second lift starts as soon as its reason is certain: before the first result
+is optimized for an unresolved JMP, and after the first cleanup passes for size,
+when even a third of the remaining code is oversized. If it wins, the first
+result is not optimized further. If it does not, optimization continues, and the
+final size decides as described above.
+
 ## Consequences
 
 Without ADR 0012 opt-in, lifted code never computes with a speculative value

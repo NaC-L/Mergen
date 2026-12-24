@@ -9423,12 +9423,16 @@ bool rebaseHostAddresses(llvm::Function& function) {
   return changed;
 }
 
-Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry) {
+Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
+                                   const OptimizePreview& abandon = {}) {
   RecoveryReport recovery;
   recovery.entry = entry;
   if (!readReportMetadata(module, recovery) || !collectGuestBlocks(module, recovery, false)) {
     return Result<OptimizedIr>::failure(irError(
         DiagnosticCode::IrVerificationFailed, entry, "invalid emitted recovery metadata"));
+  }
+  if (abandon && abandon(recovery, 0)) {
+    return Result<OptimizedIr>::success(OptimizedIr{{}, std::move(recovery), 0});
   }
 
   llvm::LoopAnalysisManager loop_analyses;
@@ -9486,6 +9490,12 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry) {
   if (rebase()) {
     scalar_cleanup(true);
   }
+  // Separate paths are still separate here, while unrolled constant work is
+  // gone. The remaining passes have been seen to shrink this up to 2.6 times.
+  constexpr unsigned kRemainingShrink = 3;
+  if (abandon && abandon(recovery, module.getInstructionCount() / kRemainingShrink)) {
+    return Result<OptimizedIr>::success(OptimizedIr{{}, std::move(recovery), 0});
+  }
   recover(false);
   module_analyses.invalidate(module, llvm::PreservedAnalyses::none());
   auto pipeline = pass_builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
@@ -9525,8 +9535,9 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry) {
 
 } // namespace
 
-Result<OptimizedIr> IrEmitter::optimize(EmittedIr emitted, Va entry) const {
-  return optimizeModule(*emitted.module, entry);
+Result<OptimizedIr> IrEmitter::optimize(EmittedIr emitted, Va entry,
+                                        const OptimizePreview& abandon) const {
+  return optimizeModule(*emitted.module, entry, abandon);
 }
 
 Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const {
