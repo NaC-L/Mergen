@@ -7393,9 +7393,166 @@ namespace {
 
 enum class LoopJoins { Disabled, CycleLocal, RuntimeParent };
 
+// Instructions reached from an address without entering calls, as stored in the
+// file. Node 0 stands for every path that leaves this region, node 1 is the root.
+struct StaticGraph {
+  static constexpr std::size_t exit = 0;
+  static constexpr std::size_t root = 1;
+  std::vector<std::uint64_t> addresses{0};
+  std::vector<std::vector<std::size_t>> successors{{}};
+  std::vector<std::size_t> divisions; // Nodes that can fault on every execution.
+};
+
+StaticGraph decodeAhead(const PeImage& image, const Decoder& decoder, Va start) {
+  constexpr std::size_t max_nodes = 32768;
+  constexpr std::size_t exit = StaticGraph::exit;
+  StaticGraph graph;
+  auto& [addresses, successors, divisions] = graph;
+  std::unordered_map<std::uint64_t, std::size_t> index;
+  const auto nodeAt = [&](std::uint64_t address) {
+    if (const auto found = index.find(address); found != index.end()) {
+      return found->second;
+    }
+    if (addresses.size() == max_nodes) {
+      return exit;
+    }
+    index.emplace(address, addresses.size());
+    addresses.push_back(address);
+    successors.emplace_back();
+    return addresses.size() - 1;
+  };
+  nodeAt(start.value);
+  for (std::size_t node = StaticGraph::root; node < addresses.size(); ++node) { // Breadth first.
+    const Va address{addresses[node]};
+    const auto bytes = image.bytesFromVa(address, Decoder::maximumInstructionLength);
+    std::vector<std::size_t> next{exit};
+    if (bytes && image.readCodeVa(address, 1)) {
+      if (const auto decoded = decoder.decode(bytes.value(), address)) {
+        const DecodedInstruction& instruction = decoded.value();
+        const std::uint64_t following = address.value + instruction.length;
+        if (instruction.flow == FlowKind::Fallthrough &&
+            !isFaultTerminator(instruction.opcode)) {
+          next = {nodeAt(following)};
+          if (instruction.opcode == Opcode::Div || instruction.opcode == Opcode::Idiv) {
+            divisions.push_back(node);
+          }
+        } else if (instruction.flow == FlowKind::DirectBranch) {
+          next = {nodeAt(instruction.target->value)};
+        } else if (instruction.flow == FlowKind::ConditionalBranch) {
+          next = {nodeAt(instruction.target->value), nodeAt(following)};
+        }
+      }
+    }
+    successors[node] = std::move(next);
+  }
+  return graph;
+}
+
+std::vector<std::vector<std::size_t>> predecessorsOf(const StaticGraph& graph) {
+  std::vector<std::vector<std::size_t>> predecessors(graph.addresses.size());
+  for (std::size_t node = StaticGraph::root; node < graph.successors.size(); ++node) {
+    for (const std::size_t next : graph.successors[node]) {
+      predecessors[next].push_back(node);
+    }
+  }
+  return predecessors;
+}
+
+// The fewest instructions a path from each address executes before it can end.
+// Holds while the code in the image is unmodified.
+std::unordered_map<std::uint64_t, std::uint64_t> exitDistances(const PeImage& image,
+                                                               const Decoder& decoder,
+                                                               Va entry) {
+  const StaticGraph graph = decodeAhead(image, decoder, entry);
+  auto predecessors = predecessorsOf(graph);
+  std::vector<std::size_t>& exits = predecessors[StaticGraph::exit];
+  exits.insert(exits.end(), graph.divisions.begin(), graph.divisions.end());
+  std::unordered_map<std::uint64_t, std::uint64_t> distances;
+  std::vector<std::size_t> reached{StaticGraph::exit};
+  std::uint64_t distance = 0;
+  while (!reached.empty()) {
+    ++distance;
+    std::vector<std::size_t> next;
+    for (const std::size_t node : reached) {
+      for (const std::size_t previous : predecessors[node]) {
+        if (distances.emplace(graph.addresses[previous], distance).second) {
+          next.push_back(previous);
+        }
+      }
+    }
+    reached = std::move(next);
+  }
+  return distances;
+}
+
+// The first address every path from both arms of a conditional branch reaches,
+// found by decoding ahead: its immediate post-dominator. Only a hint for where
+// to merge, so code that changes at runtime cannot make the lift wrong.
+std::optional<Va> rejoinAddress(const PeImage& image, const Decoder& decoder,
+                                const DecodedInstruction& branch) {
+  constexpr std::size_t exit = StaticGraph::exit;
+  constexpr std::size_t root = StaticGraph::root;
+  constexpr std::size_t undefined = std::numeric_limits<std::size_t>::max();
+  const StaticGraph graph = decodeAhead(image, decoder, branch.address);
+  const auto& addresses = graph.addresses;
+  const auto& successors = graph.successors;
+
+  // Dominators of the reversed graph, rooted at `exit`.
+  const auto predecessors = predecessorsOf(graph);
+  std::vector<std::size_t> postorder;
+  std::vector<std::size_t> number(addresses.size(), undefined);
+  std::vector<std::pair<std::size_t, std::size_t>> stack{{exit, 0}};
+  std::vector<bool> visited(addresses.size());
+  visited[exit] = true;
+  while (!stack.empty()) {
+    auto& [node, edge] = stack.back();
+    if (edge < predecessors[node].size()) {
+      const std::size_t previous = predecessors[node][edge++];
+      if (!visited[previous]) {
+        visited[previous] = true;
+        stack.push_back({previous, 0});
+      }
+      continue;
+    }
+    number[node] = postorder.size();
+    postorder.push_back(node);
+    stack.pop_back();
+  }
+  std::vector<std::size_t> immediate(addresses.size(), undefined);
+  immediate[exit] = exit;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (auto item = std::next(postorder.rbegin()); item != postorder.rend(); ++item) {
+      std::size_t common = undefined;
+      for (std::size_t next : successors[*item]) {
+        if (immediate[next] == undefined) {
+          continue;
+        }
+        for (; common != undefined && common != next;) {
+          if (number[common] < number[next]) {
+            common = immediate[common];
+          } else {
+            next = immediate[next];
+          }
+        }
+        common = next;
+      }
+      if (common != undefined && immediate[*item] != common) {
+        immediate[*item] = common;
+        changed = true;
+      }
+    }
+  }
+  if (immediate[root] == undefined || immediate[root] == exit) {
+    return std::nullopt;
+  }
+  return Va{addresses[immediate[root]]};
+}
+
 Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
                                    const LiftOptions& options, LoopJoins joins,
-                                   const JumpTargets& known_jumps, bool route_returns) {
+                                   const JumpTargets& known_jumps, bool route_returns,
+                                   bool stop_when_certain) {
   const bool runtime_joins = joins != LoopJoins::Disabled;
   const bool profiled = !options.dispatch_targets.empty();
   if (limits.max_instructions == std::numeric_limits<std::uint64_t>::max() ||
@@ -7460,6 +7617,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     std::uint64_t generic_call_continuation = 0;
     std::size_t generic_constant_context = 0;
     std::size_t header_key = 0;
+    std::uint64_t exit_distance = 0; // Visits this path needs at least, if known.
   };
   ConditionNumbers condition_numbers;
   std::vector<Visit> pending;
@@ -8098,6 +8256,13 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
 
 
   Decoder decoder;
+  // Without joins every pending path is lifted to its own end, so the sum of
+  // their shortest ways out is work this attempt cannot avoid.
+  std::unordered_map<std::uint64_t, std::uint64_t> exit_distances;
+  if (stop_when_certain) {
+    exit_distances = exitDistances(image, decoder, entry);
+  }
+  std::uint64_t unavoidable_visits = 0; // Sum of exit_distance over `pending`.
   std::map<std::uint64_t, std::uint8_t> decoded_ranges;
   bool has_return = false;
   if (profiled) {
@@ -8150,6 +8315,14 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     } else {
       visit = std::move(pending.back());
       pending.pop_back();
+      // Paths may run code they have stored, which the distances do not cover.
+      if (visits + unavoidable_visits > limits.max_instructions &&
+          lifter.absoluteWrites().empty()) {
+        return Result<EmittedIr>::failure(makeError(
+            DiagnosticStage::LiftService, DiagnosticCode::LiftInstructionLimitExceeded,
+            visit.address, "remaining paths cannot finish within the configured instruction limit"));
+      }
+      unavoidable_visits -= visit.exit_distance;
     }
     const Va address = visit.address;
     if (!context_reuse) {
@@ -8705,6 +8878,11 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         pending.push_back({destination, edge.block, lifter.snapshot(), std::move(returns),
                            std::move(constraints), current_history, runtime_edges, visit.region,
                            lifter.hintSnapshot(), edge.hint_context});
+        if (stop_when_certain) {
+          const auto known = exit_distances.find(destination.value);
+          pending.back().exit_distance = known == exit_distances.end() ? 1 : known->second;
+          unavoidable_visits += pending.back().exit_distance;
+        }
       }
     };
     if (instruction.flow == FlowKind::Interrupt) {
@@ -9116,8 +9294,12 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
                        result.error().code == DiagnosticCode::LiftByteLimitExceeded);
   };
   const auto attempt = [&](LoopJoins joins) {
+    // Stopping early can report the limit where lifting on would have met another
+    // error, so it is used only when no other strategy depends on which it was.
+    const bool stop_when_certain = joins == LoopJoins::Disabled && !allow_runtime_joins &&
+                                   options.dispatch_targets.empty();
     return emitPathsAttempt(image, entry, limits, options, joins, known_jumps_,
-                            !automatic_retry_);
+                            !automatic_retry_, stop_when_certain);
   };
   if (!allow_runtime_joins || !automatic_retry_) {
     auto separate = attempt(LoopJoins::Disabled);
