@@ -2381,10 +2381,11 @@ public:
         builder_(context, llvm::ConstantFolder{}, llvm::IRBuilderCallbackInserter(
             [this](llvm::Instruction* instruction) {
               if (guest_ != nullptr) {
-                instruction->setMetadata("mergen.guest", guest_);
+                guest_log_.emplace_back(instruction, guest_);
               }
             })),
-        options_(options), hints_(options.recover_dispatch) {
+        guest_kind_(context.getMDKindID("mergen.guest")), options_(options),
+        hints_(options.recover_dispatch) {
     llvm::PointerType* const pointer = llvm::PointerType::getUnqual(context);
     llvm::FunctionType* const function_type =
         llvm::FunctionType::get(builder_.getInt32Ty(), {pointer, pointer}, false);
@@ -2485,13 +2486,25 @@ public:
   void erasePendingExit(llvm::BasicBlock* block) {
     llvm::Instruction* const exit = block->getTerminator();
     pending_events_.erase(exit);
-    exit->eraseFromParent();
+    // guest_log_ still points at it, so it is freed only after publication.
+    exit->removeFromParent();
+    retired_.emplace_back(exit);
   }
 
   // Finalizes metadata and publishes private live state through one epilogue.
   // Host-record lifts only need metadata finalization.
   void publishLiveState() {
     GuestScope auxiliary(*this, nullptr);
+    for (const auto& [instruction, guest] : guest_log_) {
+      instruction->setMetadata(guest_kind_, guest);
+    }
+    guest_log_.clear();
+    // In creation order, so a source that is itself a copy is already tagged.
+    for (const auto& [copy, source] : guest_copies_) {
+      copy->setMetadata(guest_kind_, source->getMetadata(guest_kind_));
+    }
+    guest_copies_.clear();
+    retired_.clear();
     // Materialize each tuple once after all routing arms and late activations.
     for (const auto& [terminator, records] : pending_events_) {
       terminator->setMetadata(
@@ -4268,6 +4281,12 @@ private:
   llvm::Module& module_;
   llvm::MDNode* guest_ = nullptr;
   std::map<std::uint64_t, llvm::MDNode*> guests_;
+  // Guest instruction of each emitted instruction. LLVM keeps attachments in a
+  // hash table, which is wasted work for the many lifts that are discarded at a
+  // limit, so publishLiveState() attaches them once the lift is complete.
+  std::vector<std::pair<llvm::Instruction*, llvm::MDNode*>> guest_log_;
+  std::vector<std::pair<llvm::Instruction*, const llvm::Instruction*>> guest_copies_;
+  std::vector<llvm::unique_value> retired_;
   llvm::DenseMap<llvm::Instruction*, llvm::SmallVector<llvm::Metadata*, 4>> pending_events_;
   llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderCallbackInserter> builder_;
   llvm::Function* function_ = nullptr;
@@ -4301,6 +4320,7 @@ private:
   bool track_memory_facts_ = false;
   bool always_faults_ = false;
   std::vector<std::pair<std::uint64_t, unsigned>> absolute_writes_;
+  unsigned guest_kind_;
   const LiftOptions& options_;
   DispatchHints hints_;
 };
