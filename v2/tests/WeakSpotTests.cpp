@@ -453,6 +453,20 @@ std::vector<Case> cases() {
       {{0, 1}, {1, 2}, {2, 3}, {3, 0}},
       returns({0x140001040, 0x14000104f, 0x140001b90, 0x140001040}))
       .map_image = true;
+  // switch (ecx & 3): case 1 leads to a second switch, the others straight to a
+  // loop on (edx & 3) + 1. The search for targets must not spend its allowance
+  // on that loop before it has seen the second switch.
+  auto& beside_loop = run(
+      "switch_beside_loop_recovered", Config::GuardedFlat,
+      makePe(hex("89c84881ec0002000083e003488d0d09000000486304814801c8ffe01000000015000000"
+                 "5100000056000000e94600000083e003488d0d09000000486304814801c8ffe010000000"
+                 "150000001a0000001f000000e90f000000e90a000000e905000000e900000000"
+                 "e90a000000e905000000e9000000004189d54183e50341ffc541ffcd0f85f7ffffff"
+                 "4881c400020000c3")),
+      {{0, 0}, {1, 3}, {2, 1}, {3, 2}},
+      returns({0x14000102c, 0x140001059, 0x14000106d, 0x140001072}));
+  beside_loop.recover_dispatch = true;
+  beside_loop.map_image = true;
   // switch (ecx & 3); a loop on (edx & 3) + 1; switch (edx & 3)
   run("switch_after_loop_recovered", Config::Guarded,
       makePe(hex("4531d289c883e0034c8d0509000000496304804c01c0ffe010000000160000001c00000021"

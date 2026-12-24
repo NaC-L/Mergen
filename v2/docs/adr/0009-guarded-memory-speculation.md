@@ -124,8 +124,9 @@ or unrolling the table. File words are demand-loaded and IAT bytes
 remain excluded. Unknown aliases retain historical guesses, never memory facts.
 Pure witness work is bounded by the existing instruction allowance; exhaustion
 leaves real target fallbacks and does not claim complete recovery. At a branch
-the witnesses cannot decide, the edge leaving a loop is explored before the edge
-repeating it, so a loop that never settles cannot starve the code after it.
+the witnesses cannot decide, an edge that repeats a loop waits until no other
+witness is left, and waiting loops take turns, so a loop that never settles
+cannot starve the code after it or beside it.
 
 Stale stores, aliases, callbacks or file bytes can make a witness inaccurate.
 Runtime equality prevents it from overriding the actual transfer, but optional

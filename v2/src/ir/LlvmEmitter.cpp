@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <compare>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -7622,6 +7623,10 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
            GenericRegion> generic_regions;
   std::vector<GenericKey> context_pending;
   std::vector<HintWork> hint_pending;
+  // Further trips of loops the witnesses cannot decide, oldest first. Each trip
+  // yields new witnesses, so such a loop would use up the whole allowance if it
+  // ran while other code still waits.
+  std::deque<HintWork> hint_repeats;
   std::vector<HintHistory> hint_history;
   std::set<std::tuple<std::uint64_t, std::size_t, std::uint64_t,
                       std::uint64_t, std::size_t, std::size_t>> hint_seen;
@@ -7865,7 +7870,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     ++hint_expansions;
     const std::size_t parent = hint_history.size();
     hint_history.push_back({work.key, lifter.hintLoopSeed(), work.parent});
-    const auto send = [&](GenericKey destination, DispatchHints::State state) {
+    const auto send = [&](GenericKey destination, DispatchHints::State state,
+                          bool undecided = false) {
       if (!state) {
         return;
       }
@@ -7874,6 +7880,10 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
            ancestor = hint_history[ancestor].parent) {
         if (hint_history[ancestor].key == destination) {
           state = lifter.loopHint(hint_history[ancestor].seed, image);
+          if (undecided && state) {
+            hint_repeats.push_back({destination, std::move(state), parent});
+            return;
+          }
           break;
         }
       }
@@ -7982,28 +7992,11 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       if (node.edges.size() == 2) {
         const auto selected = lifter.hintPredicate(node.predicate);
         const auto state = work.state;
-        const auto repeats = [&](const GenericKey& destination) {
-          for (std::size_t ancestor = parent; ancestor != no_history;
-               ancestor = hint_history[ancestor].parent) {
-            if (hint_history[ancestor].key == destination) {
-              return true;
-            }
-          }
-          return false;
-        };
-        if (!selected && repeats(node.edges[0]) && !repeats(node.edges[1])) {
-          // The work list is a stack. A loop whose exit stays undecided yields
-          // new witnesses on every trip and would use up the whole allowance,
-          // so queue the exit last to visit it first.
-          send(node.edges[0], state);
-          send(node.edges[1], state);
-          return;
-        }
         if (!selected || !*selected) {
-          send(node.edges[1], state);
+          send(node.edges[1], state, !selected);
         }
         if (!selected || *selected) {
-          send(node.edges[0], state);
+          send(node.edges[0], state, !selected);
         }
         return;
       }
@@ -8129,6 +8122,10 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       context_reuse = true;
     } else if (pending.empty()) {
       advanceHint();
+      if (hint_pending.empty() && !hint_repeats.empty()) {
+        hint_pending.push_back(std::move(hint_repeats.front()));
+        hint_repeats.pop_front();
+      }
       continue;
     } else {
       visit = std::move(pending.back());
