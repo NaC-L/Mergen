@@ -89,6 +89,17 @@ target_compile_definitions(mergen_v2_weak_spots_tests PRIVATE ${LLVM_DEFINITIONS
 target_link_libraries(mergen_v2_weak_spots_tests PRIVATE ${mergen_v2_jit_libraries})
 set_tests_properties(weak_spots PROPERTIES TIMEOUT 300)
 
+# On-demand comparison with the host CPU on random programs; see
+# tests/native_fuzz.py. Guest code runs at fixed addresses from 0x140000000, so
+# the executable itself is linked elsewhere.
+if(WIN32)
+    add_executable(mergen_v2_native_fuzz EXCLUDE_FROM_ALL tests/NativeFuzz.cpp)
+    target_include_directories(mergen_v2_native_fuzz SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+    target_compile_definitions(mergen_v2_native_fuzz PRIVATE ${LLVM_DEFINITIONS})
+    target_link_libraries(mergen_v2_native_fuzz PRIVATE mergen_v2_core ${mergen_v2_jit_libraries})
+    target_link_options(mergen_v2_native_fuzz PRIVATE /BASE:0x7FF600000000 /STACK:0x20000000,0x4000000)
+endif()
+
 # Protected sample binaries are local-only (see .gitignore). Each suite is
 # registered when its fixture directory exists; an incomplete directory still
 # fails its tests rather than skipping them.
