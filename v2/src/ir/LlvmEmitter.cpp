@@ -9413,8 +9413,13 @@ void StateLifter::returnToAncestor(const DecodedInstruction& instruction,
   before_ = current_;
   llvm::Value* const old_rsp = read64(Gpr::Rsp);
   llvm::Value* const guest_return = load(old_rsp, RegisterWidth::Bits64);
-  exitIf(builder_.CreateICmpNE(guest_return, builder_.getInt64(continuation.value)),
-         LiftExitCode::ReturnAddressMismatch);
+  // Static mode reads the tracked constant itself, which cannot differ.
+  llvm::Value* const mismatch =
+      builder_.CreateICmpNE(guest_return, builder_.getInt64(continuation.value));
+  if (const auto* known = llvm::dyn_cast<llvm::ConstantInt>(mismatch);
+      known == nullptr || !known->isZero()) {
+    exitIf(mismatch, LiftExitCode::ReturnAddressMismatch);
+  }
   write(RegisterOperand{Gpr::Rsp, RegisterWidth::Bits64},
         builder_.CreateAdd(old_rsp, builder_.getInt64(returnPopBytes(instruction))));
   builder_.CreateAlignedStore(builder_.getInt32(call_depth), call_depth_,
@@ -11382,7 +11387,14 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         visit.returns.pop_back();
         const Successor edge = successor(continuation, visit.returns, false,
                                          returnPopBytes(instruction));
-        lifter.returnFromCall(instruction, {{continuation.value, edge.block}}, nullptr);
+        if (tracked_return != nullptr && options.mode == LiftMode::Static) {
+          // The slot holds this continuation and `returns` is the exact shadow
+          // stack, so comparing them at runtime could only repeat the proof.
+          lifter.returnToAncestor(instruction, continuation,
+                                  static_cast<std::uint32_t>(visit.returns.size()), edge.block);
+        } else {
+          lifter.returnFromCall(instruction, {{continuation.value, edge.block}}, nullptr);
+        }
         enqueue(continuation, edge, std::move(visit.returns), std::move(visit.constraints));
       }
       continue;
