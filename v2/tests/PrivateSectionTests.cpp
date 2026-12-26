@@ -386,6 +386,16 @@ join:
        "rot.arm:\n  store i64 %rot.a, ptr %a\n  br label %enc.join\n"
        "add.arm:\n  store i64 %add.a, ptr %a\n  br label %enc.join\n"
        "enc.join:\n", 5},
+      {"store behind a contradictory branch", "  store i64 %plain2, ptr %q\n",
+       "  store i64 %plain2, ptr %q\n  br i1 %choose, label %chosen, label %rest\n"
+       "chosen:\n  %agrees = icmp eq i64 %first, 16\n"
+       "  br i1 %agrees, label %rest, label %impossible\n"
+       "impossible:\n  store i64 917, ptr %p\n  br label %rest\n"
+       "rest:\n", 4},
+      {"store behind a possible branch", "  store i64 %plain2, ptr %q\n",
+       "  store i64 %plain2, ptr %q\n  br i1 %mode.second, label %rest, label %possible\n"
+       "possible:\n  store i64 %plain1, ptr %p\n  br label %rest\n"
+       "rest:\n", 5},
       {"read before inverse", "  %c1 = load i64, ptr %p\n",
        "  %c1 = load i64, ptr %p\n  store i64 %c1, ptr %b.input\n"},
       {"mismatched key", "  %k1 = mul i64 %k1.wide, 524299",

@@ -76,6 +76,8 @@ If a private slot holds a reversibly encoded value, the optimizer can store
 the original value and drop the inverse write instead. It does this only when
 the control-flow edges prove that the load and inverse use the same slot, key
 and encoding, with no intervening write or other read of the encoded bytes.
+It then also removes the branches that this proof showed to be contradictory,
+because their writes would keep every slot they might name.
 
 ADR 0017 runtime headers discard old conditional constraints and arbitrary
 pre-loop store/image history, keeping `image_memory_unknown=true`. Static mode

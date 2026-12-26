@@ -324,6 +324,7 @@ private:
   void observeInverse(Instruction& instruction, Path reach);
   Path matchInverse(const Inverse& inverse, const Encoding& encoding, unsigned result_bits);
   bool onlyRewrittenUses(Instruction* value, Path encrypted, unsigned depth = 0);
+  void removeImpossibleEdges();
   Value* encryption(StoreInst& store, const Choices<Value*>& arms);
   Path sameKey(const Key& left, const Key& right, unsigned bits);
   std::uint64_t width(Instruction* access) const {
@@ -1003,6 +1004,28 @@ bool SlotProof::onlyRewrittenUses(Instruction* value, Path encrypted, unsigned d
   return !paths_.failed;
 }
 
+// The proof skips blocks that only contradictory branch outcomes reach. Their
+// accesses would still keep every slot they may name alive.
+void SlotProof::removeImpossibleEdges() {
+  for (BasicBlock& block : function_) {
+    auto* const branch = dyn_cast<BranchInst>(block.getTerminator());
+    if (branch == nullptr || !branch->isConditional() ||
+        branch->getSuccessor(0) == branch->getSuccessor(1) || reached_.lookup(&block) == never) {
+      continue;
+    }
+    for (const unsigned index : {0u, 1u}) {
+      BasicBlock* const target = branch->getSuccessor(index);
+      if (edge(&block, target) == never) {
+        target->removePredecessor(&block, true);
+        IRBuilder<>(branch).CreateBr(branch->getSuccessor(1 - index));
+        branch->eraseFromParent();
+        break;
+      }
+    }
+  }
+  removeUnreachableBlocks(function_);
+}
+
 bool SlotProof::run() {
   size_ = layout_.getTypeAllocSize(allocation_.getAllocatedType()).getFixedValue();
   if (size_ == 0 || size_ > 4096 || !collectAccesses()) {
@@ -1115,6 +1138,7 @@ bool SlotProof::run() {
     dead.emplace_back(expression);
   }
   RecursivelyDeleteTriviallyDeadInstructionsPermissive(dead);
+  removeImpossibleEdges();
   return true;
 }
 
