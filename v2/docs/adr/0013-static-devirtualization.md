@@ -193,8 +193,9 @@ as their XOR when that lets something cancel.
 A VM can pick a slot, the key of its contents, and how they are encoded with one
 branch, so no single choice cancels. The simplifier therefore also runs the
 function on up to 1,024 made-up inputs and notes which constant or earlier value
-each value always equaled. That only picks what to prove; nothing is replaced
-because inputs agreed. There are two proofs:
+each value always equaled. More inputs, up to 65,536 in all, then drop guesses
+that only fail on rare paths, because failed proofs are slow. That only picks
+what to prove; nothing is replaced because inputs agreed. There are two proofs:
 
 - Two values made of the same few leaves by sums, bitwise operations, left
   shifts and casts are compared one bit at a time from the lowest, for every

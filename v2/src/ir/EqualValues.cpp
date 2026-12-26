@@ -4,6 +4,7 @@
 #include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/bit.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -11,10 +12,11 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/MathExtras.h>
 
 #include <algorithm>
 #include <array>
-#include <random>
+#include <unordered_map>
 #include <utility>
 
 namespace mergen::v2 {
@@ -22,139 +24,35 @@ namespace {
 
 using llvm::APInt;
 
+constexpr unsigned kWordBits = 64;
+
+// The next number of a sequence that starts anywhere (SplitMix64).
+std::uint64_t next(std::uint64_t& random) {
+  random += 0x9e3779b97f4a7c15ULL;
+  std::uint64_t mixed = random;
+  mixed = (mixed ^ (mixed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  mixed = (mixed ^ (mixed >> 27)) * 0x94d049bb133111ebULL;
+  return mixed ^ (mixed >> 31);
+}
+
 // A value nothing is known about: often one that takes a rare path.
-APInt invented(unsigned width, unsigned input, std::mt19937_64& random) {
-  constexpr unsigned max_random_bits = 64;
+std::uint64_t invented(unsigned width, std::uint64_t input, std::uint64_t& random) {
   static constexpr std::array<std::int64_t, 12> kCorners{0, 1, 2, 3, 7, 8, 16, 31, 32, -1, -2, -8};
-  const APInt any(width, random());
+  width = std::min(width, kWordBits);
+  const std::uint64_t mask = llvm::maskTrailingOnes<std::uint64_t>(width);
+  const std::uint64_t any = next(random);
   switch (input % 8) {
   case 0:
-    return APInt(max_random_bits, static_cast<std::uint64_t>(kCorners[random() % kCorners.size()]),
-                 true)
-        .sextOrTrunc(width);
+    return static_cast<std::uint64_t>(kCorners[any % kCorners.size()]) & mask;
   case 1:
-    return any.lshr(std::min(width - std::min(width, 8U), width - 1));
+    return any & mask & 0xff;
   case 2:
-    return any.lshr(std::min(width - std::min(width, 16U), width - 1));
+    return any & mask & 0xffff;
   case 3:
-    return APInt(width, 1).shl(static_cast<unsigned>(random() % width));
+    return std::uint64_t{1} << (any % width);
   default:
-    return any;
+    return any & mask;
   }
-}
-
-std::optional<APInt> computeBinary(const llvm::Instruction& instruction, const APInt& left,
-                                   const APInt& right) {
-  using llvm::Instruction;
-  switch (instruction.getOpcode()) {
-  case Instruction::Add:
-    return left + right;
-  case Instruction::Sub:
-    return left - right;
-  case Instruction::Mul:
-    return left * right;
-  case Instruction::And:
-    return left & right;
-  case Instruction::Or:
-    return left | right;
-  case Instruction::Xor:
-    return left ^ right;
-  default:
-    break;
-  }
-  if (instruction.isShift()) {
-    if (right.uge(left.getBitWidth())) {
-      return std::nullopt;
-    }
-    return instruction.getOpcode() == Instruction::Shl    ? left.shl(right)
-           : instruction.getOpcode() == Instruction::LShr ? left.lshr(right)
-                                                          : left.ashr(right);
-  }
-  if (right.isZero()) {
-    return std::nullopt;
-  }
-  switch (instruction.getOpcode()) {
-  case Instruction::UDiv:
-    return left.udiv(right);
-  case Instruction::URem:
-    return left.urem(right);
-  case Instruction::SDiv:
-    return left.sdiv(right);
-  case Instruction::SRem:
-    return left.srem(right);
-  default:
-    return std::nullopt;
-  }
-}
-
-// The result of a pure integer operation, or nullopt to make one up.
-std::optional<APInt>
-compute(const llvm::Instruction& instruction,
-        const std::function<std::optional<APInt>(const llvm::Value*)>& known) {
-  using llvm::Instruction;
-  const auto operand = [&](unsigned index) { return known(instruction.getOperand(index)); };
-  if (const auto* const select = llvm::dyn_cast<llvm::SelectInst>(&instruction)) {
-    const auto condition = known(select->getCondition());
-    return condition ? known(condition->isZero() ? select->getFalseValue()
-                                                 : select->getTrueValue())
-                     : std::nullopt;
-  }
-  if (const auto* const call = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction)) {
-    const auto id = call->getIntrinsicID();
-    if (id != llvm::Intrinsic::fshl && id != llvm::Intrinsic::fshr &&
-        id != llvm::Intrinsic::ctpop) {
-      return std::nullopt;
-    }
-    const auto high = operand(0);
-    if (!high) {
-      return std::nullopt;
-    }
-    const unsigned width = high->getBitWidth();
-    if (id == llvm::Intrinsic::ctpop) {
-      return APInt(width, high->popcount());
-    }
-    const auto low = operand(1);
-    const auto distance = operand(2);
-    if (!low || !distance) {
-      return std::nullopt;
-    }
-    const auto amount = static_cast<unsigned>(distance->urem(width));
-    if (id == llvm::Intrinsic::fshl) {
-      return amount == 0 ? *high : high->shl(amount) | low->lshr(width - amount);
-    }
-    return amount == 0 ? *low : high->shl(width - amount) | low->lshr(amount);
-  }
-  if (!llvm::isa<llvm::BinaryOperator, llvm::CastInst, llvm::ICmpInst, llvm::FreezeInst>(
-          instruction)) {
-    return std::nullopt;
-  }
-  const auto left = operand(0);
-  if (!left) {
-    return std::nullopt;
-  }
-  switch (instruction.getOpcode()) {
-  case Instruction::Freeze:
-    return left;
-  case Instruction::Trunc:
-    return left->trunc(instruction.getType()->getIntegerBitWidth());
-  case Instruction::ZExt:
-    return left->zext(instruction.getType()->getIntegerBitWidth());
-  case Instruction::SExt:
-    return left->sext(instruction.getType()->getIntegerBitWidth());
-  default:
-    break;
-  }
-  if (llvm::isa<llvm::CastInst>(instruction)) {
-    return std::nullopt;
-  }
-  const auto right = operand(1);
-  if (!right) {
-    return std::nullopt;
-  }
-  if (const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction)) {
-    return APInt(1, llvm::ICmpInst::compare(*left, *right, compare->getPredicate()) ? 1 : 0);
-  }
-  return computeBinary(instruction, *left, *right);
 }
 
 // Computes two values one bit at a time from the lowest, for every combination
@@ -381,164 +279,452 @@ SampledValues::SampledValues(const llvm::Function& function) : function_(functio
   constexpr std::size_t max_samples = std::size_t{1} << 23; // 64 MiB of values.
   constexpr std::size_t max_inputs = 1024;
   constexpr std::size_t min_inputs = 128;
-  constexpr unsigned max_width = 64;
-  llvm::ReversePostOrderTraversal<const llvm::Function*> order(&function);
-  for (const llvm::BasicBlock* block : order) {
-    order_.try_emplace(block, static_cast<unsigned>(order_.size()));
-    for (const llvm::Instruction& instruction : *block) {
-      if (instruction.getType()->isIntegerTy() &&
-          instruction.getType()->getIntegerBitWidth() <= max_width) {
-        numbers_.try_emplace(&instruction, static_cast<unsigned>(instructions_.size()));
-        instructions_.push_back(const_cast<llvm::Instruction*>(&instruction));
-      }
-    }
-  }
-  if (instructions_.empty() || max_samples / instructions_.size() < min_inputs) {
+  constexpr std::size_t max_steps = std::size_t{1} << 28;
+  constexpr std::size_t max_confirming = std::size_t{1} << 16;
+  number();
+  if (steps_.empty() || max_samples / steps_.size() < min_inputs) {
     return;
   }
-  inputs_ = static_cast<unsigned>(std::min(max_inputs, max_samples / instructions_.size()));
-  words_ = (inputs_ + 63) / 64;
-  values_.resize(instructions_.size() * inputs_);
-  ran_.resize(instructions_.size() * words_);
-  for (unsigned input = 0; input < inputs_; ++input) {
-    run(input);
+  const std::size_t inputs = std::min(max_inputs, max_samples / steps_.size());
+  std::vector<std::uint64_t> values(steps_.size() * inputs); // By step, then input.
+  ran_.assign(blocks_.size(), std::vector<std::uint64_t>((inputs + 63) / 64));
+  std::size_t work = 0;
+  for (std::size_t input = 0; input < inputs; ++input) {
+    work += run(input, [&](unsigned block) {
+      ran_[block][input / 64] |= std::uint64_t{1} << (input % 64);
+      for (unsigned step = blocks_[block].first; step < blocks_[block].last; ++step) {
+        values[step * inputs + input] = now_[step];
+      }
+    });
+  }
+  guess(inputs, values);
+  // Failed proofs are slow, and a rare path can still tell values apart. This
+  // takes about max_steps, as paths differ in length.
+  const std::size_t confirming =
+      std::min(max_confirming, max_steps / std::max<std::size_t>(work / inputs, 1));
+  for (std::size_t input = inputs; input < confirming; ++input) {
+    run(input, [&](unsigned block) { confirm(block); });
   }
 }
 
-// Follows one path from the entry until it returns or enters a loop again.
-void SampledValues::run(unsigned input) {
-  std::mt19937_64 random(input);
-  llvm::DenseMap<const llvm::Value*, APInt> results;
-  const std::function<std::optional<APInt>(const llvm::Value*)> known =
-      [&](const llvm::Value* value) -> std::optional<APInt> {
-    if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
-      return constant->getValue();
+void SampledValues::number() {
+  using llvm::Instruction;
+  llvm::DenseMap<const llvm::BasicBlock*, unsigned> order;
+  std::vector<const llvm::BasicBlock*> blocks;
+  for (const llvm::BasicBlock* block : llvm::ReversePostOrderTraversal(&function_)) {
+    order.try_emplace(block, static_cast<unsigned>(blocks.size()));
+    blocks.push_back(block);
+    Block& entry = blocks_.emplace_back();
+    entry.first = entry.phis = static_cast<unsigned>(steps_.size());
+    for (const Instruction& instruction : *block) {
+      if (instruction.getType()->isIntegerTy()) {
+        numbers_.try_emplace(&instruction, static_cast<unsigned>(steps_.size()));
+        Step& step = steps_.emplace_back();
+        step.instruction = &instruction;
+        step.opcode = instruction.getOpcode();
+        step.width = instruction.getType()->getIntegerBitWidth();
+        step.wide = step.width > kWordBits;
+        block_of_.push_back(order.lookup(block));
+        entry.phis += llvm::isa<llvm::PHINode>(instruction) ? 1 : 0;
+      }
     }
-    const auto found = results.find(value);
-    return found != results.end() ? std::optional(found->second) : std::nullopt;
+    entry.last = static_cast<unsigned>(steps_.size());
+  }
+  now_.resize(steps_.size());
+  const auto find = [&](const llvm::Value& value) -> std::optional<unsigned> {
+    if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(&value)) {
+      const auto [found, inserted] =
+          numbers_.try_emplace(constant, static_cast<unsigned>(now_.size()));
+      if (inserted) {
+        now_.push_back(constant->getValue().getRawData()[0]);
+        if (constant->getBitWidth() > kWordBits) {
+          wide_.try_emplace(found->second, constant->getValue());
+        }
+      }
+      return found->second;
+    }
+    const auto found = numbers_.find(&value);
+    return found != numbers_.end() ? std::optional(found->second) : std::nullopt;
   };
-  const llvm::BasicBlock* from = nullptr;
-  const llvm::BasicBlock* block = &function_.getEntryBlock();
-  while (block != nullptr) {
-    const unsigned number = order_.lookup(block);
-    const bool loop = std::any_of(llvm::pred_begin(block), llvm::pred_end(block),
-                                  [&](const llvm::BasicBlock* source) {
-                                    const auto found = order_.find(source);
-                                    return found != order_.end() && found->second >= number;
-                                  });
-    std::vector<std::pair<const llvm::Value*, APInt>> received; // All at once.
-    for (const llvm::Instruction& instruction : *block) {
-      if (!instruction.getType()->isIntegerTy()) {
-        continue;
-      }
-      const auto* const phi = llvm::dyn_cast<llvm::PHINode>(&instruction);
-      // A loop's phi is not always what it starts with.
-      auto result = phi == nullptr        ? compute(instruction, known)
-                    : from == nullptr || loop ? std::nullopt
-                                          : known(phi->getIncomingValueForBlock(from));
-      APInt value = result ? std::move(*result)
-                           : invented(instruction.getType()->getIntegerBitWidth(), input, random);
-      if (const auto found = numbers_.find(&instruction); found != numbers_.end()) {
-        values_[std::size_t{found->second} * inputs_ + input] = value.getZExtValue();
-        ran_[std::size_t{found->second} * words_ + input / 64] |= std::uint64_t{1} << (input % 64);
-      }
-      if (phi != nullptr) {
-        received.emplace_back(phi, std::move(value));
-        if (llvm::isa<llvm::PHINode>(instruction.getNextNode())) {
+  for (Step& step : steps_) {
+    const Instruction& instruction = *step.instruction;
+    const unsigned block = order.lookup(instruction.getParent());
+    if (const auto* const phi = llvm::dyn_cast<llvm::PHINode>(&instruction)) {
+      step.known = true;
+      for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
+        const auto source = order.find(phi->getIncomingBlock(index));
+        if (source == order.end()) {
           continue;
         }
+        const auto value = find(*phi->getIncomingValue(index));
+        // A loop's phi is not always what it starts with.
+        step.known &= value && source->second < block;
+        step.incoming.emplace_back(source->second, value.value_or(0));
       }
-      for (auto& [each, now] : received) {
-        results.try_emplace(each, std::move(now));
+      continue;
+    }
+    const auto* const call = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+    if (call != nullptr) {
+      step.detail = call->getIntrinsicID();
+      if (step.detail != llvm::Intrinsic::fshl && step.detail != llvm::Intrinsic::fshr &&
+          step.detail != llvm::Intrinsic::ctpop) {
+        continue;
       }
-      received.clear();
-      if (phi == nullptr) {
-        results.try_emplace(&instruction, std::move(value));
+    } else if (const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction)) {
+      step.detail = compare->getPredicate();
+    } else if (!llvm::isa<llvm::BinaryOperator, llvm::CastInst, llvm::SelectInst,
+                          llvm::FreezeInst>(instruction)) {
+      continue;
+    }
+    step.known = true;
+    const unsigned count = call != nullptr ? call->arg_size() : instruction.getNumOperands();
+    for (unsigned index = 0; index < count; ++index) {
+      const auto operand = find(*instruction.getOperand(index));
+      step.known &= operand.has_value();
+      step.operands[index] = operand.value_or(0);
+      step.wide |= step.known &&
+                   instruction.getOperand(index)->getType()->getIntegerBitWidth() > kWordBits;
+    }
+    if (step.known) {
+      step.source_width = instruction.getOperand(0)->getType()->getIntegerBitWidth();
+    }
+  }
+  for (std::size_t number = 0; number < blocks.size(); ++number) {
+    Block& block = blocks_[number];
+    const Instruction* const end = blocks[number]->getTerminator();
+    const auto next = [&](const llvm::BasicBlock* successor) { return order.lookup(successor); };
+    // The entry is never next, so it stands for the end of the path.
+    if (const auto* const branch = llvm::dyn_cast<llvm::BranchInst>(end)) {
+      if (!branch->isConditional()) {
+        block.otherwise = next(branch->getSuccessor(0));
+      } else if ((block.condition = find(*branch->getCondition()))) {
+        block.otherwise = next(branch->getSuccessor(0));
+        block.cases.emplace_back(0, next(branch->getSuccessor(1)));
+      }
+    } else if (const auto* const choice = llvm::dyn_cast<llvm::SwitchInst>(end);
+               choice != nullptr && (block.condition = find(*choice->getCondition()))) {
+      block.otherwise = next(choice->getDefaultDest());
+      for (const auto& option : choice->cases()) {
+        block.cases.emplace_back(option.getCaseValue()->getZExtValue(),
+                                 next(option.getCaseSuccessor()));
       }
     }
-    const llvm::Instruction* const end = block->getTerminator();
-    const llvm::BasicBlock* next = nullptr;
-    if (const auto* const branch = llvm::dyn_cast<llvm::BranchInst>(end)) {
-      const auto condition =
-          branch->isConditional() ? known(branch->getCondition()) : std::optional(APInt(1, 1));
-      next = condition ? branch->getSuccessor(condition->isZero() ? 1 : 0) : nullptr;
-    } else if (const auto* const choice = llvm::dyn_cast<llvm::SwitchInst>(end)) {
-      if (const auto condition = known(choice->getCondition())) {
-        next = choice->getDefaultDest();
-        for (const auto& option : choice->cases()) {
-          if (option.getCaseValue()->getValue() == *condition) {
-            next = option.getCaseSuccessor();
-          }
+  }
+}
+
+// Follows one path from the entry until it returns or enters a loop again, and
+// reports each block after its values are known. Returns how many steps it took.
+template <typename Done> std::size_t SampledValues::run(std::uint64_t input, Done done) {
+  std::uint64_t random = input;
+  std::size_t steps = 0;
+  std::vector<std::uint64_t> received; // Phis get their values all at once.
+  unsigned from = 0;
+  unsigned number = 0;
+  do {
+    const Block& block = blocks_[number];
+    received.clear();
+    std::vector<std::pair<unsigned, APInt>> received_wide;
+    for (unsigned step = block.first; step < block.phis; ++step) {
+      const Step& phi = steps_[step];
+      const auto arm = std::find_if(phi.incoming.begin(), phi.incoming.end(),
+                                    [&](const auto& incoming) { return incoming.first == from; });
+      const bool known = phi.known && arm != phi.incoming.end();
+      received.push_back(known ? now_[arm->second] : invented(phi.width, input, random));
+      if (phi.wide) {
+        received_wide.emplace_back(step, known ? wide_.at(arm->second)
+                                               : APInt(phi.width, received.back()));
+      }
+    }
+    std::copy(received.begin(), received.end(), now_.begin() + block.first);
+    for (auto& [step, value] : received_wide) {
+      wide_[step] = std::move(value);
+    }
+    for (unsigned step = block.phis; step < block.last; ++step) {
+      if (!steps_[step].wide) {
+        now_[step] = compute(steps_[step], input, random);
+        continue;
+      }
+      const unsigned width = steps_[step].width;
+      const auto value = computeWide(steps_[step]);
+      now_[step] = value ? value->getRawData()[0] : invented(width, input, random);
+      if (width > kWordBits) {
+        wide_[step] = value ? *value : APInt(width, now_[step]);
+      }
+    }
+    steps += block.last - block.first;
+    done(number);
+    unsigned next = block.otherwise;
+    if (block.condition) {
+      for (const auto& [value, target] : block.cases) {
+        next = now_[*block.condition] == value ? target : next;
+      }
+    }
+    from = number;
+    number = next;
+  } while (number > from);
+  return steps;
+}
+
+std::uint64_t SampledValues::compute(const Step& step, std::uint64_t input,
+                                     std::uint64_t& random) const {
+  using llvm::Instruction;
+  if (!step.known) {
+    return invented(step.width, input, random);
+  }
+  const unsigned width = step.width;
+  const std::uint64_t mask = llvm::maskTrailingOnes<std::uint64_t>(width);
+  const std::uint64_t a = now_[step.operands[0]];
+  const std::uint64_t b = now_[step.operands[1]];
+  const std::uint64_t c = now_[step.operands[2]];
+  switch (step.opcode) {
+  case Instruction::Add:
+    return (a + b) & mask;
+  case Instruction::Sub:
+    return (a - b) & mask;
+  case Instruction::Mul:
+    return (a * b) & mask;
+  case Instruction::And:
+    return a & b;
+  case Instruction::Or:
+    return a | b;
+  case Instruction::Xor:
+    return a ^ b;
+  case Instruction::Trunc:
+    return a & mask;
+  case Instruction::ZExt:
+  case Instruction::Freeze:
+    return a;
+  case Instruction::SExt:
+    return static_cast<std::uint64_t>(llvm::SignExtend64(a, step.source_width)) & mask;
+  case Instruction::Select:
+    return a != 0 ? b : c;
+  case Instruction::Shl:
+  case Instruction::LShr:
+  case Instruction::AShr:
+    if (b >= width) {
+      break;
+    }
+    return step.opcode == Instruction::Shl    ? (a << b) & mask
+           : step.opcode == Instruction::LShr ? a >> b
+                 : static_cast<std::uint64_t>(llvm::SignExtend64(a, width) >> b) & mask;
+  case Instruction::UDiv:
+  case Instruction::URem:
+    if (b == 0) {
+      break;
+    }
+    return step.opcode == Instruction::UDiv ? a / b : a % b;
+  case Instruction::SDiv:
+  case Instruction::SRem: {
+    const std::int64_t left = llvm::SignExtend64(a, width);
+    const std::int64_t right = llvm::SignExtend64(b, width);
+    if (right == 0 || right == -1) { // The latter can overflow.
+      break;
+    }
+    return static_cast<std::uint64_t>(step.opcode == Instruction::SDiv ? left / right
+                                                                       : left % right) &
+           mask;
+  }
+  case Instruction::ICmp: {
+    const std::int64_t left = llvm::SignExtend64(a, step.source_width);
+    const std::int64_t right = llvm::SignExtend64(b, step.source_width);
+    switch (step.detail) {
+    case llvm::ICmpInst::ICMP_EQ:
+      return a == b ? 1 : 0;
+    case llvm::ICmpInst::ICMP_NE:
+      return a != b ? 1 : 0;
+    case llvm::ICmpInst::ICMP_UGT:
+      return a > b ? 1 : 0;
+    case llvm::ICmpInst::ICMP_UGE:
+      return a >= b ? 1 : 0;
+    case llvm::ICmpInst::ICMP_ULT:
+      return a < b ? 1 : 0;
+    case llvm::ICmpInst::ICMP_ULE:
+      return a <= b ? 1 : 0;
+    case llvm::ICmpInst::ICMP_SGT:
+      return left > right ? 1 : 0;
+    case llvm::ICmpInst::ICMP_SGE:
+      return left >= right ? 1 : 0;
+    case llvm::ICmpInst::ICMP_SLT:
+      return left < right ? 1 : 0;
+    default:
+      return left <= right ? 1 : 0;
+    }
+  }
+  case Instruction::Call: {
+    if (step.detail == llvm::Intrinsic::ctpop) {
+      return static_cast<std::uint64_t>(llvm::popcount(a)) & mask;
+    }
+    const auto amount = static_cast<unsigned>(c % width);
+    if (amount == 0) {
+      return step.detail == llvm::Intrinsic::fshl ? a : b;
+    }
+    const unsigned left = step.detail == llvm::Intrinsic::fshl ? amount : width - amount;
+    return ((a << left) | (b >> (width - left))) & mask;
+  }
+  default:
+    break;
+  }
+  return invented(width, input, random);
+}
+
+// The result of a common operation on integers of any width.
+std::optional<APInt> SampledValues::computeWide(const Step& step) const {
+  using llvm::Instruction;
+  const Instruction& instruction = *step.instruction;
+  if (!step.known || llvm::isa<llvm::CallBase>(instruction)) {
+    return std::nullopt;
+  }
+  const auto operand = [&](unsigned index) {
+    const unsigned width = instruction.getOperand(index)->getType()->getIntegerBitWidth();
+    const unsigned number = step.operands[index];
+    return width > kWordBits ? wide_.at(number) : APInt(width, now_[number]);
+  };
+  const APInt a = operand(0);
+  switch (step.opcode) {
+  case Instruction::Trunc:
+    return a.trunc(step.width);
+  case Instruction::ZExt:
+    return a.zext(step.width);
+  case Instruction::SExt:
+    return a.sext(step.width);
+  case Instruction::Freeze:
+    return a;
+  case Instruction::Select:
+    return operand(a.isZero() ? 2 : 1);
+  default:
+    break;
+  }
+  const APInt b = operand(1);
+  switch (step.opcode) {
+  case Instruction::Add:
+    return a + b;
+  case Instruction::Sub:
+    return a - b;
+  case Instruction::Mul:
+    return a * b;
+  case Instruction::And:
+    return a & b;
+  case Instruction::Or:
+    return a | b;
+  case Instruction::Xor:
+    return a ^ b;
+  case Instruction::Shl:
+    return b.ult(step.width) ? std::optional(a.shl(b)) : std::nullopt;
+  case Instruction::LShr:
+    return b.ult(step.width) ? std::optional(a.lshr(b)) : std::nullopt;
+  case Instruction::AShr:
+    return b.ult(step.width) ? std::optional(a.ashr(b)) : std::nullopt;
+  case Instruction::ICmp:
+    return APInt(1, llvm::ICmpInst::compare(
+                        a, b, static_cast<llvm::ICmpInst::Predicate>(step.detail)) ? 1 : 0);
+  default:
+    return std::nullopt;
+  }
+}
+
+// Collects what each value could equal, by the inputs run so far.
+void SampledValues::guess(std::size_t inputs, const std::vector<std::uint64_t>& values) {
+  constexpr std::size_t min_inputs = 8; // Fewer say little.
+  constexpr std::size_t max_guesses = 8;
+  guesses_.resize(steps_.size());
+  // The values with each result on one input, made when first needed.
+  std::unordered_map<unsigned, std::unordered_multimap<std::uint64_t, unsigned>> by_result;
+  for (std::size_t block = 0; block < blocks_.size(); ++block) {
+    std::vector<unsigned> chosen;
+    for (unsigned input = 0; input < inputs; ++input) {
+      if ((ran_[block][input / 64] >> (input % 64) & 1) != 0) {
+        chosen.push_back(input);
+      }
+    }
+    if (chosen.size() < min_inputs) {
+      continue;
+    }
+    std::vector<char> also(blocks_.size()); // Blocks that ran whenever this one did.
+    for (std::size_t other = 0; other < blocks_.size(); ++other) {
+      also[other] = std::equal(ran_[block].begin(), ran_[block].end(), ran_[other].begin(),
+                               [](std::uint64_t here, std::uint64_t there) {
+                                 return (here & ~there) == 0;
+                               })
+                        ? 1
+                        : 0;
+    }
+    auto [results, inserted] = by_result.try_emplace(chosen[0]);
+    if (inserted) {
+      for (unsigned step = 0; step < steps_.size(); ++step) {
+        if (steps_[step].width <= kWordBits &&
+            (ran_[block_of_[step]][chosen[0] / 64] >> (chosen[0] % 64) & 1) != 0) {
+          results->second.emplace(values[step * inputs + chosen[0]], step);
         }
       }
     }
-    from = block;
-    block = next != nullptr && order_.lookup(next) > number ? next : nullptr;
+    for (unsigned self = blocks_[block].first; self < blocks_[block].last; ++self) {
+      if (steps_[self].width > kWordBits) {
+        continue;
+      }
+      const std::uint64_t* const own = &values[self * inputs];
+      std::vector<Guess>& guesses = guesses_[self];
+      const std::uint64_t first = own[chosen[0]];
+      if (std::all_of(chosen.begin(), chosen.end(),
+                      [&](unsigned input) { return own[input] == first; })) {
+        guesses.push_back({std::nullopt, false, first});
+      }
+      for (const bool inverted : {false, true}) {
+        if (inverted && steps_[self].width != 1) {
+          break;
+        }
+        std::vector<unsigned> found;
+        const auto range = results->second.equal_range(first ^ (inverted ? 1 : 0));
+        for (auto item = range.first; item != range.second; ++item) {
+          const unsigned other = item->second;
+          const std::uint64_t* const its = &values[other * inputs];
+          if (other < self && also[block_of_[other]] != 0 &&
+              (!inverted || steps_[other].width == 1) &&
+              std::all_of(chosen.begin(), chosen.end(), [&](unsigned input) {
+                return its[input] == (own[input] ^ (inverted ? 1 : 0));
+              })) {
+            found.push_back(other);
+          }
+        }
+        // The earliest one, but rather one that needs no cast.
+        std::sort(found.begin(), found.end(), [&](unsigned left, unsigned right) {
+          return std::pair(steps_[left].width != steps_[self].width, left) <
+                 std::pair(steps_[right].width != steps_[self].width, right);
+        });
+        found.resize(std::min(found.size(), max_guesses));
+        for (const unsigned other : found) {
+          guesses.push_back({other, inverted, 0});
+        }
+      }
+    }
+  }
+}
+
+// Drops the guesses about a block's values that the current input refutes.
+void SampledValues::confirm(std::size_t block) {
+  for (unsigned step = blocks_[block].first; step < blocks_[block].last; ++step) {
+    if (!guesses_[step].empty()) {
+      std::erase_if(guesses_[step], [&](const Guess& guess) {
+        return now_[step] != (guess.value ? now_[*guess.value] ^ (guess.inverted ? 1 : 0)
+                                          : guess.constant);
+      });
+    }
   }
 }
 
 std::optional<SampledValues::Candidate>
 SampledValues::candidate(const llvm::Instruction& value,
-                         const std::function<bool(const llvm::Instruction&)>& usable) {
-  constexpr unsigned min_inputs = 8; // Fewer say little.
+                         const std::function<bool(const llvm::Instruction&)>& usable) const {
   const auto found = numbers_.find(&value);
-  if (inputs_ == 0 || found == numbers_.end()) {
+  if (found == numbers_.end() || guesses_.empty()) {
     return std::nullopt;
   }
-  const std::size_t self = found->second;
-  std::vector<unsigned> inputs;
-  for (unsigned input = 0; input < inputs_; ++input) {
-    if (ran(self, input)) {
-      inputs.push_back(input);
+  for (const Guess& guess : guesses_[found->second]) {
+    if (!guess.value) {
+      return Candidate{nullptr, false, guess.constant};
     }
-  }
-  if (inputs.size() < min_inputs) {
-    return std::nullopt;
-  }
-  const std::uint64_t first = at(self, inputs[0]);
-  if (std::all_of(inputs.begin(), inputs.end(),
-                  [&](unsigned input) { return at(self, input) == first; })) {
-    return Candidate{nullptr, false, first};
-  }
-  auto [results, inserted] = by_result_.try_emplace(inputs[0]);
-  if (inserted) {
-    for (std::size_t other = 0; other < instructions_.size(); ++other) {
-      if (ran(other, inputs[0])) {
-        results->second.emplace(at(other, inputs[0]), static_cast<unsigned>(other));
-      }
-    }
-  }
-  // The earliest one, but rather one that needs no cast.
-  const llvm::Type* const type = value.getType();
-  const auto search = [&](bool inverted) {
-    std::optional<unsigned> best;
-    const auto range = results->second.equal_range(first ^ (inverted ? 1 : 0));
-    for (auto item = range.first; item != range.second; ++item) {
-      const unsigned other = item->second;
-      const llvm::Instruction& instruction = *instructions_[other];
-      const auto rank = [&](unsigned number) {
-        return std::pair(instructions_[number]->getType() != type, number);
-      };
-      if (other == self || (inverted && instruction.getType() != type) ||
-          (best && rank(*best) < rank(other)) ||
-          !std::all_of(inputs.begin(), inputs.end(),
-                       [&](unsigned input) {
-                         return ran(other, input) &&
-                                at(other, input) == (at(self, input) ^ (inverted ? 1 : 0));
-                       }) ||
-          !usable(instruction)) {
-        continue;
-      }
-      best = other;
-    }
-    return best;
-  };
-  if (const auto best = search(false)) {
-    return Candidate{instructions_[*best], false, 0};
-  }
-  if (type->isIntegerTy(1)) {
-    if (const auto best = search(true)) {
-      return Candidate{instructions_[*best], true, 0};
+    const llvm::Instruction& other = *steps_[*guess.value].instruction;
+    if (usable(other)) {
+      return Candidate{const_cast<llvm::Instruction*>(&other), guess.inverted, 0};
     }
   }
   return std::nullopt;

@@ -904,8 +904,8 @@ public:
     return form;
   }
 
-  // Drops zero extensions and masks that do not affect a narrow form, and
-  // narrows the other ANDs.
+  // Drops zero extensions and masks that do not affect a narrow form, narrows
+  // the other ANDs, and replaces unknowns that are constant in these bits.
   LinearForm unwrapped(LinearForm form) {
     constexpr unsigned max_rounds = 8;
     for (unsigned round = 0; round < max_rounds; ++round) {
@@ -913,6 +913,14 @@ public:
       for (const auto& [id, coefficient] : std::vector(form.terms)) {
         const Origin source = origins_[id];
         const unsigned width = form.width();
+        if (source.width() > width) {
+          if (const llvm::KnownBits known = known_[id].trunc(width); known.isConstant()) {
+            form.add(LinearForm::unknown(id, width), -coefficient);
+            form.constant += known.getConstant() * coefficient;
+            changed = true;
+            continue;
+          }
+        }
         if (source.isAnd() && source.width() > width && !source.right.isConstant() &&
             source.left.exact >= width && source.right.exact >= width) {
           LinearForm left = truncated(source.left, width);
@@ -940,7 +948,8 @@ public:
     return form;
   }
 
-  // The low `width` bits. Parts of an XOR that differ only above them cancel.
+  // The low `width` bits. An XOR stays one, and parts of it that differ only
+  // above them cancel.
   LinearForm truncated(const LinearForm& form, unsigned width) {
     if (const auto found = truncated_.find({form, width}); found != truncated_.end()) {
       return found->second;
@@ -957,13 +966,11 @@ public:
         for (const LinearForm& term : parts.terms) {
           addParts(narrow, xorParts(unwrapped(term.resized(width, false))));
         }
-        if (narrow.terms.size() < parts.terms.size()) {
-          LinearForm result = LinearForm::known(narrow.constant);
-          for (const LinearForm& term : narrow.terms) {
-            result = bitXor(result, term);
-          }
-          return result;
+        LinearForm result = LinearForm::known(narrow.constant);
+        for (const LinearForm& term : narrow.terms) {
+          result = bitXor(result, term);
         }
+        return result;
       }
     }
     LinearForm result = unwrapped(form.resized(width, false));
@@ -1113,15 +1120,27 @@ public:
       if (right.constant.isZero()) {
         return right;
       }
+      if (const llvm::KnownBits known = knownBits(left);
+          right.constant.isSubsetOf(known.Zero | known.One)) {
+        return LinearForm::known(right.constant & known.One);
+      }
       if (const Origin* const source = soleOrigin(left);
           source != nullptr && source->isAnd() && source->right.isConstant()) {
         const LinearForm inner = source->left; // bitAnd can add origins.
         const llvm::APInt mask = source->right.constant & right.constant;
         return bitAnd(inner, LinearForm::known(mask), split_xor);
       }
-      // 2x & m = 2 * (x & (m >> 1))
-      if (left.isEven()) {
-        LinearForm result = LinearForm::known(llvm::APInt(width, 0));
+      // (x + 1) & 1 = 1 - (x & 1)
+      if (right.constant.isOne() && left.constant[0]) {
+        --left.constant;
+        LinearForm result = right;
+        result.add(bitAnd(std::move(left), std::move(right), split_xor), minus_one);
+        return result;
+      }
+      // 2x & m = 2 * (x & (m >> 1)), and 2x + 1 only adds bit 0 to that.
+      if (std::none_of(left.terms.begin(), left.terms.end(),
+                       [](const auto& term) { return term.second[0]; })) {
+        LinearForm result = LinearForm::known(right.constant & left.constant & 1);
         result.add(bitAnd(left.halved(), LinearForm::known(right.constant.ashr(1))),
                    llvm::APInt(width, 2));
         return result;
@@ -1410,11 +1429,48 @@ private:
   // Every unknown in the operands exists already, so their bounds are known and
   // finding this one does not recurse.
   void addOrigin(Origin source) {
+    llvm::KnownBits known(source.width());
+    if (source.isAnd()) {
+      known = knownBits(source.left) & knownBits(source.right);
+    } else if (source.rotation != 0) {
+      const llvm::KnownBits turned = knownBits(source.left);
+      known.Zero = turned.Zero.rotl(source.rotation);
+      known.One = turned.One.rotl(source.rotation);
+    } else if (source.extended != 0) {
+      known = knownBits(source.left).zext(source.extended);
+    }
+    known_.push_back(std::move(known));
     origin_bits_.push_back(source.extended != 0 ? source.left.width()
                            : source.isAnd()
                                ? std::min(activeBits(source.left), activeBits(source.right))
                                : source.width());
     origins_.push_back(std::move(source));
+  }
+
+  // The bits that are the same for every value of the unknowns.
+  llvm::KnownBits knownBits(const LinearForm& form) const {
+    const unsigned width = form.width();
+    if (form.exact != width) {
+      return llvm::KnownBits(width);
+    }
+    llvm::KnownBits result = llvm::KnownBits::makeConstant(form.constant);
+    for (const auto& [id, factor] : form.terms) {
+      const llvm::KnownBits term = known_[id].anyextOrTrunc(width);
+      result = llvm::KnownBits::computeForAddSub(
+          true, false, result,
+          llvm::KnownBits::mul(term, llvm::KnownBits::makeConstant(factor)));
+    }
+    if (const auto parts = xors_.find(form);
+        parts != xors_.end() && parts->second.terms.size() > 1 &&
+        std::none_of(parts->second.terms.begin(), parts->second.terms.end(),
+                     [&](const LinearForm& term) { return !(term < form) && !(form < term); })) {
+      llvm::KnownBits either = llvm::KnownBits::makeConstant(parts->second.constant);
+      for (const LinearForm& term : parts->second.terms) {
+        either ^= knownBits(term);
+      }
+      result = result.unionWith(either);
+    }
+    return result;
   }
 
   // The smallest and largest unsigned value of a form, when it cannot wrap.
@@ -1454,8 +1510,19 @@ private:
 
   // How many low bits a sum can set.
   unsigned sumBits(const LinearForm& form) const {
-    const auto bounds = range(form);
-    return bounds ? bounds->second.getActiveBits() : form.width();
+    if (const auto bounds = range(form)) {
+      return bounds->second.getActiveBits();
+    }
+    const auto parts = xors_.find(form);
+    if (parts == xors_.end()) {
+      return form.width();
+    }
+    unsigned bits = parts->second.constant.getActiveBits();
+    for (const LinearForm& term : parts->second.terms) {
+      const bool itself = !(term < form) && !(form < term);
+      bits = itself ? form.width() : std::max(bits, activeBits(term));
+    }
+    return bits;
   }
 
   // A wider form with the same low bits.
@@ -1541,6 +1608,7 @@ private:
   std::map<std::pair<LinearForm, unsigned>, LinearForm> extended_;
   std::map<std::pair<LinearForm, unsigned>, LinearForm> truncated_;
   std::vector<unsigned> origin_bits_; // By unknown.
+  std::vector<llvm::KnownBits> known_; // By unknown.
   std::set<std::pair<LinearForm, unsigned>> splitting_; // XORs bitAnd() is splitting.
 };
 
@@ -1634,17 +1702,29 @@ std::optional<LinearForm> linearOperation(const llvm::Instruction& instruction,
       return left;
     }
     if (intrinsic != nullptr && operands.size() == 3 && left.exact == width &&
-        operands[1]->exact == width && !(left < *operands[1]) && !(*operands[1] < left)) {
+        operands[1]->exact == width) {
       // Only the amount modulo the width matters.
       const LinearForm amount =
           llvm::isPowerOf2_32(width) && !operands[2]->isConstant()
               ? unknowns.canonical(*operands[2], llvm::Log2_32(width))
               : *operands[2];
       if (amount.isConstant()) {
+        const LinearForm& right = *operands[1];
+        const bool is_left = intrinsic->getIntrinsicID() == llvm::Intrinsic::fshl;
         const auto distance = static_cast<unsigned>(amount.constant.urem(width));
-        return unknowns.rotate(left, intrinsic->getIntrinsicID() == llvm::Intrinsic::fshl
-                                         ? distance
-                                         : width - distance);
+        const unsigned turn = is_left ? distance : width - distance;
+        if (!(left < right) && !(right < left)) {
+          return unknowns.rotate(left, turn);
+        }
+        if (distance == 0) {
+          return is_left ? left : right;
+        }
+        // The top bits of the second operand fill the space below the first.
+        LinearForm result = unknowns.bitAnd(
+            unknowns.rotate(right, turn),
+            LinearForm::known(llvm::APInt::getLowBitsSet(width, turn)));
+        result.add(left, llvm::APInt::getOneBitSet(width, turn));
+        return result;
       }
     }
     return std::nullopt;
@@ -12640,6 +12720,8 @@ private:
   using Replacement = std::pair<LinearForm, Facts>;
   struct Rewrite {
     llvm::DenseMap<unsigned, Replacement> known;
+    // What twice an AND of two forms becomes, if that changes.
+    llvm::DenseMap<unsigned, std::optional<Replacement>> doubled;
     llvm::SparseBitVector<> targets; // The unknowns to replace.
     unsigned depth = 0;
 
@@ -12855,7 +12937,8 @@ private:
     return finished(std::move(*form));
   }
 
-  // Bits of x >> amount are zero exactly when the bits above them in x are.
+  // Bits of x >> amount are zero exactly when the bits above them in x are, and
+  // bits of a rotation when those that went there are.
   LinearForm withoutShifts(LinearForm difference) {
     const auto sole = [](const LinearForm& form) {
       return form.terms.size() == 1 && form.constant.isZero() && form.exact == form.width() &&
@@ -12868,6 +12951,12 @@ private:
       if (source.isAnd() && source.right.isConstant() && sole(source.left)) {
         mask &= source.right.constant.zextOrTrunc(mask.getBitWidth());
         source = unknowns_.origin(LinearForm(source.left).terms[0].first);
+      }
+      if (source.rotation != 0 && mask.getBitWidth() <= source.width()) {
+        mask = mask.zext(source.width()).rotr(source.rotation);
+        difference = unknowns_.zeroTest(unknowns_.canonical(
+            unknowns_.bitAnd(source.left, LinearForm::known(std::move(mask)))));
+        continue;
       }
       const auto* const shift = llvm::dyn_cast_or_null<llvm::BinaryOperator>(source.value);
       const auto* const amount =
@@ -12901,6 +12990,18 @@ private:
         }
         difference = std::move(rest); // Equal to that value: not zero.
         zero = false;
+      }
+    }
+    if (const unsigned width = difference.width();
+        width > 1 && !difference.isConstant() && difference.exact == width) {
+      if (const LinearForm low = unknowns_.truncated(difference, width - 1); low.isConstant()) {
+        if (!low.constant.isZero()) {
+          return {{}, true, false};
+        }
+        if (difference.constant.isNegative()) {
+          difference.constant.clearSignBit(); // Only the top bit varies.
+          zero = !zero;
+        }
       }
     }
     difference = withoutShifts(unknowns_.zeroTest(std::move(difference)));
@@ -13143,17 +13244,26 @@ private:
       const LinearUnknowns::Origin source = unknowns_.origin(id);
       if (source.isAnd() && !source.right.isConstant() && source.width() == form.width() &&
           !coefficient[0]) {
-        // An XOR has one form, so -2 * (l & r) becomes (l ^ r) - l - r.
-        const auto left = rewrite(source.left, by);
-        const auto right = rewrite(source.right, by);
-        if (!same(left.first, source.left) || !same(right.first, source.right)) {
-          const llvm::APInt factor = -coefficient.ashr(1);
+        // An XOR has one form, so 2 * (l & r) becomes l + r - (l ^ r). Nested
+        // ones share operands, so each is only done once.
+        auto found = by.doubled.find(id);
+        if (found == by.doubled.end()) {
+          const auto left = rewrite(source.left, by);
+          const auto right = rewrite(source.right, by);
+          std::optional<Replacement> twice;
+          if (!same(left.first, source.left) || !same(right.first, source.right)) {
+            twice = {left.first, left.second | right.second};
+            twice->first.add(right.first, llvm::APInt(form.width(), 1));
+            twice->first.add(unknowns_.bitXor(left.first, right.first),
+                             llvm::APInt::getAllOnes(form.width()));
+          }
+          found = by.doubled.try_emplace(id, std::move(twice)).first;
+        }
+        if (const auto& twice = found->second) {
           changed = true;
-          used |= left.second | right.second;
+          used |= twice->second;
           result.add(LinearForm::unknown(id, form.width()), -coefficient);
-          result.add(unknowns_.bitXor(left.first, right.first), factor);
-          result.add(left.first, -factor);
-          result.add(right.first, -factor);
+          result.add(twice->first, coefficient.ashr(1));
         }
         continue;
       }
@@ -13303,17 +13413,20 @@ private:
     }
     // A number with one possible bit is known once a fact tests that bit.
     for (LinearForm* const side : {&question.left, &question.right}) {
-      const auto bit = side->width() != 1 && !side->isConstant() ? unknowns_.onlyValue(*side)
+      LinearForm varying = *side;
+      varying.constant.clearAllBits();
+      const auto bit = side->width() != 1 && !side->isConstant() ? unknowns_.onlyValue(varying)
                                                                  : std::nullopt;
       if (!bit) {
         continue;
       }
-      const LinearForm test = nameTest(*side);
+      const LinearForm test =
+          nameTest(LinearForm::unknown(varying.terms[0].first, varying.width()));
       for (const Fact& fact : question.facts) {
         if (soleUnknown(test) && soleUnknown(test) == soleUnknown(fact.form)) {
           const bool outcome = fact.holds != !fact.form.constant.isZero();
           const bool zero = outcome != !test.constant.isZero();
-          *side = LinearForm::known(zero ? llvm::APInt(side->width(), 0) : *bit);
+          *side = LinearForm::known(zero ? side->constant : side->constant + *bit);
           question.basis |= fact.basis;
           break;
         }
@@ -13739,7 +13852,9 @@ private:
     if (bitwise) {
       std::vector<LinearForm> low;
       for (const LinearForm& operand : operands) {
-        low.push_back(operand.resized(exact, false));
+        low.push_back(operand.exact == operand.width()
+                          ? unknowns_.truncated(operand, exact)
+                          : unknowns_.unwrapped(operand.resized(exact, false)));
       }
       if (instruction.getOpcode() == Instruction::Xor) {
         form = unknowns_.bitXor(low[0], low[1]);

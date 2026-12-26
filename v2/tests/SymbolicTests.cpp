@@ -3448,6 +3448,59 @@ bool testStaticProvenEqualValues() {
            "  store i64 %low, ptr %bp\n"
            "  ret i32 1\n}\n";
   }();
+  // The same rounds on the low half of a sum that keeps its carry.
+  const std::string wide_sum = [] {
+    std::string ir = rollingKeyRounds(12, false);
+    const auto replace = [&](const std::string& from, const std::string& to) {
+      ir.replace(ir.find(from), from.size(), to);
+    };
+    replace("  %v0 = trunc i64 %a64 to i32\n",
+            "  %wide_a = zext i64 %a64 to i65\n"
+            "  %wide_b = zext i64 %b64 to i65\n"
+            "  %sum65 = add i65 %wide_a, %wide_b\n"
+            "  %carry65 = lshr i65 %sum65, 64\n"
+            "  %carry = trunc i65 %carry65 to i64\n"
+            "  %v0 = trunc i65 %sum65 to i32\n");
+    replace("  store i64 %wide, ptr %state\n",
+            "  store i64 %wide, ptr %state\n  store i64 %carry, ptr %bp\n");
+    return ir;
+  }();
+  // Two rounds of a key that starts as one of two constants and mixes in a few
+  // low bits. Their carries never get to the bit that picks the next round.
+  const auto small_operand = [](const std::string& mask) {
+    return "declare i32 @llvm.fshl.i32(i32, i32, i32)\n"
+           "define i32 @lifted(ptr %state, ptr %memory) {\n"
+           "entry:\n"
+           "  %bp = getelementptr i64, ptr %state, i64 1\n"
+           "  %a = load i64, ptr %state\n"
+           "  %b = load i64, ptr %bp\n"
+           "  %bit = and i64 %a, 8\n"
+           "  %low = icmp eq i64 %bit, 0\n"
+           "  %k = select i1 %low, i32 511593825, i32 -1927935857\n"
+           "  %x64 = and i64 %b, " + mask + "\n"
+           "  %x = trunc i64 %x64 to i32\n"
+           "  %mixed = xor i32 %k, %x\n"
+           "  %tested = and i32 %mixed, 8\n"
+           "  %zero = icmp eq i32 %tested, 0\n"
+           "  br i1 %zero, label %turn, label %add\n"
+           "add:\n"
+           "  %sum = add i32 %k, %x\n"
+           "  %undone = xor i32 %sum, %x\n"
+           "  %turned = call i32 @llvm.fshl.i32(i32 %undone, i32 %undone, i32 21)\n"
+           "  %next0 = xor i32 %turned, 825913007\n"
+           "  br label %join\n"
+           "turn:\n"
+           "  %other = call i32 @llvm.fshl.i32(i32 %k, i32 %k, i32 7)\n"
+           "  %next1 = add i32 %other, -625304208\n"
+           "  br label %join\n"
+           "join:\n"
+           "  %next = phi i32 [ %next0, %add ], [ %next1, %turn ]\n"
+           "  %again = xor i32 %next, %x\n"
+           "  %picked = and i32 %again, 8\n"
+           "  %r = zext i32 %picked to i64\n"
+           "  store i64 %r, ptr %state\n"
+           "  ret i32 1\n}\n";
+  };
   struct Case {
     const char* name;
     std::string ir;
@@ -3459,7 +3512,10 @@ bool testStaticProvenEqualValues() {
       Case{"rolling key with a wrong decoder", rollingKeyRounds(12, true), false, 6},
       Case{"masked XOR", masked("-243239336"), true, 4},
       Case{"masked XOR with a wrong mask", masked("-243239340"), false, 4},
-      Case{"low half", low_half, true, 8}};
+      Case{"low half", low_half, true, 8},
+      Case{"rolling key on a 65-bit sum", wide_sum, true, 14},
+      Case{"key with a small operand", small_operand("31"), true, 2},
+      Case{"key with a wide operand", small_operand("65535"), false, 2}};
   bool ok = true;
   for (const Case& test : cases) {
     auto optimized = mergen::v2::IrEmitter{}.optimize(test.ir + static_mode, Va{kEntryVa});
