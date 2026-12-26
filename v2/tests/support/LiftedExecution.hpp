@@ -2,6 +2,7 @@
 
 #include "mergen/v2/CpuStateAbi.hpp"
 
+#include "TestJit.hpp"
 #include "TestSupport.hpp"
 
 #include <llvm/AsmParser/Parser.h>
@@ -36,7 +37,7 @@ inline std::optional<Compiled> compile(const std::string& ir) {
   if (!expect(module != nullptr, "lifted IR parses: " + error.getMessage().str())) {
     return std::nullopt;
   }
-  auto jit = llvm::orc::LLJITBuilder().create();
+  auto jit = mergen::v2::test::createTestJit();
   if (!jit) {
     expect(false, "lifted IR JIT creation: " + llvm::toString(jit.takeError()));
     return std::nullopt;

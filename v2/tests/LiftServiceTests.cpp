@@ -457,6 +457,70 @@ bool testGuardedRetryKeepsRootReturn() {
   return ok;
 }
 
+// stack_outside_image keeps known stack values across image stores and the
+// reverse, but not across stores to addresses it says nothing about.
+bool testStackOutsideImage() {
+  using mergen::v2::LiftExitCode;
+  constexpr std::size_t handler = 0x80;
+  constexpr std::uint32_t slot = 0x100;
+  const auto code = [](std::vector<std::uint8_t> middle) {
+    std::vector<std::uint8_t> bytes = {0x48, 0xb8}; // mov rax, handler
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      bytes.push_back(static_cast<std::uint8_t>((kEntryVa + handler) >> (8 * byte)));
+    }
+    bytes.insert(bytes.end(), middle.begin(), middle.end());
+    bytes.insert(bytes.end(), {0xff, 0xe0}); // jmp rax
+    bytes.resize(handler, 0xcc);
+    bytes.insert(bytes.end(), {0xb8, 0x2a, 0, 0, 0, 0xc3}); // mov eax, 42; ret
+    return bytes;
+  };
+  // RIP-relative displacement from the end of an instruction at `end`.
+  const auto rel = [](std::size_t end) { return static_cast<std::uint8_t>(slot - end); };
+  struct Case {
+    const char* name;
+    std::vector<std::uint8_t> code;
+    bool resolved;
+  };
+  const Case cases[] = {
+      // push rax; mov [rip+slot], ecx; pop rax
+      {"stack value survives an image store",
+       code({0x50, 0x89, 0x0d, rel(17), 0, 0, 0, 0x58}), true},
+      // mov [rip+slot], rax; push rcx; mov rax, [rip+slot]; pop rcx
+      {"image value survives a stack store",
+       code({0x48, 0x89, 0x05, rel(17), 0, 0, 0, 0x51,
+             0x48, 0x8b, 0x05, rel(25), 0, 0, 0, 0x59}), true},
+      // push rax; mov [rdx], ecx; pop rax
+      {"store through an unknown pointer", code({0x50, 0x89, 0x0a, 0x58}), false},
+      // push rax; mov [0x1000], ecx; pop rax
+      {"absolute store outside the image",
+       code({0x50, 0x89, 0x0c, 0x25, 0, 0x10, 0, 0, 0x58}), false},
+  };
+  bool ok = true;
+  for (const Case& test : cases) {
+    for (const bool enabled : {false, true}) {
+      LiftRequest request{makePe(test.code), Va{kEntryVa}};
+      request.options.mode = mergen::v2::LiftMode::Static;
+      request.options.stack_outside_image = enabled;
+      const auto lifted = LiftService{}.lift(std::move(request));
+      if (!expect(static_cast<bool>(lifted), test.name)) {
+        return false;
+      }
+      const auto& recovery = lifted.value().recovery;
+      const bool unresolved = std::any_of(
+          recovery.events.begin(), recovery.events.end(), [](const auto& event) {
+            return event.exit_code ==
+                   static_cast<std::uint32_t>(LiftExitCode::IndirectTargetPending);
+          });
+      ok &= expect(unresolved != (enabled && test.resolved),
+                   std::string(test.name) + (enabled ? " with" : " without") +
+                       " stack_outside_image");
+      ok &= expect(recovery.options.stack_outside_image == enabled,
+                   "the recovery report records stack_outside_image");
+    }
+  }
+  return ok;
+}
+
 // Static mode unrolls a bounded loop; prefer_loops returns the smaller loop.
 bool testPreferLoops() {
   const std::vector<std::uint8_t> code = {
@@ -495,6 +559,7 @@ bool testPreferLoops() {
 int main() {
   bool ok = true;
   ok &= testValidLift();
+  ok &= testStackOutsideImage();
   ok &= testRejectedImagesAndVirtualOnlyEntry();
   ok &= testUnsupportedOpcodeDiagnostic();
   ok &= testConfiguredLimitsFailClosed();

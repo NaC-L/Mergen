@@ -4,13 +4,21 @@
 #include "mergen/v2/PeImage.hpp"
 #include "mergen/v2/RecoveryReport.hpp"
 #include "DispatchHints.hpp"
+#include "EqualValues.hpp"
 #include "FiniteStateThreading.hpp"
 #include "MbaSimplification.hpp"
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/SparseBitVector.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -36,8 +44,11 @@
 #include <llvm/Transforms/Scalar/ADCE.h>
 #include <llvm/Transforms/Scalar/SCCP.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Scalar/DeadStoreElimination.h>
 #include <llvm/Transforms/Scalar/EarlyCSE.h>
 #include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Scalar/LowerAtomicPass.h>
 #include <llvm/Transforms/Scalar/SROA.h>
 
 #include <algorithm>
@@ -170,6 +181,16 @@ struct FiniteValueBudget {
   }
 };
 
+// Marks phis created complete by an arm merge. Other phis may still gain
+// incoming values or close a loop, so analyses must not enumerate them. The
+// operands list every possible value, or nothing when there are too many.
+constexpr llvm::StringLiteral kMergePhi = "mergen.merge";
+
+bool isMergePhi(const llvm::Value* value) {
+  const auto* const phi = llvm::dyn_cast<llvm::PHINode>(value);
+  return phi != nullptr && phi->getMetadata(kMergePhi) != nullptr;
+}
+
 std::optional<std::vector<llvm::APInt>> finiteValues(const llvm::Value* value,
                                                      unsigned depth = 0,
                                                      FiniteValueBudget* budget = nullptr) {
@@ -231,6 +252,18 @@ std::optional<std::vector<llvm::APInt>> finiteValues(const llvm::Value* value,
     yes->insert(yes->end(), no->begin(), no->end());
     deduplicate(*yes);
     return yes;
+  }
+  if (isMergePhi(value)) {
+    const llvm::MDNode* const possible =
+        llvm::cast<llvm::PHINode>(value)->getMetadata(kMergePhi);
+    if (possible->getNumOperands() == 0) {
+      return std::nullopt;
+    }
+    std::vector<llvm::APInt> values;
+    for (const llvm::MDOperand& item : possible->operands()) {
+      values.push_back(llvm::mdconst::extract<llvm::ConstantInt>(item)->getValue());
+    }
+    return values;
   }
   if (const auto* cast = llvm::dyn_cast<llvm::CastInst>(value)) {
     auto input = finiteValues(cast->getOperand(0), depth + 1, budget);
@@ -327,6 +360,1566 @@ std::optional<std::vector<llvm::APInt>> finiteValues(const llvm::Value* value,
              : std::nullopt;
 }
 
+// constant + sum(coefficient * unknown), modulo 2^width, ordered by unknown.
+// Only the low `exact` bits are described; a zero-extended sum keeps no claim
+// about its high bits.
+struct LinearForm {
+  llvm::APInt constant = llvm::APInt();
+  std::vector<std::pair<unsigned, llvm::APInt>> terms;
+  unsigned exact = 0;
+
+  static LinearForm known(llvm::APInt value) {
+    const unsigned width = value.getBitWidth();
+    return {std::move(value), {}, width};
+  }
+  static LinearForm unknown(unsigned id, unsigned width) {
+    return {llvm::APInt(width, 0), {{id, llvm::APInt(width, 1)}}, width};
+  }
+  [[nodiscard]] unsigned width() const { return constant.getBitWidth(); }
+  [[nodiscard]] bool isConstant() const { return terms.empty() && exact == width(); }
+  [[nodiscard]] bool isEven() const {
+    return !constant[0] && std::none_of(terms.begin(), terms.end(),
+                                        [](const auto& term) { return term.second[0]; });
+  }
+  // A form whose double is this even one.
+  [[nodiscard]] LinearForm halved() const {
+    LinearForm result{constant.ashr(1), terms, exact};
+    for (auto& term : result.terms) {
+      term.second.ashrInPlace(1);
+    }
+    return result;
+  }
+
+  // Adds `factor * other`.
+  void add(const LinearForm& other, const llvm::APInt& factor) {
+    constant += other.constant * factor;
+    exact = std::min(exact, other.exact);
+    for (const auto& [id, coefficient] : other.terms) {
+      auto term = std::lower_bound(terms.begin(), terms.end(), id,
+                                   [](const auto& item, unsigned key) { return item.first < key; });
+      if (term == terms.end() || term->first != id) {
+        term = terms.insert(term, {id, llvm::APInt(width(), 0)});
+      }
+      term->second += coefficient * factor;
+      if (term->second.isZero()) {
+        terms.erase(term);
+      }
+    }
+  }
+  [[nodiscard]] LinearForm resized(unsigned bits, bool sign) const {
+    if (bits > width()) {
+      if (isConstant()) {
+        return known(sign ? constant.sext(bits) : constant.zext(bits));
+      }
+      LinearForm result{constant.zext(bits), {}, exact};
+      for (const auto& [id, coefficient] : terms) {
+        result.terms.emplace_back(id, coefficient.zext(bits));
+      }
+      return result;
+    }
+    LinearForm result{constant.trunc(bits), {}, std::min(exact, bits)};
+    for (const auto& [id, coefficient] : terms) {
+      if (llvm::APInt low = coefficient.trunc(bits); !low.isZero()) {
+        result.terms.emplace_back(id, std::move(low));
+      }
+    }
+    return result;
+  }
+  // ~x = -1 - x
+  [[nodiscard]] LinearForm complement() const {
+    LinearForm result = known(llvm::APInt::getAllOnes(width()));
+    result.add(*this, llvm::APInt::getAllOnes(width()));
+    return result;
+  }
+  // A total order over forms of any width.
+  [[nodiscard]] bool operator<(const LinearForm& other) const {
+    if (width() != other.width()) { // APInts of different widths do not compare.
+      return width() < other.width();
+    }
+    return std::lexicographical_compare(
+               terms.begin(), terms.end(), other.terms.begin(), other.terms.end(),
+               [](const auto& a, const auto& b) {
+                 return a.first != b.first ? a.first < b.first : a.second.ult(b.second);
+               }) ||
+           (terms == other.terms && constant.ult(other.constant));
+  }
+};
+
+// Names the unknowns of linear forms. Equal ANDs of equal forms share a name,
+// so identities such as (x | y) + (x & y) = x + y cancel exactly.
+class LinearUnknowns {
+public:
+  struct XorParts {
+    llvm::APInt constant;
+    std::vector<LinearForm> terms; // Sorted, without duplicates.
+  };
+  // What an unknown stands for: a value, an AND of two forms, a form rotated
+  // left, one zero-extended to `extended` bits, or something of `opaque` bits
+  // that no value computes. Values that compute the same thing can share an
+  // unknown.
+  struct Origin {
+    const llvm::Value* value = nullptr;
+    LinearForm left;
+    LinearForm right;
+    unsigned rotation = 0;
+    unsigned extended = 0;
+    unsigned opaque = 0;
+
+    [[nodiscard]] unsigned width() const {
+      return value != nullptr  ? value->getType()->getIntegerBitWidth()
+             : opaque != 0   ? opaque
+             : extended != 0 ? extended
+                             : left.width();
+    }
+    [[nodiscard]] bool isAnd() const {
+      return isMade() && rotation == 0 && extended == 0;
+    }
+    // Whether it is computed from the forms above.
+    [[nodiscard]] bool isMade() const { return value == nullptr && opaque == 0; }
+  };
+
+  LinearForm of(const llvm::Value* value) {
+    const auto [found, inserted] = values_.try_emplace(value, origins_.size());
+    if (inserted) {
+      addOrigin({value, {}, {}, 0});
+    }
+    return LinearForm::unknown(found->second, value->getType()->getIntegerBitWidth());
+  }
+
+  // A new unknown that no value stands for.
+  unsigned opaque(unsigned width) {
+    Origin source;
+    source.opaque = width;
+    addOrigin(std::move(source));
+    return static_cast<unsigned>(origins_.size() - 1);
+  }
+
+  [[nodiscard]] const Origin& origin(unsigned id) const { return origins_[id]; }
+
+  // Whether forms are equal, comparing only the bits that either can have.
+  bool agree(const LinearForm& left, const LinearForm& right) {
+    const auto same = [](const LinearForm& a, const LinearForm& b) {
+      return !(a < b) && !(b < a);
+    };
+    if (same(left, right)) {
+      return true;
+    }
+    if (left.exact != left.width() || right.exact != right.width()) {
+      return false;
+    }
+    const unsigned bits = std::max(activeBits(left), activeBits(right));
+    if (bits != 0 && bits < left.width() &&
+        same(truncated(left, bits), truncated(right, bits))) {
+      return true;
+    }
+    LinearForm difference = left;
+    difference.add(right, llvm::APInt::getAllOnes(left.width()));
+    return isZero(difference, std::max(bits, 1U));
+  }
+
+  // Whether the low bits of a sum of bitwise combinations are always zero.
+  // Within a range of bits where no mask or extension begins or ends, bit j of
+  // each combination only depends on bits j of a few words. A word of ones is
+  // -1, so the sum is that of -2^j times its value with each word all zeros or
+  // all ones as bits j are. It is thus enough to look at those values.
+  bool isZero(const LinearForm& form, unsigned bits) const {
+    Ranges ranges;
+    std::set<unsigned> ends;
+    unsigned budget = 64;
+    findEnds(form, ends, budget);
+    for (const unsigned end : ends) {
+      if (end < bits && ranges.ends.size() + 1 < kMaxRanges) {
+        ranges.ends.push_back(end);
+      }
+    }
+    ranges.ends.push_back(bits);
+    for (std::size_t range = 0; range < ranges.ends.size(); ++range) {
+      const auto values = corners(form, range, ranges);
+      const unsigned demanded = bits - ranges.start(range);
+      if (!values || !std::all_of(values->begin(), values->end(), [&](const llvm::APInt& value) {
+            return value.countr_zero() >= demanded;
+          })) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+private:
+  static constexpr unsigned kMaxWords = 4;
+  static constexpr std::size_t kMaxRanges = 4;
+  using Corners = std::array<llvm::APInt, 1U << kMaxWords>;
+  using Combination = std::array<bool, 1U << kMaxWords>; // Of ones, by corner.
+  struct Ranges {
+    std::vector<unsigned> ends; // In order.
+    // Unknowns, or for `true` what a multiple of 2^n makes of one with n bits.
+    std::vector<std::pair<unsigned, bool>> words;
+    unsigned budget = 512;
+
+    [[nodiscard]] unsigned start(std::size_t range) const {
+      return range == 0 ? 0 : ends[range - 1];
+    }
+  };
+
+  // Where the extensions and low masks in a form end.
+  void findEnds(const LinearForm& form, std::set<unsigned>& ends, unsigned& budget) const {
+    for (const auto& [id, coefficient] : form.terms) {
+      const Origin& source = origins_[id];
+      if (budget == 0) {
+        return;
+      }
+      --budget;
+      if (source.extended != 0) {
+        ends.insert(source.left.width());
+        findEnds(source.left, ends, budget);
+      } else if (source.isAnd()) {
+        findEnds(source.left, ends, budget);
+        if (!source.right.isConstant()) {
+          findEnds(source.right, ends, budget);
+        } else if (source.right.constant.isMask()) {
+          ends.insert(source.right.constant.getActiveBits());
+        }
+      }
+    }
+  }
+
+  // The values of a form with each word all zeros or all ones, as they count for
+  // the bits in a range.
+  std::optional<Corners> corners(const LinearForm& form, std::size_t range,
+                                 Ranges& ranges) const {
+    if (ranges.budget == 0 || form.exact != form.width()) {
+      return std::nullopt;
+    }
+    --ranges.budget;
+    Corners result;
+    result.fill(form.constant);
+    const auto add = [&](const Combination& ones, const llvm::APInt& factor) {
+      for (std::size_t corner = 0; corner < ones.size(); ++corner) {
+        if (ones[corner]) {
+          result[corner] -= factor;
+        }
+      }
+    };
+    for (const auto& [id, coefficient] : form.terms) {
+      const Origin& source = origins_[id];
+      llvm::APInt factor = coefficient;
+      if (source.extended != 0 && source.left.width() < form.width()) {
+        const unsigned width = source.left.width();
+        factor = coefficient.trunc(width).sext(form.width());
+        if (factor != coefficient && ranges.start(range) >= width) {
+          const auto moved = word(id, true, ranges);
+          if (!moved) {
+            return std::nullopt;
+          }
+          add(*moved, (coefficient - factor).lshr(width));
+        } else if (factor != coefficient && ranges.ends[range] > width) {
+          return std::nullopt;
+        }
+      }
+      const std::size_t words = ranges.words.size();
+      auto ones = combination(source, range, ranges);
+      if (!ones) {
+        ranges.words.resize(words);
+        ones = word(id, false, ranges);
+      }
+      if (!ones) {
+        return std::nullopt;
+      }
+      add(*ones, factor);
+    }
+    return result;
+  }
+
+  static std::optional<Combination> word(unsigned id, bool moved, Ranges& ranges) {
+    const std::pair wanted{id, moved};
+    auto found = std::find(ranges.words.begin(), ranges.words.end(), wanted);
+    if (found == ranges.words.end()) {
+      if (ranges.words.size() == kMaxWords) {
+        return std::nullopt;
+      }
+      found = ranges.words.insert(found, wanted);
+    }
+    Combination ones{};
+    for (std::size_t corner = 0; corner < ones.size(); ++corner) {
+      ones[corner] = (corner >> (found - ranges.words.begin()) & 1) != 0;
+    }
+    return ones;
+  }
+
+  // What the bits in a range of an extension or AND are, when they are a bitwise
+  // combination of the words.
+  std::optional<Combination> combination(const Origin& source, std::size_t range,
+                                         Ranges& ranges) const {
+    const unsigned start = ranges.start(range);
+    const unsigned size = ranges.ends[range] - start;
+    if (source.extended != 0) {
+      if (start >= source.left.width()) {
+        return Combination{};
+      }
+      return start + size <= source.left.width() ? combination(source.left, range, ranges)
+                                                 : std::nullopt;
+    }
+    if (!source.isAnd()) {
+      return std::nullopt;
+    }
+    if (source.right.isConstant()) {
+      const llvm::APInt mask = source.right.constant.extractBits(size, start);
+      if (mask.isZero()) {
+        return Combination{};
+      }
+      return mask.isAllOnes() ? combination(source.left, range, ranges) : std::nullopt;
+    }
+    // Zeros on one side hide the other one, whatever that is.
+    auto left = combination(source.left, range, ranges);
+    if (left == Combination{}) {
+      return left;
+    }
+    const auto right = combination(source.right, range, ranges);
+    if (right == Combination{}) {
+      return right;
+    }
+    if (!left || !right) {
+      return std::nullopt;
+    }
+    for (std::size_t corner = 0; corner < left->size(); ++corner) {
+      (*left)[corner] = (*left)[corner] && (*right)[corner];
+    }
+    return left;
+  }
+
+  // The same for a form. Lower bits must be such combinations as well, or they
+  // could carry into the range.
+  std::optional<Combination> combination(const LinearForm& form, std::size_t range,
+                                         Ranges& ranges) const {
+    Combination ones{};
+    for (std::size_t lower = 0; lower <= range; ++lower) {
+      const auto values = corners(form, lower, ranges);
+      if (!values) {
+        return std::nullopt;
+      }
+      const unsigned shown = ranges.ends[range] - ranges.start(lower);
+      for (std::size_t corner = 0; corner < ones.size(); ++corner) {
+        const llvm::APInt& value = (*values)[corner];
+        ones[corner] = value.countr_one() >= shown;
+        if (!ones[corner] && value.countr_zero() < shown) {
+          return std::nullopt;
+        }
+      }
+    }
+    return ones;
+  }
+
+public:
+
+  // Terms c1 * (x & m1) + c2 * (x & m2) + ... only depend on the sum of the
+  // coefficients at each bit, so bits with equal sums get one common mask.
+  LinearForm canonical(LinearForm form) {
+    const unsigned width = form.width();
+    return canonical(std::move(form), width);
+  }
+
+  // The same, for a result of which only the low `demanded` bits matter.
+  LinearForm canonical(LinearForm form, unsigned demanded) {
+    if (form.exact != form.width()) {
+      return form;
+    }
+    const auto trim = [&] {
+      if (demanded == form.width()) {
+        return;
+      }
+      form = lowBits(std::move(form), demanded);
+      for (const auto& [id, coefficient] : std::vector(form.terms)) {
+        const Origin source = origins_[id];
+        if (source.isAnd() && source.right.isConstant() && source.width() == form.width()) {
+          const llvm::APInt useful = llvm::APInt::getLowBitsSet(
+              form.width(), demanded - std::min(demanded, coefficient.countr_zero()));
+          form.add(LinearForm::unknown(id, form.width()), -coefficient);
+          form.add(bitAnd(lowBits(source.left, useful.getActiveBits(), false),
+                          LinearForm::known(source.right.constant & useful), false),
+                   coefficient);
+        }
+      }
+      form = lowBits(std::move(form), demanded);
+    };
+    trim();
+    const auto masked = [&](unsigned id) {
+      const Origin& source = origins_[id];
+      return source.isAnd() && source.right.isConstant() &&
+             source.right.width() == form.width();
+    };
+    const auto same = [](const LinearForm& a, const LinearForm& b) {
+      return !(a < b) && !(b < a);
+    };
+    constexpr std::size_t max_masks = 8;
+    unsigned rewrites = 16;
+    for (std::size_t first = 0; rewrites != 0 && first < form.terms.size(); ++first) {
+      if (!masked(form.terms[first].first)) {
+        continue;
+      }
+      const LinearForm base = origins_[form.terms[first].first].left;
+      std::vector<std::pair<unsigned, llvm::APInt>> group;
+      for (const auto& term : form.terms) {
+        if (!masked(term.first)) {
+          continue;
+        }
+        // bitAnd() dropped what a narrower mask makes irrelevant.
+        const Origin& source = origins_[term.first];
+        const unsigned bits = source.right.constant.getActiveBits();
+        if (same(source.left, base) || same(lowBits(source.left, bits), lowBits(base, bits))) {
+          group.push_back(term);
+        }
+      }
+      std::vector<std::pair<llvm::APInt, llvm::APInt>> masks; // Coefficient, bits.
+      // Whether the first bit's sum serves for every bit that it leaves in the
+      // demanded range. The masks are then not needed at all.
+      std::optional<llvm::APInt> common;
+      bool uniform = true;
+      for (unsigned bit = 0; bit < form.width(); ++bit) {
+        llvm::APInt sum(form.width(), 0);
+        for (const auto& [id, coefficient] : group) {
+          if (origins_[id].right.constant[bit]) {
+            sum += coefficient;
+          }
+        }
+        if (!common) {
+          common = sum;
+        }
+        uniform &= bit >= demanded || (sum - *common).countr_zero() + bit >= demanded;
+        if (sum.isZero()) {
+          continue;
+        }
+        auto found = std::find_if(masks.begin(), masks.end(),
+                                  [&](const auto& item) { return item.first == sum; });
+        if (found == masks.end()) {
+          found = masks.insert(found, {sum, llvm::APInt(form.width(), 0)});
+        }
+        found->second.setBit(bit);
+      }
+      if (uniform) {
+        masks.clear();
+        if (!common->isZero()) {
+          masks.emplace_back(*common, llvm::APInt::getAllOnes(form.width()));
+        }
+      }
+      const bool unchanged =
+          masks.size() == group.size() &&
+          std::all_of(group.begin(), group.end(), [&](const auto& term) {
+            return std::any_of(masks.begin(), masks.end(), [&](const auto& item) {
+              return item.first == term.second &&
+                     item.second == origins_[term.first].right.constant;
+            });
+          });
+      if (unchanged || masks.size() > max_masks) {
+        continue;
+      }
+      for (const auto& [id, coefficient] : group) {
+        form.add(LinearForm::unknown(id, form.width()), -coefficient);
+      }
+      for (const auto& [coefficient, mask] : masks) {
+        form.add(mask.isAllOnes() ? base : bitAnd(base, LinearForm::known(mask), false),
+                 coefficient);
+      }
+      // Adding the base can bring in terms that belong to other groups.
+      trim();
+      first = static_cast<std::size_t>(-1);
+      --rewrites;
+    }
+    return form;
+  }
+
+  // The form must describe its whole width.
+  LinearForm extend(const LinearForm& form, unsigned width) {
+    if (form.isConstant()) {
+      return LinearForm::known(form.constant.zext(width));
+    }
+    if (const Origin* const source = soleOrigin(form); source != nullptr && source->extended != 0) {
+      return extend(LinearForm(source->left), width);
+    }
+    if (const auto found = extended_.find({form, width}); found != extended_.end()) {
+      return found->second;
+    }
+    LinearForm result;
+    if (const Origin* const source = soleOrigin(form);
+        source != nullptr && source->isAnd() && source->right.isConstant()) {
+      const LinearForm inner = source->left; // lifted() can add origins.
+      const LinearForm mask = LinearForm::known(source->right.constant.zext(width));
+      result = bitAnd(lifted(inner, width), mask);
+    } else if (source == nullptr && range(form)) {
+      result = lifted(form, width); // Cannot wrap, so neither can its extension.
+    } else {
+      const auto [found, inserted] =
+          extensions_.try_emplace(std::pair{form, width}, origins_.size());
+      if (inserted) {
+        addOrigin({nullptr, form, {}, 0, width});
+      }
+      result = LinearForm::unknown(found->second, width);
+    }
+    extended_.try_emplace({form, width}, result);
+    return result;
+  }
+
+  // The only value besides zero of a form that is one term with one possible bit.
+  [[nodiscard]] std::optional<llvm::APInt> onlyValue(const LinearForm& form) const {
+    if (form.terms.size() != 1 || !form.constant.isZero() || form.exact != form.width()) {
+      return std::nullopt;
+    }
+    const auto& [id, factor] = form.terms[0];
+    const Origin& source = origins_[id];
+    if (source.width() == form.width() && source.isAnd() && source.right.isConstant() &&
+        source.right.constant.isPowerOf2()) {
+      return source.right.constant * factor;
+    }
+    if (activeBits(LinearForm::unknown(id, form.width())) == 1) {
+      return factor;
+    }
+    return std::nullopt;
+  }
+
+  // x ^ c when x can only have bits of c.
+  static LinearForm flipped(const LinearForm& form, const llvm::APInt& bits) {
+    LinearForm result = LinearForm::known(bits);
+    result.add(form, llvm::APInt::getAllOnes(form.width()));
+    return result;
+  }
+
+  // A form of the fewest bits that is zero exactly when this one is.
+  LinearForm zeroTest(LinearForm form) {
+    constexpr unsigned max_rounds = 8;
+    for (unsigned round = 0; round < max_rounds; ++round) {
+      const Origin* const found = soleOrigin(form);
+      if (found == nullptr) {
+        break;
+      }
+      const Origin source = *found; // bitAnd can add origins.
+      const unsigned bits = activeBits(form);
+      if (source.extended != 0) {
+        form = source.left;
+      } else if (source.isAnd() && bits != 0 && bits < form.width()) {
+        form = bitAnd(unwrapped(source.left.resized(bits, false)),
+                      unwrapped(source.right.resized(bits, false)));
+      } else {
+        break;
+      }
+    }
+    return form;
+  }
+
+  // Drops zero extensions and masks that do not affect a narrow form, and
+  // narrows the other ANDs.
+  LinearForm unwrapped(LinearForm form) {
+    constexpr unsigned max_rounds = 8;
+    for (unsigned round = 0; round < max_rounds; ++round) {
+      bool changed = false;
+      for (const auto& [id, coefficient] : std::vector(form.terms)) {
+        const Origin source = origins_[id];
+        const unsigned width = form.width();
+        if (source.isAnd() && source.width() > width && !source.right.isConstant() &&
+            source.left.exact >= width && source.right.exact >= width) {
+          LinearForm left = truncated(source.left, width);
+          LinearForm right = truncated(source.right, width);
+          const LinearForm both = bitAnd(std::move(left), std::move(right));
+          form.add(LinearForm::unknown(id, width), -coefficient);
+          form.add(both, coefficient);
+          changed = true;
+          continue;
+        }
+        if (source.value != nullptr || source.left.width() < width ||
+            (source.extended == 0 &&
+             (!source.isAnd() || !source.right.isConstant() ||
+              source.right.constant.countr_one() < width))) {
+          continue;
+        }
+        form.add(LinearForm::unknown(id, width), -coefficient);
+        form.add(source.left.resized(width, false), coefficient);
+        changed = true;
+      }
+      if (!changed) {
+        break;
+      }
+    }
+    return form;
+  }
+
+  // The low `width` bits. Parts of an XOR that differ only above them cancel.
+  LinearForm truncated(const LinearForm& form, unsigned width) {
+    if (const auto found = truncated_.find({form, width}); found != truncated_.end()) {
+      return found->second;
+    }
+    LinearForm result = computeTruncated(form, width);
+    truncated_.try_emplace({form, width}, result);
+    return result;
+  }
+
+  LinearForm computeTruncated(const LinearForm& form, unsigned width) {
+    if (form.exact == form.width() && width < form.width()) {
+      if (const XorParts parts = xorParts(form); parts.terms.size() > 1) {
+        XorParts narrow{parts.constant.trunc(width), {}};
+        for (const LinearForm& term : parts.terms) {
+          addParts(narrow, xorParts(unwrapped(term.resized(width, false))));
+        }
+        if (narrow.terms.size() < parts.terms.size()) {
+          LinearForm result = LinearForm::known(narrow.constant);
+          for (const LinearForm& term : narrow.terms) {
+            result = bitXor(result, term);
+          }
+          return result;
+        }
+      }
+    }
+    LinearForm result = unwrapped(form.resized(width, false));
+    recognizeXor(result);
+    return result;
+  }
+
+  // Notes that `form` or its complement is an XOR when it reads
+  // a + b - 2 * (a & b), or a + b - (a & b), which is a ^ b ^ (a & b).
+  void recognizeXor(const LinearForm& form) {
+    if (form.exact == form.width() && !recognizeExactXor(form)) {
+      recognizeExactXor(form.complement());
+    }
+  }
+
+  bool recognizeExactXor(const LinearForm& form) {
+    constexpr std::size_t max_items = 5;
+    if (xors_.contains(form)) {
+      return true;
+    }
+    if (form.width() < 2 || form.terms.size() > max_items + 1) {
+      return false;
+    }
+    const unsigned width = form.width();
+    const llvm::APInt one(width, 1);
+    const llvm::APInt minus_two = llvm::APInt::getAllOnes(width).shl(1);
+    for (const auto& [id, coefficient] : form.terms) {
+      const bool is_or = coefficient.isAllOnes();
+      if ((!is_or && coefficient != minus_two) || !origins_[id].isAnd() ||
+          origins_[id].width() != width) {
+        continue;
+      }
+      std::vector<LinearForm> items;
+      for (const auto& [other, factor] : form.terms) {
+        if (other != id) {
+          items.push_back({llvm::APInt(width, 0), {{other, factor}}, width});
+        }
+      }
+      if (!form.constant.isZero()) {
+        items.push_back(LinearForm::known(form.constant));
+      }
+      if (items.size() < 2 || items.size() > max_items) {
+        continue;
+      }
+      // The last item always goes right, so each split is tried once.
+      for (unsigned split = 1; split < 1u << (items.size() - 1); ++split) {
+        LinearForm left = LinearForm::known(llvm::APInt(width, 0));
+        LinearForm right = left;
+        for (std::size_t index = 0; index < items.size(); ++index) {
+          ((split >> index & 1) != 0 ? left : right).add(items[index], one);
+        }
+        const LinearForm both = bitAnd(left, right);
+        const LinearForm expected = LinearForm::unknown(id, width);
+        if (both < expected || expected < both) {
+          continue;
+        }
+        XorParts parts = xorParts(left);
+        addParts(parts, xorParts(right));
+        if (is_or) {
+          addParts(parts, xorParts(expected));
+        }
+        xors_.try_emplace(form, std::move(parts));
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Rotates left. The form must describe its whole width. Rotations distribute
+  // over XOR, and consecutive ones combine.
+  LinearForm rotate(const LinearForm& form, unsigned amount) {
+    const unsigned width = form.width();
+    amount %= width;
+    if (amount == 0) {
+      return form;
+    }
+    const XorParts parts = xorParts(form);
+    LinearForm result = LinearForm::known(parts.constant.rotl(amount));
+    for (const LinearForm& term : parts.terms) {
+      result = bitXor(result, rotateTerm(term, amount));
+    }
+    return result;
+  }
+
+  // x >> amount, when x was shifted left by as much or contains a rotation that
+  // may cancel; nullopt otherwise. The form must describe its whole width.
+  std::optional<LinearForm> shiftRight(const LinearForm& form, unsigned amount) {
+    if (form.constant.countr_zero() >= amount &&
+        std::all_of(form.terms.begin(), form.terms.end(), [&](const auto& term) {
+          return term.second.countr_zero() >= amount;
+        })) {
+      const unsigned bits = form.width() - amount;
+      LinearForm shifted = LinearForm::known(form.constant.ashr(amount));
+      for (const auto& [id, factor] : form.terms) {
+        const Origin source = origins_[id]; // bitAnd can add origins.
+        // Only the low bits remain, where the operands may look simpler.
+        const bool reducible = source.isAnd() && source.width() == form.width() &&
+                               !source.right.isConstant();
+        shifted.add(reducible ? bitAnd(lowBits(source.left, bits), lowBits(source.right, bits))
+                              : LinearForm::unknown(id, form.width()),
+                    factor.ashr(amount));
+      }
+      recognizeXor(shifted);
+      return maskedXor(xorParts(shifted), bits);
+    }
+    const XorParts parts = xorParts(form);
+    if (std::none_of(parts.terms.begin(), parts.terms.end(), [&](const LinearForm& term) {
+          const Origin* const source = soleOrigin(term);
+          return source != nullptr && source->rotation != 0;
+        })) {
+      return std::nullopt;
+    }
+    const unsigned width = form.width();
+    return maskedXor(xorParts(rotate(form, width - amount)), width - amount);
+  }
+
+  // The low `bits` of an XOR, as the XOR of its masked parts. With `shorter`,
+  // only when some of them cancel.
+  std::optional<LinearForm> maskedXor(const XorParts& parts, unsigned bits,
+                                      bool shorter = false) {
+    const llvm::APInt mask = llvm::APInt::getLowBitsSet(parts.constant.getBitWidth(), bits);
+    XorParts masked{parts.constant & mask, {}};
+    for (const LinearForm& term : parts.terms) {
+      addParts(masked, xorParts(bitAnd(lowBits(term, bits), LinearForm::known(mask))));
+    }
+    if (shorter && masked.terms.size() >= parts.terms.size()) {
+      return std::nullopt;
+    }
+    LinearForm result = LinearForm::known(masked.constant);
+    for (const LinearForm& term : masked.terms) {
+      result = bitXor(result, term);
+    }
+    return result;
+  }
+
+  // Both forms must describe their whole width.
+  LinearForm bitAnd(LinearForm left, LinearForm right, bool split_xor = true) {
+    const unsigned width = left.width();
+    const llvm::APInt minus_one = llvm::APInt::getAllOnes(width);
+    if (left.isConstant() && right.isConstant()) {
+      return LinearForm::known(left.constant & right.constant);
+    }
+    if (left.isConstant()) {
+      std::swap(left, right);
+    }
+    if (right.isConstant()) {
+      if (right.constant.isZero()) {
+        return right;
+      }
+      if (const Origin* const source = soleOrigin(left);
+          source != nullptr && source->isAnd() && source->right.isConstant()) {
+        const LinearForm inner = source->left; // bitAnd can add origins.
+        const llvm::APInt mask = source->right.constant & right.constant;
+        return bitAnd(inner, LinearForm::known(mask), split_xor);
+      }
+      // 2x & m = 2 * (x & (m >> 1))
+      if (left.isEven()) {
+        LinearForm result = LinearForm::known(llvm::APInt(width, 0));
+        result.add(bitAnd(left.halved(), LinearForm::known(right.constant.ashr(1))),
+                   llvm::APInt(width, 2));
+        return result;
+      }
+      if (const unsigned bits = right.constant.countr_one();
+          split_xor && bits != width && bits == right.constant.getActiveBits()) {
+        if (const XorParts parts = xorParts(left); parts.terms.size() > 1) {
+          // A masked part can be this same AND again: in x = a ^ b with an even
+          // a, b & 1 is x & 1.
+          if (const auto [active, entered] = splitting_.emplace(left, bits); entered) {
+            auto result = maskedXor(parts, bits, true);
+            splitting_.erase(active);
+            if (result) {
+              return std::move(*result);
+            }
+          }
+        }
+      }
+      // (x ^ c) & m = (x & m & ~c) + (c & m) - (x & m & c)
+      if (const XorParts parts = xorParts(left);
+          split_xor && !parts.constant.isZero() && !parts.constant.isAllOnes()) {
+        const LinearForm rest = bitXor(left, LinearForm::known(parts.constant));
+        LinearForm result = LinearForm::known(right.constant & parts.constant);
+        result.add(bitAnd(rest, LinearForm::known(right.constant & ~parts.constant), false),
+                   llvm::APInt(width, 1));
+        result.add(bitAnd(rest, LinearForm::known(right.constant & parts.constant), false),
+                   minus_one);
+        return result;
+      }
+    }
+    // (x ^ y) & (x & y) = 0
+    for (const bool swapped : {false, true}) {
+      const Origin* const both = soleOrigin(swapped ? right : left);
+      if (both == nullptr || !both->isAnd() || both->right.isConstant()) {
+        continue;
+      }
+      const LinearForm first = both->left; // bitXor can add origins.
+      const LinearForm second = both->right;
+      const LinearForm either = bitXor(first, second);
+      const LinearForm& other = swapped ? left : right;
+      if (!(either < other) && !(other < either)) {
+        return LinearForm::known(llvm::APInt(width, 0));
+      }
+    }
+    // When one side has only low bits, the other side's high bits do not matter.
+    // Only the side reduced last may then ignore them, because reducing it can
+    // remove the very mask that limited the other side.
+    unsigned left_bits = width;
+    unsigned right_bits = width;
+    if (right.isConstant() && right.constant.countr_one() >= activeBits(left)) {
+      return left;
+    }
+    if (right.isConstant()) {
+      // The bits above those that vary are the same for every value.
+      if (const auto bounds = range(left);
+          bounds &&
+          right.constant.countr_one() >= (bounds->first ^ bounds->second).getActiveBits()) {
+        left.constant -= bounds->first & ~right.constant;
+        return left;
+      }
+    }
+    constexpr unsigned max_reductions = 4;
+    for (unsigned round = 0; round < max_reductions; ++round) {
+      const unsigned left_active = activeBits(left);
+      const unsigned right_active = activeBits(right);
+      const bool reduce_right =
+          left_active < right_active ||
+          (left_active == right_active && !hasMask(left, left_active));
+      const unsigned bits = std::min(left_active, right_active);
+      if (bits == width) {
+        break;
+      }
+      LinearForm& side = reduce_right ? right : left;
+      // Under a constant mask only drop other masks: canonical() merges the
+      // masks of one operand, which must then look the same under each.
+      // A sum keeps its own, or it would differ between narrow and wide masks,
+      // unless terms vanish without them.
+      const bool constant_mask = !reduce_right && right.isConstant();
+      if (constant_mask && side.terms.size() > 1) {
+        if (LinearForm reduced = lowBits(side, bits); reduced.terms.size() < side.terms.size()) {
+          return bitAnd(std::move(reduced), std::move(right), split_xor);
+        }
+        break;
+      }
+      LinearForm reduced = lowBits(side, bits, !constant_mask);
+      const bool changed = reduced < side || side < reduced;
+      side = std::move(reduced);
+      left_bits = reduce_right || constant_mask ? width : bits;
+      right_bits = reduce_right ? bits : width;
+      if (!changed) {
+        break;
+      }
+    }
+    if (left.isConstant() && right.isConstant()) {
+      return LinearForm::known(left.constant & right.constant);
+    }
+    // ~x & y = y - (x & y) reduces every complement to one representative.
+    if (LinearForm inverse = lowBits(left.complement(), left_bits); isSimpler(inverse, left)) {
+      LinearForm result = right;
+      result.add(bitAnd(std::move(inverse), std::move(right), split_xor), minus_one);
+      return result;
+    }
+    if (LinearForm inverse = lowBits(right.complement(), right_bits);
+        isSimpler(inverse, right)) {
+      LinearForm result = left;
+      result.add(bitAnd(std::move(left), std::move(inverse), split_xor), minus_one);
+      return result;
+    }
+    if (right < left) {
+      std::swap(left, right);
+    }
+    if (!(left < right)) {
+      return left; // x & x
+    }
+    if (left.isConstant() && left.constant.isZero()) {
+      return left;
+    }
+    if (right.isConstant() && right.constant.isZero()) {
+      return right;
+    }
+    if (left.isConstant()) {
+      std::swap(left, right);
+    }
+    const auto [found, inserted] =
+        ands_.try_emplace(std::pair{left, right}, origins_.size());
+    if (inserted) {
+      addOrigin({nullptr, std::move(left), std::move(right), 0});
+    }
+    return LinearForm::unknown(found->second, width);
+  }
+
+  // Both forms must describe their whole width. Equal operands cancel however
+  // the XORs were nested; the rest is x ^ y = x + y - 2 * (x & y).
+  LinearForm bitXor(const LinearForm& left, const LinearForm& right) {
+    XorParts parts = xorParts(left);
+    addParts(parts, xorParts(right));
+    if (parts.terms.size() > 1) {
+      XorParts halves{parts.constant, {}};
+      for (const LinearForm& term : parts.terms) {
+        addParts(halves, disjointParts(term));
+      }
+      if (halves.terms.size() < parts.terms.size()) {
+        parts = std::move(halves);
+      }
+    }
+    const auto combine = [&](LinearForm& result, const LinearForm& term) {
+      const LinearForm both = bitAnd(result, term);
+      result.add(term, llvm::APInt(left.width(), 1));
+      result.add(both, llvm::APInt::getAllOnes(left.width()).shl(1));
+      result = canonical(std::move(result));
+    };
+    constexpr std::size_t max_parts = 8;
+    const bool remember = parts.terms.size() <= max_parts;
+    const llvm::APInt zero(left.width(), 0);
+    LinearForm result = LinearForm::known(zero);
+    for (const LinearForm& term : parts.terms) {
+      combine(result, term);
+    }
+    if (parts.terms.size() > 1 && remember) {
+      xors_.try_emplace(result, XorParts{zero, parts.terms});
+    }
+    // The constant comes last, so the rest looks the same with any constant.
+    if (!parts.constant.isZero()) {
+      combine(result, LinearForm::known(parts.constant));
+      if (!parts.terms.empty() && remember) {
+        xors_.try_emplace(result, std::move(parts));
+      }
+    }
+    return result;
+  }
+
+  XorParts xorParts(const LinearForm& form) const {
+    if (form.isConstant()) {
+      return {form.constant, {}};
+    }
+    const llvm::APInt zero(form.width(), 0);
+    if (const auto found = xors_.find(form); found != xors_.end()) {
+      return found->second;
+    }
+    LinearForm inverse = form.complement();
+    if (const auto found = xors_.find(inverse); found != xors_.end()) {
+      return {~found->second.constant, found->second.terms};
+    }
+    if (isSimpler(inverse, form)) {
+      return {~zero, {std::move(inverse)}};
+    }
+    return {zero, {form}};
+  }
+
+private:
+  // XORs `other` into `parts`; equal terms cancel.
+  static void addParts(XorParts& parts, const XorParts& other) {
+    parts.constant ^= other.constant;
+    for (const LinearForm& term : other.terms) {
+      const auto found = std::lower_bound(parts.terms.begin(), parts.terms.end(), term);
+      if (found != parts.terms.end() && !(term < *found)) {
+        parts.terms.erase(found);
+      } else {
+        parts.terms.insert(found, term);
+      }
+    }
+  }
+
+  // A sum whose parts share no bit is also their XOR, like w * (2^32 + 1) with a
+  // 32-bit w. Each part and its complement within its bits get the same term.
+  XorParts disjointParts(const LinearForm& form) const {
+    const unsigned width = form.width();
+    for (const auto& split : form.terms) {
+      const unsigned bits = originBits(split.first);
+      if (bits == 0 || bits >= width) {
+        continue;
+      }
+      const llvm::APInt low_mask = llvm::APInt::getLowBitsSet(width, bits);
+      LinearForm low = LinearForm::known(form.constant & low_mask);
+      LinearForm high = LinearForm::known(form.constant & ~low_mask);
+      for (const auto& [id, factor] : form.terms) {
+        const llvm::APInt low_factor = factor.trunc(bits).sext(width);
+        low.add(LinearForm::unknown(id, width), low_factor);
+        high.add(LinearForm::unknown(id, width), factor - low_factor);
+      }
+      const auto bounds = range(low);
+      if (low.isConstant() || high.isConstant() || !bounds ||
+          bounds->second.getActiveBits() > bits) {
+        continue;
+      }
+      XorParts parts{llvm::APInt(width, 0), {}};
+      const auto add = [&](LinearForm part, const llvm::APInt& mask) {
+        LinearForm inverse = flipped(part, mask);
+        const bool invert = inverse < part;
+        addParts(parts, {invert ? mask : llvm::APInt(width, 0),
+                         {invert ? std::move(inverse) : std::move(part)}});
+      };
+      add(std::move(low), low_mask);
+      add(std::move(high), ~low_mask);
+      return parts;
+    }
+    return {llvm::APInt(width, 0), {form}};
+  }
+
+  // The origin of a form that is exactly one unknown.
+  const Origin* soleOrigin(const LinearForm& form) const {
+    if (form.terms.size() != 1 || !form.constant.isZero() || form.exact != form.width() ||
+        !form.terms[0].second.isOne()) {
+      return nullptr;
+    }
+    const Origin& source = origins_[form.terms[0].first];
+    return source.width() == form.width() ? &source : nullptr;
+  }
+
+  // Which of a form and its complement represents both.
+  bool isSimpler(const LinearForm& form, const LinearForm& complement) const {
+    const unsigned bits = activeBits(form);
+    const unsigned other = activeBits(complement);
+    return bits != other ? bits < other : form < complement;
+  }
+
+  // How many low bits can be set.
+  unsigned activeBits(const LinearForm& form) const {
+    const unsigned width = form.width();
+    if (form.isConstant()) {
+      return form.constant.getActiveBits();
+    }
+    if (form.exact != width) {
+      return width;
+    }
+    if (form.terms.size() > 1) {
+      return sumBits(form);
+    }
+    const Origin& source = origins_[form.terms[0].first];
+    if (form.terms[0].second.isAllOnes() && source.isAnd() && source.width() == width &&
+        source.right.isConstant() && source.right.constant == form.constant) {
+      return form.constant.getActiveBits(); // m - (x & m) = ~x & m
+    }
+    if (!form.constant.isZero() || !form.terms[0].second.isPowerOf2()) {
+      return sumBits(form);
+    }
+    if (source.width() != width) {
+      return width;
+    }
+    return std::min(width, originBits(form.terms[0].first) + form.terms[0].second.logBase2());
+  }
+
+  // How many low bits an unknown can set.
+  unsigned originBits(unsigned id) const { return origin_bits_[id]; }
+
+  // Every unknown in the operands exists already, so their bounds are known and
+  // finding this one does not recurse.
+  void addOrigin(Origin source) {
+    origin_bits_.push_back(source.extended != 0 ? source.left.width()
+                           : source.isAnd()
+                               ? std::min(activeBits(source.left), activeBits(source.right))
+                               : source.width());
+    origins_.push_back(std::move(source));
+  }
+
+  // The smallest and largest unsigned value of a form, when it cannot wrap.
+  std::optional<std::pair<llvm::APInt, llvm::APInt>> range(const LinearForm& form) const {
+    constexpr std::size_t max_terms = 8;
+    const unsigned width = form.width();
+    if (form.exact != width || form.terms.size() > max_terms) {
+      return std::nullopt;
+    }
+    bool wraps = false;
+    llvm::APInt least = form.constant;
+    llvm::APInt most = form.constant;
+    for (const auto& [id, factor] : form.terms) {
+      const Origin& source = origins_[id];
+      llvm::APInt largest(width, 0);
+      if (source.width() == width && source.isAnd() && source.right.isConstant()) {
+        largest = source.right.constant;
+      } else {
+        const unsigned bits = activeBits(LinearForm::unknown(id, width));
+        if (bits >= width) {
+          return std::nullopt;
+        }
+        largest = llvm::APInt::getLowBitsSet(width, bits);
+      }
+      bool overflow = false;
+      const llvm::APInt change = largest.umul_ov(factor.abs(), overflow);
+      wraps |= overflow;
+      if (factor.isNegative()) {
+        least = least.usub_ov(change, overflow);
+      } else {
+        most = most.uadd_ov(change, overflow);
+      }
+      wraps |= overflow;
+    }
+    return wraps ? std::nullopt : std::optional(std::pair{std::move(least), std::move(most)});
+  }
+
+  // How many low bits a sum can set.
+  unsigned sumBits(const LinearForm& form) const {
+    const auto bounds = range(form);
+    return bounds ? bounds->second.getActiveBits() : form.width();
+  }
+
+  // A wider form with the same low bits.
+  LinearForm lifted(const LinearForm& form, unsigned width) {
+    LinearForm result = LinearForm::known(form.constant.zext(width));
+    for (const auto& [id, factor] : form.terms) {
+      const unsigned whole = origins_[id].width();
+      result.add(whole >= width ? LinearForm::unknown(id, width)
+                                : extend(LinearForm::unknown(id, whole), width),
+                 factor.sext(width));
+    }
+    return result;
+  }
+
+  // Whether a term is masked to exactly `bits` low bits or more.
+  bool hasMask(const LinearForm& form, unsigned bits) const {
+    return std::any_of(form.terms.begin(), form.terms.end(), [&](const auto& term) {
+      const Origin& source = origins_[term.first];
+      return source.isAnd() && source.right.isConstant() &&
+             source.right.constant.countr_one() >= bits;
+    });
+  }
+
+  // A form that agrees with this one on the low `bits`.
+  LinearForm lowBits(LinearForm form, unsigned bits, bool coefficients = true) const {
+    if (bits >= form.width()) {
+      return form;
+    }
+    const auto reduce = [&] {
+      if (!coefficients) {
+        return;
+      }
+      const llvm::APInt mask = llvm::APInt::getLowBitsSet(form.width(), bits);
+      form.constant &= mask;
+      for (auto& term : form.terms) {
+        term.second &= mask;
+      }
+      std::erase_if(form.terms, [](const auto& term) { return term.second.isZero(); });
+    };
+    reduce();
+    constexpr unsigned max_rounds = 8;
+    for (unsigned round = 0; round < max_rounds && hasMask(form, bits); ++round) {
+      for (const auto& [id, coefficient] : std::vector(form.terms)) {
+        const Origin& source = origins_[id];
+        if (source.isAnd() && source.right.isConstant() && source.width() == form.width() &&
+            source.right.constant.countr_one() >= bits) {
+          form.add(LinearForm::unknown(id, form.width()), -coefficient);
+          form.add(source.left, coefficient);
+        }
+      }
+      reduce();
+    }
+    return form;
+  }
+
+  LinearForm rotateTerm(const LinearForm& term, unsigned amount) {
+    const unsigned width = term.width();
+    LinearForm base = term;
+    if (term.terms.size() == 1 && term.constant.isZero() && term.terms[0].second.isOne()) {
+      const Origin& source = origins_[term.terms[0].first];
+      if (source.rotation != 0 && source.left.width() == width) {
+        amount = (amount + source.rotation) % width;
+        base = source.left;
+      }
+    }
+    if (amount == 0) {
+      return base;
+    }
+    const auto [found, inserted] =
+        rotations_.try_emplace(std::pair{base, amount}, origins_.size());
+    if (inserted) {
+      addOrigin({nullptr, std::move(base), {}, amount});
+    }
+    return LinearForm::unknown(found->second, width);
+  }
+
+  std::vector<Origin> origins_; // By unknown.
+  std::map<LinearForm, XorParts> xors_;
+  std::unordered_map<const llvm::Value*, unsigned> values_;
+  std::map<std::pair<LinearForm, LinearForm>, unsigned> ands_;
+  std::map<std::pair<LinearForm, unsigned>, unsigned> rotations_;
+  std::map<std::pair<LinearForm, unsigned>, unsigned> extensions_;
+  std::map<std::pair<LinearForm, unsigned>, LinearForm> extended_;
+  std::map<std::pair<LinearForm, unsigned>, LinearForm> truncated_;
+  std::vector<unsigned> origin_bits_; // By unknown.
+  std::set<std::pair<LinearForm, unsigned>> splitting_; // XORs bitAnd() is splitting.
+};
+
+// The form of one operation, or nullopt when it is not linear in its operands.
+std::optional<LinearForm> linearOperation(const llvm::Instruction& instruction,
+                                          const std::vector<const LinearForm*>& operands,
+                                          LinearUnknowns& unknowns) {
+  using llvm::Instruction;
+  const unsigned width = instruction.getType()->getIntegerBitWidth();
+  const LinearForm& left = *operands[0];
+  switch (instruction.getOpcode()) {
+  case Instruction::Trunc:
+    return left.exact == left.width() ? unknowns.truncated(left, width)
+                                      : left.resized(width, false);
+  case Instruction::ZExt:
+  case Instruction::SExt:
+    return left.resized(width, instruction.getOpcode() == Instruction::SExt);
+  case Instruction::Add:
+  case Instruction::Sub: {
+    LinearForm result = left;
+    result.add(*operands[1], instruction.getOpcode() == Instruction::Add
+                                 ? llvm::APInt(width, 1)
+                                 : llvm::APInt::getAllOnes(width));
+    return result;
+  }
+  default:
+    break;
+  }
+  if (instruction.getOpcode() == Instruction::ICmp) {
+    LinearForm difference = left;
+    difference.add(*operands[1], llvm::APInt::getAllOnes(left.width()));
+    const auto& compare = llvm::cast<llvm::ICmpInst>(instruction);
+    if (left.isConstant() && operands[1]->isConstant()) {
+      return LinearForm::known(llvm::APInt(
+          1, llvm::ICmpInst::compare(left.constant, operands[1]->constant,
+                                     compare.getPredicate()) ? 1 : 0));
+    }
+    if (compare.isEquality() && difference.isConstant()) {
+      return LinearForm::known(llvm::APInt(
+          1, difference.constant.isZero() ==
+                     (compare.getPredicate() == llvm::CmpInst::ICMP_EQ) ? 1 : 0));
+    }
+    return std::nullopt;
+  }
+  if (std::all_of(operands.begin(), operands.end(),
+                  [](const LinearForm* operand) { return operand->isConstant(); })) {
+    const llvm::APInt& a = left.constant;
+    if (const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction)) {
+      if (intrinsic->getIntrinsicID() == llvm::Intrinsic::ctpop) {
+        return LinearForm::known(llvm::APInt(width, a.popcount()));
+      }
+      const bool rotate_left = intrinsic->getIntrinsicID() == llvm::Intrinsic::fshl;
+      const auto amount = static_cast<unsigned>(operands[2]->constant.urem(width));
+      if (amount == 0) {
+        return LinearForm::known(operands[rotate_left ? 0 : 1]->constant);
+      }
+      const unsigned shift = rotate_left ? amount : width - amount;
+      return LinearForm::known(a.shl(shift) | operands[1]->constant.lshr(width - shift));
+    }
+    const llvm::APInt& b = operands[1]->constant;
+    switch (instruction.getOpcode()) {
+    case Instruction::Mul:
+      return LinearForm::known(a * b);
+    case Instruction::And:
+      return LinearForm::known(a & b);
+    case Instruction::Or:
+      return LinearForm::known(a | b);
+    case Instruction::Xor:
+      return LinearForm::known(a ^ b);
+    case Instruction::Shl:
+    case Instruction::LShr:
+    case Instruction::AShr: {
+      if (b.uge(width)) {
+        return std::nullopt;
+      }
+      const auto amount = static_cast<unsigned>(b.getZExtValue());
+      return LinearForm::known(instruction.getOpcode() == Instruction::Shl    ? a.shl(amount)
+                               : instruction.getOpcode() == Instruction::LShr ? a.lshr(amount)
+                                                                              : a.ashr(amount));
+    }
+    default:
+      return std::nullopt;
+    }
+  }
+  if (!instruction.isBinaryOp()) {
+    // Rotating all zeros or all ones by any amount changes nothing.
+    const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+    if (intrinsic != nullptr && operands.size() == 3 && left.isConstant() &&
+        operands[1]->isConstant() && left.constant == operands[1]->constant &&
+        (left.constant.isZero() || left.constant.isAllOnes())) {
+      return left;
+    }
+    if (intrinsic != nullptr && operands.size() == 3 && left.exact == width &&
+        operands[1]->exact == width && !(left < *operands[1]) && !(*operands[1] < left)) {
+      // Only the amount modulo the width matters.
+      const LinearForm amount =
+          llvm::isPowerOf2_32(width) && !operands[2]->isConstant()
+              ? unknowns.canonical(*operands[2], llvm::Log2_32(width))
+              : *operands[2];
+      if (amount.isConstant()) {
+        const auto distance = static_cast<unsigned>(amount.constant.urem(width));
+        return unknowns.rotate(left, intrinsic->getIntrinsicID() == llvm::Intrinsic::fshl
+                                         ? distance
+                                         : width - distance);
+      }
+    }
+    return std::nullopt;
+  }
+  if (instruction.getOpcode() == Instruction::And || instruction.getOpcode() == Instruction::Or ||
+      instruction.getOpcode() == Instruction::Xor) {
+    const LinearForm& right = *operands[1];
+    if (left.exact != width || right.exact != width) {
+      return std::nullopt;
+    }
+    if (instruction.getOpcode() == Instruction::Xor) {
+      return unknowns.bitXor(left, right);
+    }
+    LinearForm both = unknowns.bitAnd(left, right);
+    if (instruction.getOpcode() == Instruction::And) {
+      return both;
+    }
+    LinearForm result = left; // x | y = x + y - (x & y)
+    result.add(right, llvm::APInt(width, 1));
+    result.add(both, llvm::APInt::getAllOnes(width));
+    return result;
+  }
+  const bool swap = left.isConstant();
+  const LinearForm& other = swap ? *operands[1] : left;
+  const LinearForm& fixed = swap ? left : *operands[1];
+  if (!fixed.isConstant()) {
+    return std::nullopt;
+  }
+  const llvm::APInt& mask = fixed.constant;
+  switch (instruction.getOpcode()) {
+  case Instruction::Mul: {
+    LinearForm result{llvm::APInt(width, 0), {}, width};
+    result.add(other, mask);
+    return result;
+  }
+  case Instruction::Shl: {
+    if (swap || mask.uge(width)) {
+      return std::nullopt;
+    }
+    LinearForm result{llvm::APInt(width, 0), {}, width};
+    result.add(other, llvm::APInt(width, 1).shl(static_cast<unsigned>(mask.getZExtValue())));
+    return result;
+  }
+  case Instruction::LShr:
+    if (swap || mask.uge(width) || other.exact != width) {
+      return std::nullopt;
+    }
+    return unknowns.shiftRight(other, static_cast<unsigned>(mask.getZExtValue()));
+  default:
+    return std::nullopt;
+  }
+}
+
+// The constants a phi can be, through other phis and selects. An operand with
+// few unknown bits counts as every value those bits allow.
+std::optional<std::vector<llvm::APInt>> joinedConstants(const llvm::PHINode* phi) {
+  constexpr std::size_t max_nodes = 1024;
+  constexpr std::size_t max_values = 64;
+  constexpr unsigned max_unknown_bits = 4;
+  const auto add = [](std::vector<llvm::APInt>& known, const llvm::APInt& value) {
+    if (std::find(known.begin(), known.end(), value) == known.end()) {
+      known.push_back(value);
+    }
+  };
+  std::vector<const llvm::Value*> nodes{phi};
+  llvm::SmallPtrSet<const llvm::Value*, 32> visited{phi};
+  std::vector<llvm::APInt> values;
+  for (std::size_t index = 0; index < nodes.size(); ++index) {
+    const auto visit = [&](const llvm::Value* operand) {
+      if (visited.insert(operand).second) {
+        nodes.push_back(operand);
+      }
+    };
+    if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(nodes[index])) {
+      add(values, constant->getValue());
+    } else if (const auto* const join = llvm::dyn_cast<llvm::PHINode>(nodes[index])) {
+      for (const llvm::Value* operand : join->incoming_values()) {
+        visit(operand);
+      }
+    } else if (const auto* const select = llvm::dyn_cast<llvm::SelectInst>(nodes[index])) {
+      visit(select->getTrueValue());
+      visit(select->getFalseValue());
+    } else {
+      const llvm::KnownBits bits =
+          llvm::computeKnownBits(nodes[index], phi->getModule()->getDataLayout());
+      const llvm::APInt unknown = ~(bits.Zero | bits.One);
+      if (unknown.popcount() > max_unknown_bits) {
+        return std::nullopt;
+      }
+      // Counts through the subsets of the unknown bits.
+      llvm::APInt subset = unknown;
+      do {
+        add(values, bits.One | subset);
+        subset = (subset - 1) & unknown;
+      } while (subset != unknown);
+    }
+    if (nodes.size() > max_nodes || values.size() > max_values) {
+      return std::nullopt;
+    }
+  }
+  return values;
+}
+
+// Every value an expression can take, whatever its unknowns are, when it only
+// varies with what arm merges chose: tagged phis, and selects by any condition.
+// Unlike finiteValues it follows expressions of any depth and proves unknowns
+// that cancel, within a budget on nodes and evaluations.
+//
+// `address` is for a dereferenced pointer in optimized code. LLVM may have
+// rebuilt the tagged phis there, and a violated nuw or nsw flag can be ignored
+// because it would make the access undefined.
+std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
+                                                     bool address = false) {
+  constexpr std::size_t max_nodes = 8192;
+  constexpr std::size_t max_assignments = 256;
+  constexpr std::size_t max_evaluations = 65536;
+  const std::size_t max_values = address ? 64 : 16;
+  constexpr std::size_t no_choice = std::numeric_limits<std::size_t>::max();
+  if (!root->getType()->isIntegerTy()) {
+    return std::nullopt;
+  }
+  struct Node {
+    const llvm::Value* value;
+    std::vector<std::size_t> operands; // Empty for an unknown.
+    std::size_t choice = std::numeric_limits<std::size_t>::max();
+  };
+  // A choice is a phi's value or, for select conditions, 0 or 1. Selects by the
+  // same condition share one, so they stay correlated.
+  struct Choice {
+    std::vector<llvm::APInt> values;
+    std::size_t selected = 0;
+  };
+  std::vector<Node> nodes; // Operands precede their users.
+  std::vector<Choice> choices;
+  std::unordered_map<const llvm::Value*, std::size_t> node_of;
+  std::unordered_map<const llvm::Value*, std::size_t> choice_of;
+  std::size_t assignments = 1;
+  const auto choose = [&](const llvm::Value* source, std::vector<llvm::APInt> values)
+      -> std::optional<std::size_t> {
+    const auto [found, inserted] = choice_of.try_emplace(source, choices.size());
+    if (inserted) {
+      if (values.empty() || values.size() > max_assignments / assignments) {
+        choice_of.erase(found);
+        return std::nullopt;
+      }
+      assignments *= values.size();
+      choices.push_back({std::move(values)});
+    }
+    return found->second;
+  };
+  std::vector<std::pair<const llvm::Value*, bool>> stack{{root, false}};
+  while (!stack.empty()) {
+    const auto [value, expanded] = stack.back();
+    stack.pop_back();
+    if (node_of.contains(value)) {
+      continue;
+    }
+    if (nodes.size() + stack.size() > max_nodes) {
+      return std::nullopt;
+    }
+    std::vector<const llvm::Value*> operands;
+    Node node{value};
+    if (isMergePhi(value) || (address && llvm::isa<llvm::PHINode>(value))) {
+      auto values = isMergePhi(value) ? finiteValues(value)
+                                      : joinedConstants(llvm::cast<llvm::PHINode>(value));
+      if (const auto choice = values ? choose(value, std::move(*values)) : std::nullopt) {
+        node.choice = *choice;
+      }
+    } else if (const auto* const select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      if (!select->getCondition()->getType()->isIntegerTy(1)) {
+        return std::nullopt;
+      }
+      operands = {select->getTrueValue(), select->getFalseValue()};
+      if (expanded) {
+        if (const auto choice =
+                choose(select->getCondition(), {llvm::APInt(1, 0), llvm::APInt(1, 1)})) {
+          node.choice = *choice;
+        }
+      }
+    } else if (const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value);
+               instruction != nullptr &&
+               (address || !instruction->hasPoisonGeneratingFlags())) {
+      const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(instruction);
+      if (intrinsic != nullptr ? intrinsic->getIntrinsicID() == llvm::Intrinsic::fshl ||
+                                     intrinsic->getIntrinsicID() == llvm::Intrinsic::fshr ||
+                                     intrinsic->getIntrinsicID() == llvm::Intrinsic::ctpop
+                               : instruction->isBinaryOp() ||
+                                     llvm::isa<llvm::ZExtInst, llvm::SExtInst, llvm::TruncInst,
+                                               llvm::ICmpInst>(instruction)) {
+        const unsigned count =
+            intrinsic != nullptr ? intrinsic->arg_size() : instruction->getNumOperands();
+        for (unsigned index = 0; index < count; ++index) {
+          operands.push_back(instruction->getOperand(index));
+        }
+        if (!operands.front()->getType()->isIntegerTy()) { // Pointer comparison.
+          operands.clear();
+        }
+      }
+    }
+    if (!expanded && !operands.empty()) {
+      stack.push_back({value, true});
+      for (const llvm::Value* operand : operands) {
+        stack.push_back({operand, false});
+      }
+      continue;
+    }
+    for (const llvm::Value* operand : operands) {
+      node.operands.push_back(node_of.at(operand));
+    }
+    node_of.emplace(value, nodes.size());
+    nodes.push_back(std::move(node));
+  }
+
+  std::vector<llvm::APInt> results;
+  std::vector<LinearForm> computed(nodes.size());
+  LinearUnknowns unknowns;
+  // Round 0 leaves every choice unknown: most values do not depend on any.
+  for (std::size_t round = 0; round <= assignments; ++round) {
+    const bool symbolic = round == 0;
+    std::size_t remaining = symbolic ? 0 : round - 1;
+    for (Choice& choice : choices) {
+      choice.selected = remaining % choice.values.size();
+      remaining /= choice.values.size();
+    }
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+      const Node& node = nodes[index];
+      if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(node.value)) {
+        computed[index] = LinearForm::known(constant->getValue());
+        continue;
+      }
+      if (!symbolic && node.choice != no_choice) {
+        const Choice& choice = choices[node.choice];
+        computed[index] =
+            node.operands.empty()
+                ? LinearForm::known(choice.values[choice.selected])
+                : computed[node.operands[choice.selected != 0 ? 0 : 1]]; // Select.
+        continue;
+      }
+      std::optional<LinearForm> form;
+      if (!node.operands.empty() && !llvm::isa<llvm::SelectInst>(node.value)) {
+        std::vector<const LinearForm*> operands;
+        for (const std::size_t operand : node.operands) {
+          operands.push_back(&computed[operand]);
+        }
+        form = linearOperation(*llvm::cast<llvm::Instruction>(node.value), operands, unknowns);
+      }
+      constexpr std::size_t max_terms = 64;
+      computed[index] = form && form->terms.size() <= max_terms
+                            ? unknowns.canonical(std::move(*form))
+                            : unknowns.of(node.value);
+    }
+    const LinearForm& value = computed.back(); // The root is the last node.
+    if (symbolic) {
+      if (value.isConstant()) {
+        return std::vector<llvm::APInt>{value.constant};
+      }
+      if (choices.empty() || assignments > max_evaluations / nodes.size()) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (!value.isConstant()) {
+      return std::nullopt;
+    }
+    const llvm::APInt& result = value.constant;
+    if (std::find(results.begin(), results.end(), result) == results.end()) {
+      if (results.size() == max_values) {
+        return std::nullopt;
+      }
+      results.push_back(result);
+    }
+  }
+  return results;
+}
+
 struct BoundNode {
   const llvm::Instruction* instruction = nullptr;
   std::optional<llvm::APInt> value;
@@ -421,6 +2014,154 @@ const llvm::APInt* evaluateBound(const llvm::Value* value,
   }
   return &*node->value;
 }
+
+// llvm::computeKnownBits stops six operations deep, which obfuscated arithmetic
+// exceeds easily. This walks the whole integer expression within a node budget.
+// Anything unsupported or over budget is unknown bits, never a guess.
+class DeepKnownBits {
+public:
+  explicit DeepKnownBits(const llvm::DataLayout& layout) : layout_(layout) {}
+
+  // Fixes the value of a condition for everything computed afterwards.
+  void assume(const llvm::Value* condition, bool value) {
+    if (const auto* instruction = llvm::dyn_cast<llvm::Instruction>(condition)) {
+      known_.insert_or_assign(instruction,
+                              llvm::KnownBits::makeConstant(llvm::APInt(1, value ? 1 : 0)));
+    }
+  }
+  // Distinct conditions of the selects that could not be resolved, in visiting
+  // order.
+  [[nodiscard]] const std::vector<llvm::Value*>& selectConditions() const {
+    return select_conditions_;
+  }
+
+  llvm::KnownBits compute(const llvm::Value* value, unsigned depth = 0) {
+    const unsigned width = value->getType()->getIntegerBitWidth();
+    if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      return llvm::KnownBits::makeConstant(constant->getValue());
+    }
+    const auto* instruction = llvm::dyn_cast<llvm::Instruction>(value);
+    if (instruction == nullptr) {
+      return llvm::KnownBits(width);
+    }
+    if (const auto found = known_.find(instruction); found != known_.end()) {
+      return found->second;
+    }
+    if (depth == kMaxDepth || known_.size() == kMaxNodes) {
+      return llvm::KnownBits(width);
+    }
+    llvm::KnownBits result = evaluate(*instruction, width, depth + 1);
+    known_.try_emplace(instruction, result);
+    return result;
+  }
+
+private:
+  static constexpr unsigned kMaxDepth = 256;
+  static constexpr std::size_t kMaxNodes = 1024;
+
+  llvm::KnownBits evaluate(const llvm::Instruction& instruction, unsigned width,
+                           unsigned depth) {
+    using llvm::Instruction;
+    using llvm::KnownBits;
+    const auto operand = [&](unsigned index) {
+      return compute(instruction.getOperand(index), depth);
+    };
+    switch (instruction.getOpcode()) {
+    case Instruction::Add:
+    case Instruction::Sub:
+      return KnownBits::computeForAddSub(instruction.getOpcode() == Instruction::Add,
+                                         /*NSW=*/false, operand(0), operand(1));
+    case Instruction::And:
+      return operand(0) & operand(1);
+    case Instruction::Or:
+      return operand(0) | operand(1);
+    case Instruction::Xor:
+      return operand(0) ^ operand(1);
+    case Instruction::Mul:
+      return KnownBits::mul(operand(0), operand(1));
+    case Instruction::Shl:
+      return KnownBits::shl(operand(0), operand(1));
+    case Instruction::LShr:
+      return KnownBits::lshr(operand(0), operand(1));
+    case Instruction::AShr:
+      return KnownBits::ashr(operand(0), operand(1));
+    case Instruction::Trunc:
+      return operand(0).trunc(width);
+    case Instruction::ZExt:
+      return operand(0).zext(width);
+    case Instruction::SExt:
+      return operand(0).sext(width);
+    case Instruction::Select: {
+      const KnownBits condition = operand(0);
+      if (condition.isConstant()) {
+        return operand(condition.isZero() ? 2 : 1);
+      }
+      if (llvm::Value* const unresolved = instruction.getOperand(0);
+          std::find(select_conditions_.begin(), select_conditions_.end(), unresolved) ==
+          select_conditions_.end()) {
+        select_conditions_.push_back(unresolved);
+      }
+      return operand(1).intersectWith(operand(2));
+    }
+    case Instruction::ICmp: {
+      if (!instruction.getOperand(0)->getType()->isIntegerTy()) {
+        return KnownBits(width);
+      }
+      const auto decided = compare(llvm::cast<llvm::ICmpInst>(instruction).getPredicate(),
+                                   operand(0), operand(1));
+      return decided ? KnownBits::makeConstant(llvm::APInt(1, *decided ? 1 : 0))
+                     : KnownBits(width);
+    }
+    case Instruction::PHI: {
+      if (!isMergePhi(&instruction)) {
+        return llvm::computeKnownBits(&instruction, layout_);
+      }
+      KnownBits result = operand(0);
+      for (unsigned index = 1; index < instruction.getNumOperands(); ++index) {
+        result = result.intersectWith(operand(index));
+      }
+      return result;
+    }
+    default:
+      return llvm::computeKnownBits(&instruction, layout_);
+    }
+  }
+
+  static std::optional<bool> compare(llvm::CmpInst::Predicate predicate,
+                                     const llvm::KnownBits& left,
+                                     const llvm::KnownBits& right) {
+    using llvm::CmpInst;
+    using llvm::KnownBits;
+    switch (predicate) {
+    case CmpInst::ICMP_EQ:
+      return KnownBits::eq(left, right);
+    case CmpInst::ICMP_NE:
+      return KnownBits::ne(left, right);
+    case CmpInst::ICMP_UGT:
+      return KnownBits::ugt(left, right);
+    case CmpInst::ICMP_UGE:
+      return KnownBits::uge(left, right);
+    case CmpInst::ICMP_ULT:
+      return KnownBits::ult(left, right);
+    case CmpInst::ICMP_ULE:
+      return KnownBits::ule(left, right);
+    case CmpInst::ICMP_SGT:
+      return KnownBits::sgt(left, right);
+    case CmpInst::ICMP_SGE:
+      return KnownBits::sge(left, right);
+    case CmpInst::ICMP_SLT:
+      return KnownBits::slt(left, right);
+    case CmpInst::ICMP_SLE:
+      return KnownBits::sle(left, right);
+    default:
+      return std::nullopt;
+    }
+  }
+
+  const llvm::DataLayout& layout_;
+  std::unordered_map<const llvm::Instruction*, llvm::KnownBits> known_;
+  std::vector<llvm::Value*> select_conditions_;
+};
 
 std::optional<bool> decidePredicate(
     const llvm::Value* predicate,
@@ -687,11 +2428,78 @@ std::optional<llvm::ConstantRange> projectRange(
   return std::nullopt;
 }
 
+// One step that integerProjection, projectRange, or comparisonRange can take
+// from a value towards its source, or nullptr when none can.
+const llvm::Value* projectionInput(const llvm::Value* value) {
+  const auto* instruction = llvm::dyn_cast<llvm::Instruction>(value);
+  if (instruction == nullptr) {
+    return nullptr;
+  }
+  const llvm::Value* input = nullptr;
+  switch (instruction->getOpcode()) {
+  case llvm::Instruction::Trunc:
+  case llvm::Instruction::ZExt:
+  case llvm::Instruction::SExt:
+    input = instruction->getOperand(0);
+    break;
+  case llvm::Instruction::Add:
+  case llvm::Instruction::Sub:
+  case llvm::Instruction::And: {
+    const llvm::Value* const left = instruction->getOperand(0);
+    const llvm::Value* const right = instruction->getOperand(1);
+    if (llvm::isa<llvm::ConstantInt>(right) ||
+        (instruction->getOpcode() == llvm::Instruction::And && left == right)) {
+      input = left;
+    } else if (instruction->getOpcode() != llvm::Instruction::Sub &&
+               llvm::isa<llvm::ConstantInt>(left)) {
+      input = right;
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return input == nullptr || instruction->hasPoisonGeneratingFlags() ? nullptr : input;
+}
+
+// The value left when no projection step remains. Steps never change it, so a
+// restriction on one value can reach another only when their roots are equal.
+// Unrolled counters form long shared chains, hence the memo. It must not
+// outlive a query: the emitter may change the instructions afterwards.
+class ProjectionRoots {
+public:
+  const llvm::Value* find(const llvm::Value* value) {
+    path_.clear();
+    const llvm::Value* root = value;
+    for (;;) {
+      if (const auto known = roots_.find(root); known != roots_.end()) {
+        root = known->second;
+        break;
+      }
+      const llvm::Value* const input = projectionInput(root);
+      if (input == nullptr) {
+        break;
+      }
+      path_.push_back(root);
+      root = input;
+    }
+    for (const llvm::Value* step : path_) {
+      roots_.try_emplace(step, root);
+    }
+    return root;
+  }
+
+private:
+  llvm::DenseMap<const llvm::Value*, const llvm::Value*> roots_;
+  llvm::SmallVector<const llvm::Value*, 32> path_;
+};
+
 llvm::ConstantRange comparisonRange(const llvm::Value* expression,
                                     const llvm::ConstantRange& allowed,
-                                    const llvm::Value* query, unsigned depth = 0) {
+                                    const llvm::Value* query, ProjectionRoots& roots,
+                                    unsigned depth = 0) {
   const auto full = llvm::ConstantRange::getFull(query->getType()->getIntegerBitWidth());
-  if (depth > 12) {
+  if (depth > 12 || (depth == 0 && roots.find(expression) != roots.find(query))) {
     return full;
   }
   if (auto projected = projectRange(query, expression, allowed)) {
@@ -710,7 +2518,7 @@ llvm::ConstantRange comparisonRange(const llvm::Value* expression,
                               ? all.zeroExtend(allowed.getBitWidth())
                               : all.signExtend(allowed.getBitWidth());
     return comparisonRange(input, allowed.intersectWith(possible).truncate(width),
-                           query, depth + 1);
+                           query, roots, depth + 1);
   }
   // A truncation may match another low-bit projection above, but cannot
   // otherwise be inverted into a restriction on the wider source.
@@ -728,11 +2536,12 @@ llvm::ConstantRange comparisonRange(const llvm::Value* expression,
     return full;
   }
   if (binary->getOpcode() == llvm::Instruction::Add) {
-    return comparisonRange(input, allowed.subtract(constant->getValue()), query, depth + 1);
+    return comparisonRange(input, allowed.subtract(constant->getValue()), query, roots,
+                           depth + 1);
   }
   if (binary->getOpcode() == llvm::Instruction::Sub) {
     return comparisonRange(input, allowed.add(llvm::ConstantRange(constant->getValue())),
-                           query, depth + 1);
+                           query, roots, depth + 1);
   }
   return full;
 }
@@ -788,8 +2597,8 @@ std::optional<SignedLess> signedLess(const llvm::BinaryOperator& flags) {
 }
 
 llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
-                                  const llvm::Value* query, unsigned& nodes,
-                                  unsigned depth = 0) {
+                                  const llvm::Value* query, ProjectionRoots& roots,
+                                  unsigned& nodes, unsigned depth = 0) {
   const auto full = llvm::ConstantRange::getFull(query->getType()->getIntegerBitWidth());
   if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(predicate)) {
     return (!constant->isZero()) == selected
@@ -809,7 +2618,8 @@ llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
         const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(side));
         if (constant != nullptr && constant->getType()->isIntegerTy(1)) {
           return selectedRange(binary->getOperand(1 - side),
-                               selected != !constant->isZero(), query, nodes, depth + 1);
+                               selected != !constant->isZero(), query, roots, nodes,
+                               depth + 1);
         }
       }
       if (const auto less = signedLess(*binary)) {
@@ -817,13 +2627,15 @@ llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
                                llvm::ConstantRange::makeExactICmpRegion(
                                    selected ? llvm::CmpInst::ICMP_SLT : llvm::CmpInst::ICMP_SGE,
                                    less->bound->getValue()),
-                               query);
+                               query, roots);
       }
     }
     if (binary->getOpcode() == llvm::Instruction::And ||
         binary->getOpcode() == llvm::Instruction::Or) {
-      const auto left = selectedRange(binary->getOperand(0), selected, query, nodes, depth + 1);
-      const auto right = selectedRange(binary->getOperand(1), selected, query, nodes, depth + 1);
+      const auto left =
+          selectedRange(binary->getOperand(0), selected, query, roots, nodes, depth + 1);
+      const auto right =
+          selectedRange(binary->getOperand(1), selected, query, roots, nodes, depth + 1);
       const bool intersection = (binary->getOpcode() == llvm::Instruction::And) == selected;
       return intersection ? left.intersectWith(right) : left.unionWith(right);
     }
@@ -848,7 +2660,7 @@ llvm::ConstantRange selectedRange(const llvm::Value* predicate, bool selected,
   }
   return comparisonRange(
       expression, llvm::ConstantRange::makeExactICmpRegion(predicate_kind, constant->getValue()),
-      query);
+      query, roots);
 }
 
 // Two separately emitted pure expressions over identical SSA leaves.
@@ -878,6 +2690,7 @@ std::optional<std::vector<llvm::APInt>> boundedValues(
   std::array<std::vector<llvm::APInt>, 64> domains{};
   std::array<std::optional<llvm::ConstantRange>, 64> ranges{};
   FiniteValueBudget budget;
+  ProjectionRoots roots;
   std::size_t count = 0;
   std::size_t assignments = 1;
   bool incomplete = false;
@@ -908,7 +2721,7 @@ std::optional<std::vector<llvm::APInt>> boundedValues(
     for (std::size_t constraint = first; constraint < constraints.size(); ++constraint) {
       unsigned visited = 0;
       const auto selected = selectedRange(constraints[constraint].first,
-                                          constraints[constraint].second, item, visited);
+                                          constraints[constraint].second, item, roots, visited);
       if (visited > 64) {
         return false;
       }
@@ -945,6 +2758,7 @@ std::optional<std::vector<llvm::APInt>> boundedValues(
     // unconstrained finite address set may still contain an infeasible slot.
     if (finite && (!range.isSizeLargerThan(max_values) ||
                    instruction->getOpcode() == llvm::Instruction::Select ||
+                   instruction->getOpcode() == llvm::Instruction::PHI ||
                    instruction->getOpcode() == llvm::Instruction::And)) {
       for (const auto& candidate : *finite) {
         if (range.contains(candidate) && (candidate & known.Zero).isZero() &&
@@ -2622,6 +4436,9 @@ public:
     // Only a runtime join may retain Static's immutable-image contract.
     // Canonical recovery entries and completed host calls do not certify it.
     bool static_image_after_join = false;
+    // A store may have hit a private section at an unknown place, so its file
+    // bytes need the runtime check again.
+    bool private_image_unknown = false;
   };
   struct ReturnDispatch {
     llvm::Value* target = nullptr;
@@ -2819,6 +4636,300 @@ public:
     hints_.resume(std::move(hints));
     resume(block, state);
   }
+  // Arm merging (ADR 0013): a compare-exchange on an unmodified image location
+  // may assume the initial value it compares with, checked at runtime, and a
+  // store to one of a few addresses forgets only those.
+  void mergeArms() { merging_arms_ = true; }
+
+  // Resolves values that an earlier merge selected by `condition`.
+  static void resolveSelects(Snapshot& state, const llvm::Value* condition, bool value) {
+    const auto resolve = [&](llvm::Value*& item) {
+      while (auto* const select = llvm::dyn_cast_or_null<llvm::SelectInst>(item)) {
+        if (select->getCondition() != condition) {
+          break;
+        }
+        item = value ? select->getTrueValue() : select->getFalseValue();
+      }
+    };
+    for (llvm::Value*& item : state.registers) {
+      resolve(item);
+    }
+    for (MemoryFact& fact : state.memory_facts) {
+      resolve(fact.value);
+    }
+  }
+
+  // The union of the values' finite sets as metadata, empty when not finite.
+  llvm::MDNode* possibleValues(const std::vector<llvm::Value*>& values) const {
+    std::vector<llvm::APInt> possible;
+    for (const llvm::Value* value : values) {
+      const auto arm = mergedValues(value);
+      if (!arm) {
+        return llvm::MDNode::get(builder_.getContext(), {});
+      }
+      possible.insert(possible.end(), arm->begin(), arm->end());
+    }
+    deduplicate(possible);
+    if (possible.size() > 16) {
+      possible.clear();
+    }
+    std::vector<llvm::Metadata*> operands;
+    for (const llvm::APInt& item : possible) {
+      operands.push_back(llvm::ConstantAsMetadata::get(
+          llvm::ConstantInt::get(builder_.getContext(), item)));
+    }
+    return llvm::MDNode::get(builder_.getContext(), operands);
+  }
+
+  struct Arrival {
+    llvm::BasicBlock* block = nullptr; // Still empty; the merge terminates it.
+    Snapshot state;
+    std::vector<std::pair<llvm::Value*, bool>> constraints;
+    bool taken = false; // Arm of the merged branch this path came from.
+  };
+  // Arms often compute the same value separately, above all RSP. Such a value
+  // is recomputed at the join from operands the arms share, within a budget.
+  // Returns nullptr when the values are not the same expression.
+  llvm::Value* sharedExpression(const std::vector<llvm::Value*>& values,
+                                llvm::BasicBlock* join, unsigned& work, unsigned depth = 0) {
+    if (std::all_of(values.begin(), values.end(),
+                    [&](const llvm::Value* value) { return value == values.front(); })) {
+      return values.front();
+    }
+    if (depth == 16 || work == 0) {
+      return nullptr;
+    }
+    --work;
+    if (entry_rsp_ != nullptr && values.front()->getType()->isIntegerTy(64)) {
+      const auto address = canonicalAddress(values.front());
+      if (address.first == entry_rsp_ &&
+          std::all_of(values.begin(), values.end(), [&](llvm::Value* value) {
+            return canonicalAddress(value) == address;
+          })) {
+        builder_.SetInsertPoint(join);
+        return builder_.CreateAdd(entry_rsp_, builder_.getInt64(address.second));
+      }
+    }
+    const auto* const first = llvm::dyn_cast<llvm::Instruction>(values.front());
+    if (first == nullptr || !(first->isBinaryOp() || first->isCast() ||
+                              llvm::isa<llvm::ICmpInst, llvm::SelectInst>(first))) {
+      return nullptr;
+    }
+    for (const llvm::Value* value : values) {
+      const auto* const other = llvm::dyn_cast<llvm::Instruction>(value);
+      if (other == nullptr || !other->isSameOperationAs(first)) {
+        return nullptr;
+      }
+    }
+    std::vector<llvm::Value*> operands;
+    for (unsigned index = 0; index < first->getNumOperands(); ++index) {
+      std::vector<llvm::Value*> inputs;
+      for (const llvm::Value* value : values) {
+        inputs.push_back(llvm::cast<llvm::Instruction>(value)->getOperand(index));
+      }
+      llvm::Value* const operand = sharedExpression(inputs, join, work, depth + 1);
+      if (operand == nullptr) {
+        return nullptr;
+      }
+      operands.push_back(operand);
+    }
+    llvm::Instruction* const copy = first->clone();
+    for (unsigned index = 0; index < operands.size(); ++index) {
+      copy->setOperand(index, operands[index]);
+    }
+    if (guest_ == nullptr) {
+      guest_copies_.emplace_back(copy, first);
+    }
+    builder_.SetInsertPoint(join);
+    return builder_.Insert(copy, "shared");
+  }
+
+  // Finite values of an address, also through merged arms while merging.
+  std::optional<std::vector<llvm::APInt>> addressValues(llvm::Value* location) {
+    auto values = boundedValues(location, constraints_);
+    if (values || !merging_arms_ || entryStackBase(canonicalAddress(location).first)) {
+      return values;
+    }
+    return mergedValues(location);
+  }
+
+  // An address with one possible value as that constant, so that it finds the
+  // tracked store or image bytes there.
+  llvm::Value* resolvedAddress(llvm::Value* location) {
+    if (!merging_arms_ || llvm::isa<llvm::ConstantInt>(location)) {
+      return location;
+    }
+    const auto values = addressValues(location);
+    return values && values->size() == 1 ? builder_.getInt64(values->front().getZExtValue())
+                                         : location;
+  }
+
+  // Joins paths that reached the same address. Values every path agrees on are
+  // kept, others become phis, and memory not known on every path is unknown.
+  // Differing constants become a select on `condition`, the branch that split
+  // the paths, so that a later branch on it can recover them.
+  Snapshot mergeArrivals(const std::vector<Arrival>& arrivals, llvm::BasicBlock* join,
+                         llvm::Value* condition) {
+    const std::size_t count = arrivals.size();
+    const bool one_per_arm = count == 2 && arrivals[0].taken != arrivals[1].taken;
+    std::vector<llvm::Value*> values(count);
+    const auto combine = [&]() -> llvm::Value* {
+      if (std::find(values.begin(), values.end(), nullptr) != values.end()) {
+        return nullptr;
+      }
+      unsigned work = 64;
+      if (llvm::Value* const shared = sharedExpression(values, join, work)) {
+        return shared;
+      }
+      if (one_per_arm && llvm::isa<llvm::ConstantInt>(values[0]) &&
+          llvm::isa<llvm::ConstantInt>(values[1])) {
+        builder_.SetInsertPoint(join);
+        return builder_.CreateSelect(condition, values[arrivals[0].taken ? 0 : 1],
+                                     values[arrivals[0].taken ? 1 : 0], "merge.constant");
+      }
+      builder_.SetInsertPoint(join, join->begin());
+      llvm::PHINode* const phi = builder_.CreatePHI(
+          values.front()->getType(), static_cast<unsigned>(count), "merge");
+      for (std::size_t index = 0; index < count; ++index) {
+        phi->addIncoming(values[index], arrivals[index].block);
+      }
+      phi->setMetadata(kMergePhi, possibleValues(values));
+      // A constant from one arm stays recoverable even if the other varies.
+      for (std::size_t index = 0; one_per_arm && index < count; ++index) {
+        if (llvm::isa<llvm::ConstantInt>(values[index])) {
+          builder_.SetInsertPoint(join);
+          return arrivals[index].taken
+                     ? builder_.CreateSelect(condition, values[index], phi, "merge.arm")
+                     : builder_.CreateSelect(condition, phi, values[index], "merge.arm");
+        }
+      }
+      return phi;
+    };
+    // Every arrival committed its dirty state before branching, so a value that
+    // is not cached on all of them can simply be reloaded.
+    const auto field = [&](auto value, auto dirty, llvm::Value*& merged, bool& merged_dirty) {
+      merged_dirty = false;
+      for (std::size_t index = 0; index < count; ++index) {
+        values[index] = value(arrivals[index].state);
+        merged_dirty |= dirty(arrivals[index].state);
+      }
+      merged = combine();
+      merged_dirty &= merged != nullptr;
+    };
+    Snapshot result;
+    for (std::size_t reg = 0; reg < result.registers.size(); ++reg) {
+      field([&](const Snapshot& state) { return state.registers[reg]; },
+            [&](const Snapshot& state) { return state.dirty[reg]; },
+            result.registers[reg], result.dirty[reg]);
+    }
+    for (std::size_t reg = 0; reg < result.xmm.size(); ++reg) {
+      field([&](const Snapshot& state) { return state.xmm[reg]; },
+            [&](const Snapshot& state) { return state.xmm_dirty[reg]; },
+            result.xmm[reg], result.xmm_dirty[reg]);
+    }
+    field([](const Snapshot& state) { return state.rflags; },
+          [](const Snapshot& state) { return state.rflags_dirty; },
+          result.rflags, result.rflags_dirty);
+    field([](const Snapshot& state) { return state.mxcsr; },
+          [](const Snapshot& state) { return state.mxcsr_dirty; },
+          result.mxcsr, result.mxcsr_dirty);
+    result.static_image_after_join = true;
+    for (const Arrival& arrival : arrivals) {
+      result.image_memory_unknown |= arrival.state.image_memory_unknown;
+      result.static_image_after_join &= arrival.state.static_image_after_join;
+      result.private_image_unknown |= arrival.state.private_image_unknown;
+    }
+
+    using FactKey = std::tuple<llvm::Value*, std::uint64_t, unsigned, llvm::Value*>;
+    const auto keyOf = [](const MemoryFact& fact) {
+      return FactKey{fact.base, fact.offset, fact.size, fact.value};
+    };
+    std::map<FactKey, std::size_t> seen;
+    for (const Arrival& arrival : arrivals) {
+      for (const MemoryFact& fact : arrival.state.memory_facts) {
+        ++seen[keyOf(fact)];
+      }
+    }
+    // Facts that differ, grouped by base in first-seen order so that the
+    // emitted IR does not depend on pointer values.
+    std::vector<std::pair<llvm::Value*, std::vector<std::vector<MemoryFact>>>> differing;
+    for (std::size_t index = 0; index < count; ++index) {
+      for (const MemoryFact& fact : arrivals[index].state.memory_facts) {
+        if (seen[keyOf(fact)] == count) {
+          if (index == 0) {
+            result.memory_facts.push_back(fact);
+          }
+          continue;
+        }
+        auto group = std::find_if(differing.begin(), differing.end(),
+                                  [&](const auto& item) { return item.first == fact.base; });
+        if (group == differing.end()) {
+          group = differing.insert(
+              differing.end(),
+              {fact.base, std::vector<std::vector<MemoryFact>>(count)});
+        }
+        group->second[index].push_back(fact);
+      }
+    }
+    for (auto& [base, facts] : differing) {
+      // Signed order keeps slots on both sides of the entry RSP contiguous.
+      std::vector<std::int64_t> bounds;
+      for (const auto& path : facts) {
+        for (const MemoryFact& fact : path) {
+          bounds.push_back(static_cast<std::int64_t>(fact.offset));
+          bounds.push_back(static_cast<std::int64_t>(fact.offset + fact.size));
+        }
+      }
+      std::sort(bounds.begin(), bounds.end());
+      bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+      std::vector<const MemoryFact*> covering(count);
+      for (std::size_t bound = 0; bound + 1 < bounds.size(); ++bound) {
+        const auto start = static_cast<std::uint64_t>(bounds[bound]);
+        const std::uint64_t length = static_cast<std::uint64_t>(bounds[bound + 1]) - start;
+        bool any = false;
+        bool known = true;
+        for (std::size_t index = 0; index < count; ++index) {
+          const auto found =
+              std::find_if(facts[index].begin(), facts[index].end(),
+                           [&](const MemoryFact& fact) { return start - fact.offset < fact.size; });
+          covering[index] = found == facts[index].end() ? nullptr : &*found;
+          any |= covering[index] != nullptr;
+          known &= covering[index] != nullptr && covering[index]->value != nullptr;
+        }
+        if (!any) {
+          continue;
+        }
+        const auto size = static_cast<unsigned>(length);
+        MemoryFact merged{base, start, size, nullptr};
+        if (known) {
+          const auto first = [&](std::size_t index) {
+            return static_cast<unsigned>(start - covering[index]->offset);
+          };
+          bool same = true;
+          for (std::size_t index = 1; index < count; ++index) {
+            same &= covering[index]->value == covering[0]->value && first(index) == first(0);
+          }
+          if (same) {
+            builder_.SetInsertPoint(join);
+            merged.value = bytesOf(covering[0]->value, first(0), size);
+          } else {
+            for (std::size_t index = 0; index < count; ++index) {
+              builder_.SetInsertPoint(arrivals[index].block);
+              values[index] = bytesOf(covering[index]->value, first(index), size);
+            }
+            merged.value = combine();
+          }
+        }
+        result.memory_facts.push_back(merged);
+      }
+    }
+    for (const Arrival& arrival : arrivals) {
+      builder_.SetInsertPoint(arrival.block);
+      builder_.CreateBr(join);
+    }
+    return result;
+  }
+
   void setConstraints(PathConstraints constraints) { constraints_ = constraints; }
   [[nodiscard]] bool tableTarget(const llvm::Value* target, unsigned depth = 0) const {
     if (depth > 12 || llvm::isa_and_nonnull<llvm::ConstantInt>(target)) {
@@ -3392,13 +5503,95 @@ private:
     return covered == size ? composed : nullptr;
   }
 
+  // Whether `base` is the entry RSP plus bounded alignment slack. A reloaded
+  // RSP after a runtime join is a different value and does not qualify.
+  bool entryStackBase(llvm::Value* base) {
+    if (base == nullptr || entry_rsp_ == nullptr) {
+      return false;
+    }
+    if (base == entry_rsp_) {
+      return true;
+    }
+    unsigned work = 512;
+    const auto envelope = addressEnvelope(base, work);
+    return envelope && envelope->root == entry_rsp_;
+  }
+
+  bool insideImage(std::uint64_t address, unsigned size) const {
+    if (speculative_image_ == nullptr) {
+      return false;
+    }
+    const std::uint64_t rva = address - speculative_image_->imageBase().value;
+    const std::uint64_t image_size = speculative_image_->imageSize();
+    return rva < image_size && size <= image_size - rva;
+  }
+
+  // LiftOptions::stack_outside_image: one range is on the stack and the other
+  // lies in the image.
+  bool assumedDisjoint(const MemoryFact& fact, llvm::Value* base, std::uint64_t offset,
+                       unsigned size) {
+    if (!options_.stack_outside_image) {
+      return false;
+    }
+    if (fact.base == nullptr) {
+      return insideImage(fact.offset, fact.size) && entryStackBase(base);
+    }
+    return base == nullptr && insideImage(offset, size) && entryStackBase(fact.base);
+  }
+
+  // The image bytes a store at an unknown address can reach, as begin and size,
+  // when that is a small range.
+  std::optional<std::pair<std::uint64_t, unsigned>> boundedImageRange(llvm::Value* location,
+                                                                      unsigned size) const {
+    const llvm::KnownBits known =
+        llvm::computeKnownBits(location, function_->getParent()->getDataLayout());
+    const std::uint64_t first = known.getMinValue().getZExtValue();
+    const std::uint64_t span = known.getMaxValue().getZExtValue() - first;
+    constexpr std::uint64_t max_span = 0x10000;
+    if (span > max_span) {
+      return std::nullopt;
+    }
+    const auto bytes = static_cast<unsigned>(span) + size;
+    return insideImage(first, bytes) ? std::optional{std::pair{first, bytes}} : std::nullopt;
+  }
+
+  bool isPrivateSection(const PeSection& section) const {
+    return std::find(options_.private_sections.begin(), options_.private_sections.end(),
+                     section.name) != options_.private_sections.end();
+  }
+
   // Records a write; bytes of older same-base facts outside it stay known.
-  // Other bases survive only when related-root envelopes prove disjointness.
+  // Other bases survive only when related-root envelopes prove disjointness or
+  // the caller asserted it.
   void recordMemory(llvm::Value* location, unsigned size, llvm::Value* value) {
     if (!track_memory_facts_) {
       return;
     }
     const auto [base, offset] = canonicalAddress(location);
+    if (merging_arms_ && base != nullptr && !entryStackBase(base)) {
+      if (const auto addresses = addressValues(location); addresses && !addresses->empty()) {
+        for (const llvm::APInt& address : *addresses) {
+          recordMemory(builder_.getInt64(address.getZExtValue()), size, nullptr);
+        }
+        return;
+      }
+    }
+    if (!options_.private_sections.empty() && base != nullptr && !entryStackBase(base)) {
+      if (const auto range = boundedImageRange(location, size)) {
+        recordMemory(builder_.getInt64(range->first), range->second, nullptr);
+        current_.memory_facts.push_back({base, offset, size, value});
+        return;
+      }
+      current_.private_image_unknown = true;
+    }
+    if (merging_arms_ && base == nullptr && value != nullptr &&
+        !llvm::isa<llvm::ConstantInt>(value)) {
+      // Interpreter state such as a rolling key: proven once here, instead of
+      // through an expression that grows with every round.
+      if (const auto known = mergedValues(value); known && known->size() == 1) {
+        value = llvm::ConstantInt::get(builder_.getContext(), known->front());
+      }
+    }
     std::vector<MemoryFact> kept;
     // Keeps `count` bytes of `fact` starting at byte `first`.
     const auto slice = [&](const MemoryFact& fact, unsigned first, unsigned count) {
@@ -3407,7 +5600,8 @@ private:
     };
     for (const MemoryFact& fact : current_.memory_facts) {
       if (fact.base != base) {
-        if (disjointRelatedRanges(fact, base, offset, size)) {
+        if (assumedDisjoint(fact, base, offset, size) ||
+            disjointRelatedRanges(fact, base, offset, size)) {
           kept.push_back(fact);
         } else if (fact.base == nullptr) {
           // The value may have changed, but this absolute range was written:
@@ -3517,8 +5711,12 @@ private:
     constexpr std::uint32_t kSectionReadable = 0x40000000u;
     constexpr std::uint32_t kSectionWritable = 0x80000000u;
     for (const PeSection& section : speculative_image_->sections()) {
-      if (read_only && ((section.characteristics & kSectionReadable) == 0 ||
-                        (section.characteristics & kSectionWritable) != 0)) {
+      const bool trusted =
+          (section.characteristics & kSectionReadable) != 0 &&
+          ((section.characteristics & kSectionWritable) == 0 ||
+           (!current_.image_memory_unknown && !current_.private_image_unknown &&
+            isPrivateSection(section)));
+      if (read_only && !trusted) {
         continue;
       }
       const std::uint64_t start = image_base + section.virtual_address;
@@ -3547,7 +5745,7 @@ private:
          (options_.mode != LiftMode::Static || !current_.static_image_after_join))) {
       return nullptr;
     }
-    const auto addresses = boundedValues(location, constraints_);
+    const auto addresses = addressValues(location);
     if (!addresses || addresses->empty()) {
       return nullptr;
     }
@@ -3600,6 +5798,7 @@ private:
 
   llvm::Value* load(llvm::Value* address, RegisterWidth width, bool speculate = true) {
     const unsigned size = static_cast<unsigned>(width) / 8;
+    address = resolvedAddress(address);
     checkAccessRange(address, size);
     if (speculate && options_.mode == LiftMode::Static) {
       if (llvm::Value* expected = memoryExpectation(address, width, true)) {
@@ -3702,13 +5901,15 @@ private:
                             llvm::Value* expected) {
     const unsigned size = static_cast<unsigned>(width) / 8;
     llvm::Type* const type = typeOf(width);
+    location = resolvedAddress(location);
     checkAccessRange(location, size);
     // Static ownership/order guarantees make fully covered same-path stores
     // authoritative. The transaction still runs once, including faults.
-    // Never use image bytes to predict an atomic old value.
-    llvm::Value* const known_old =
+    // Only private sections let image bytes predict an atomic old value.
+    llvm::Value* known_old =
         options_.mode == LiftMode::Static
-            ? memoryExpectation(location, width, false, /*allow_image=*/false)
+            ? memoryExpectation(location, width, true,
+                                /*allow_image=*/!options_.private_sections.empty())
             : nullptr;
     llvm::Value* old = nullptr;
     if (flatMemory()) {
@@ -3738,6 +5939,18 @@ private:
     if (options_.recover_dispatch) {
       hints_.load(known_old != nullptr ? known_old : old, location, size,
                   speculative_image_);
+    }
+    if (known_old == nullptr && merging_arms_ &&
+        operation == GuestAtomicMemoryOperation::CompareExchange) {
+      // A failed exchange leaves memory unchanged, so exiting before the
+      // instruction is still precise.
+      llvm::Value* const comparand = builder_.CreateZExtOrTrunc(expected, type);
+      llvm::Value* const initial = imageExpectation(location, width);
+      if (initial != nullptr && initial == comparand) {
+        exitIf(builder_.CreateICmpNE(old, initial, "speculation.mismatch"),
+               LiftExitCode::SpeculationMismatch);
+        known_old = initial;
+      }
     }
     llvm::Value* const value = builder_.CreateZExtOrTrunc(operand, type);
     llvm::Value* next = nullptr;
@@ -3830,6 +6043,7 @@ private:
   void store(llvm::Value* address, llvm::Value* value) {
     const unsigned bits = value->getType()->getIntegerBitWidth();
     const unsigned size = bits / 8;
+    address = resolvedAddress(address);
     checkAccessRange(address, size);
     if (flatMemory()) {
       builder_.CreateAlignedStore(value, hostAddress(address), llvm::Align(1));
@@ -4318,6 +6532,7 @@ private:
   std::uint64_t* expansion_instructions_ = nullptr;
   std::uint64_t* expansion_bytes_ = nullptr;
   bool track_memory_facts_ = false;
+  bool merging_arms_ = false;
   bool always_faults_ = false;
   std::vector<std::pair<std::uint64_t, unsigned>> absolute_writes_;
   unsigned guest_kind_;
@@ -6969,7 +9184,9 @@ void StateLifter::enter(llvm::BasicBlock* block, bool first) {
   builder_.SetInsertPoint(block);
   const bool image_memory_unknown = !first && current_.image_memory_unknown;
   const bool static_image_after_join = !first && current_.static_image_after_join;
+  const bool private_image_unknown = !first && current_.private_image_unknown;
   current_ = {};
+  current_.private_image_unknown = private_image_unknown;
   current_.image_memory_unknown = image_memory_unknown;
   current_.static_image_after_join = static_image_after_join;
   before_ = current_;
@@ -7279,6 +9496,8 @@ EmittedIr::EmittedIr(EmittedIr&&) noexcept = default;
 EmittedIr& EmittedIr::operator=(EmittedIr&& other) noexcept {
   text = std::move(other.text);
   used_image_bytes = other.used_image_bytes;
+  unresolved_exit = other.unresolved_exit;
+  private_memory = std::move(other.private_memory);
   module = std::move(other.module);
   context = std::move(other.context);
   return *this;
@@ -7391,7 +9610,9 @@ Result<EmittedIr> IrEmitter::emit(std::span<const DecodedInstruction> instructio
 
 namespace {
 
-enum class LoopJoins { Disabled, CycleLocal, RuntimeParent };
+// MergedArms specializes like Disabled, but joins the arms of an undecided
+// branch where they meet instead of lifting the rest once per arm.
+enum class LoopJoins { Disabled, CycleLocal, RuntimeParent, MergedArms };
 
 // Instructions reached from an address without entering calls, as stored in the
 // file. Node 0 stands for every path that leaves this region, node 1 is the root.
@@ -7553,7 +9774,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
                                    const LiftOptions& options, LoopJoins joins,
                                    const JumpTargets& known_jumps, bool route_returns,
                                    bool stop_when_certain) {
-  const bool runtime_joins = joins != LoopJoins::Disabled;
+  const bool merge_arms = joins == LoopJoins::MergedArms;
+  const bool runtime_joins = joins != LoopJoins::Disabled && !merge_arms;
   const bool profiled = !options.dispatch_targets.empty();
   if (limits.max_instructions == std::numeric_limits<std::uint64_t>::max() ||
       limits.max_bytes == std::numeric_limits<std::uint64_t>::max()) {
@@ -7571,6 +9793,9 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     lifter.prepareCalls();
   }
   lifter.captureEntryStack();
+  if (merge_arms) {
+    lifter.mergeArms();
+  }
 
   constexpr std::size_t no_history = std::numeric_limits<std::size_t>::max();
   struct History {
@@ -7617,10 +9842,82 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     std::uint64_t generic_call_continuation = 0;
     std::size_t generic_constant_context = 0;
     std::size_t header_key = 0;
+    std::size_t merge_frame = no_history;
+    bool merge_taken = false;
     std::uint64_t exit_distance = 0; // Visits this path needs at least, if known.
   };
   ConditionNumbers condition_numbers;
   std::vector<Visit> pending;
+  // One undecided branch whose arms are being lifted. `open` counts its
+  // unfinished visits and nested frames; at zero its arrivals are merged.
+  struct MergeFrame {
+    Va join;
+    std::vector<Va> returns;
+    llvm::Value* condition = nullptr;
+    std::size_t parent = no_history;
+    bool parent_taken = false;
+    std::size_t open = 0;
+    std::vector<StateLifter::Arrival> arrivals;
+  };
+  std::vector<MergeFrame> merge_frames;
+  std::unordered_map<std::uint64_t, std::optional<Va>> rejoin_addresses;
+  std::size_t active_frame = no_history;   // Frame that new visits belong to,
+  bool active_taken = false;               // and the arm of its branch.
+  std::size_t finished_frame = no_history; // Frame of the visit just processed.
+  const auto deliver = [&](Va destination, StateLifter::Arrival arrival,
+                           std::vector<Va> returns, std::size_t frame) {
+    if (frame != no_history) {
+      MergeFrame& target = merge_frames[frame];
+      if (target.join == destination && target.returns == returns) {
+        target.arrivals.push_back(std::move(arrival));
+        return;
+      }
+      ++target.open;
+    }
+    Visit next{destination, arrival.block, std::move(arrival.state), std::move(returns),
+               std::move(arrival.constraints)};
+    next.hints = lifter.hintSnapshot();
+    next.merge_frame = frame;
+    next.merge_taken = arrival.taken;
+    pending.push_back(std::move(next));
+  };
+  const auto settle = [&](std::size_t frame) {
+    while (frame != no_history && merge_frames[frame].open == 0) {
+      MergeFrame done = std::move(merge_frames[frame]);
+      merge_frames[frame].open = no_history; // Never settles again.
+      if (!done.arrivals.empty()) {
+        StateLifter::Arrival merged = std::move(done.arrivals.front());
+        if (done.arrivals.size() > 1) {
+          done.arrivals.front() = merged;
+          llvm::BasicBlock* const join = lifter.makeBlock(done.join);
+          merged.state = lifter.mergeArrivals(done.arrivals, join, done.condition);
+          merged.block = join;
+          for (const auto& arrival : done.arrivals) {
+            const auto end = std::mismatch(merged.constraints.begin(), merged.constraints.end(),
+                                           arrival.constraints.begin(),
+                                           arrival.constraints.end()).first;
+            merged.constraints.erase(end, merged.constraints.end());
+          }
+        }
+        merged.taken = done.parent_taken;
+        deliver(done.join, std::move(merged), std::move(done.returns), done.parent);
+      }
+      if (done.parent != no_history) {
+        --merge_frames[done.parent].open;
+      }
+      frame = done.parent;
+    }
+  };
+  const auto finishVisit = [&] {
+    if (active_frame != finished_frame) {
+      settle(active_frame);
+    }
+    if (finished_frame != no_history) {
+      --merge_frames[finished_frame].open;
+      settle(finished_frame);
+    }
+    active_frame = finished_frame = no_history;
+  };
   pending.push_back({entry, lifter.makeBlock(entry), lifter.snapshot(), {}, {}});
   lifter.enter(pending.back().block, true);
   pending.back().hints = lifter.hintSnapshot();
@@ -8265,14 +10562,16 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
   std::uint64_t unavoidable_visits = 0; // Sum of exit_distance over `pending`.
   std::map<std::uint64_t, std::uint8_t> decoded_ranges;
   bool has_return = false;
+  bool stray_return = false;
+  bool has_indirect_jump = false;
   if (profiled) {
     pending.clear();
     const auto successor = genericSuccessor(entry, {});
     lifter.branch(successor.block, entry);
   }
 
-  while (!pending.empty() || !context_pending.empty() || !hint_pending.empty() ||
-         shareGuardedTargets()) {
+  while ((finishVisit(), !pending.empty()) || !context_pending.empty() ||
+         !hint_pending.empty() || shareGuardedTargets()) {
     if (context_limit) {
       return Result<EmittedIr>::failure(std::move(*context_limit));
     }
@@ -8315,6 +10614,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     } else {
       visit = std::move(pending.back());
       pending.pop_back();
+      active_frame = finished_frame = visit.merge_frame;
+      active_taken = visit.merge_taken;
       // Paths may run code they have stored, which the distances do not cover.
       if (visits + unavoidable_visits > limits.max_instructions &&
           lifter.absoluteWrites().empty()) {
@@ -8842,6 +11143,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       }
       return Successor{block, true, false, no_history, no_history, hint_context};
     };
+    const std::size_t visit_constraints = visit.constraints.size();
     const auto enqueue = [&](Va destination, const Successor& edge,
                              std::vector<Va> returns,
                              std::vector<std::pair<llvm::Value*, bool>> constraints) {
@@ -8874,6 +11176,14 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         pending.push_back({destination, edge.block, std::move(state), std::move(returns), {},
                            no_history, 0, edge.region, std::move(hints), edge.hint_context,
                            false, 0, 0, 0, 0, edge.header_key});
+      } else if (merge_arms) {
+        StateLifter::Snapshot state = lifter.snapshot();
+        if (constraints.size() > visit_constraints) {
+          StateLifter::resolveSelects(state, constraints.back().first, constraints.back().second);
+        }
+        deliver(destination,
+                {edge.block, std::move(state), std::move(constraints), active_taken},
+                std::move(returns), active_frame);
       } else {
         pending.push_back({destination, edge.block, lifter.snapshot(), std::move(returns),
                            std::move(constraints), current_history, runtime_edges, visit.region,
@@ -8985,6 +11295,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       } else if (visit.returns.empty() ||
                  (tracked_value == nullptr && lifter.atEntryStack())) {
         has_return = true;
+        stray_return |= !lifter.atEntryStack();
         lifter.finish(address);
       } else {
         const Va continuation = visit.returns.back();
@@ -9010,6 +11321,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     }
     if (instruction.flow == FlowKind::ConditionalBranch) {
       llvm::Value* predicate = lifter.branchPredicate(instruction);
+      bool inverted = false; // The branch is taken when `predicate` is false.
       for (auto constraint = visit.constraints.rbegin(); constraint != visit.constraints.rend();
            ++constraint) {
         if (condition_numbers.same(constraint->first, predicate)) {
@@ -9026,9 +11338,47 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         }
       }
       if (!llvm::isa<llvm::ConstantInt>(predicate)) {
-        const llvm::KnownBits known = llvm::computeKnownBits(predicate, module.getDataLayout());
+        DeepKnownBits bits(module.getDataLayout());
+        if (merge_arms) {
+          for (const auto& [condition, value] : visit.constraints) {
+            bits.assume(condition, value);
+          }
+        }
+        llvm::KnownBits known = llvm::computeKnownBits(predicate, module.getDataLayout());
+        if (!known.isConstant()) {
+          known = bits.compute(predicate);
+        }
         if (known.isConstant()) {
           predicate = llvm::ConstantInt::get(predicate->getType(), known.getConstant());
+        } else if (const auto outcomes = merge_arms ? mergedValues(predicate) : std::nullopt;
+                   outcomes && outcomes->size() == 1) {
+          predicate = llvm::ConstantInt::get(context, outcomes->front());
+        } else if (merge_arms) {
+          // A test of a value some earlier branch selected is that branch again.
+          // The select nearest to the predicate is visited last; each try walks
+          // the whole expression twice, so distant ones are left alone.
+          constexpr std::size_t max_tries = 8;
+          const std::vector<llvm::Value*>& conditions = bits.selectConditions();
+          for (std::size_t tried = 0; tried < std::min(max_tries, conditions.size()); ++tried) {
+            llvm::Value* const condition = conditions[conditions.size() - 1 - tried];
+            const auto under = [&](bool value) {
+              DeepKnownBits assumed(module.getDataLayout());
+              for (const auto& [prior, outcome] : visit.constraints) {
+                assumed.assume(prior, outcome);
+              }
+              assumed.assume(condition, value);
+              return assumed.compute(predicate);
+            };
+            const llvm::KnownBits on = under(true);
+            const llvm::KnownBits off = under(false);
+            if (on.isConstant() && off.isConstant()) {
+              predicate = on.getConstant() == off.getConstant()
+                              ? llvm::ConstantInt::get(predicate->getType(), on.getConstant())
+                              : condition;
+              inverted = !llvm::isa<llvm::ConstantInt>(predicate) && on.isZero();
+              break;
+            }
+          }
         }
       }
       if (!llvm::isa<llvm::ConstantInt>(predicate)) {
@@ -9046,16 +11396,35 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         if (runtime_joins) {
           ++runtime_edges;
         }
-        const Successor taken = successor(*instruction.target, visit.returns);
-        const Successor other = successor(next, visit.returns);
+        if (merge_arms) {
+          const auto [found, inserted] = rejoin_addresses.try_emplace(address.value);
+          if (inserted) {
+            found->second = rejoinAddress(image, decoder, instruction);
+          }
+          if (found->second) {
+            if (active_frame != no_history) {
+              ++merge_frames[active_frame].open;
+            }
+            merge_frames.push_back(
+                {*found->second, visit.returns, predicate, active_frame, active_taken});
+            active_frame = merge_frames.size() - 1;
+          }
+        }
+        const Va when_true = inverted ? next : *instruction.target;
+        const Va when_false = inverted ? *instruction.target : next;
+        const Successor taken = successor(when_true, visit.returns);
+        const Successor other = successor(when_false, visit.returns);
+        const bool new_frame = active_frame != finished_frame; // Else keep the outer arm.
         lifter.branchOn(predicate, taken.block, other.block, address);
         lifter.event("conditional_branch", RecoveryEvidence::Proven, instruction.target);
         lifter.event("conditional_branch", RecoveryEvidence::Proven, next);
         auto other_constraints = visit.constraints;
         other_constraints.emplace_back(predicate, false);
-        enqueue(next, other, visit.returns, std::move(other_constraints));
+        active_taken = new_frame ? false : active_taken;
+        enqueue(when_false, other, visit.returns, std::move(other_constraints));
+        active_taken = new_frame ? true : active_taken;
         visit.constraints.emplace_back(predicate, true);
-        enqueue(*instruction.target, taken, std::move(visit.returns),
+        enqueue(when_true, taken, std::move(visit.returns),
                 std::move(visit.constraints));
       }
       continue;
@@ -9081,7 +11450,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         target = Va{yes->getZExtValue()};
         alternative = Va{no->getZExtValue()};
         selector = select->getCondition();
-      } else if (const auto values = boundedValues(target_expression, visit.constraints)) {
+      } else if (const auto values = lifter.addressValues(target_expression)) {
         for (const llvm::APInt& value : *values) {
           if (value.getBitWidth() > 64) {
             indirect_candidates.clear();
@@ -9152,8 +11521,10 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
                    destination);
       enqueue(destination, edge, std::move(returns), std::move(constraints));
     };
+    has_indirect_jump |= instruction.flow == FlowKind::IndirectBranch;
     const auto handoff = [&] {
       has_return = true;
+      emitted.unresolved_exit |= instruction.flow == FlowKind::IndirectBranch;
       if (options.host_calls && instruction.flow == FlowKind::IndirectCall) {
         lifter.hostCall(instruction, target_expression, nullptr);
         if (runtime_joins) {
@@ -9259,6 +11630,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
   }
   lifter.publishLiveState();
   emitted.used_image_bytes = lifter.usedImageBytes();
+  emitted.unresolved_exit |= stray_return && has_indirect_jump;
   return finishEmission(std::move(emitted), entry);
 }
 
@@ -9301,20 +11673,36 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
     return emitPathsAttempt(image, entry, limits, options, joins, known_jumps_,
                             !automatic_retry_, stop_when_certain);
   };
+  // ADR 0013: paths multiplied at branches that no strategy could decide, or a
+  // jump target was lost. Merging is the last resort of Static mode, and its
+  // result has to resolve every jump unless there is nothing else.
+  const bool may_merge = options.mode == LiftMode::Static && !options.recover_dispatch &&
+                         options.dispatch_targets.empty();
+  const auto merged_or = [&](Result<EmittedIr> result) {
+    if (!may_merge || (result && !result.value().unresolved_exit)) {
+      return result;
+    }
+    auto merged = attempt(LoopJoins::MergedArms);
+    return merged && (!result || !merged.value().unresolved_exit) ? std::move(merged)
+                                                                  : std::move(result);
+  };
   if (!allow_runtime_joins || !automatic_retry_) {
     auto separate = attempt(LoopJoins::Disabled);
-    if (!allow_runtime_joins || !exhausted(separate)) {
+    if (!allow_runtime_joins) {
       return separate;
+    }
+    if (!exhausted(separate)) {
+      return separate ? merged_or(std::move(separate)) : std::move(separate);
     }
   }
   // Preserve complete specialization and then complete cycle-local joins.
   // Only resource exhaustion permits a broader runtime-parent retry; every
   // stage keeps the same limits and returns no partial IR.
   auto result = attempt(LoopJoins::CycleLocal);
-  if (!exhausted(result)) {
-    return result;
+  if (exhausted(result)) {
+    result = attempt(LoopJoins::RuntimeParent);
   }
-  return attempt(LoopJoins::RuntimeParent);
+  return merged_or(std::move(result));
 }
 
 namespace {
@@ -9622,7 +12010,2165 @@ bool rebaseHostAddresses(llvm::Function& function) {
   return changed;
 }
 
+// ADR 0013, LiftOptions::private_sections: moves the stack below the entry RSP
+// and the written parts of the private sections into allocas that start with the
+// memory's contents. Nothing reads that memory afterwards, so its final contents
+// are never written back and SROA deletes whatever only maintained them.
+//
+// All or nothing: one guest access that may or may not touch private memory
+// would see stale bytes, so it leaves the function unchanged.
+class PrivateMemoryPromotion {
+public:
+  PrivateMemoryPromotion(llvm::Function& function, const PrivateMemory& memory)
+      : function_(function), memory_(memory),
+        layout_(function.getParent()->getDataLayout()) {}
+
+  // Whether every guest access was classified, so that no private write is left.
+  bool run() {
+    findEntryStack();
+    for (llvm::BasicBlock& block : function_) {
+      for (llvm::Instruction& instruction : block) {
+        if (!classify(instruction)) {
+          return false;
+        }
+      }
+    }
+    std::vector<Region> regions;
+    if (!group(regions)) {
+      return false;
+    }
+    for (Region& region : regions) {
+      if (region.written) {
+        promote(region);
+      }
+    }
+    return true;
+  }
+
+private:
+  // First addresses, inclusive: absolute, or relative to the entry RSP.
+  struct Range {
+    bool stack = false;
+    std::int64_t low = 0;
+    std::int64_t high = 0;
+  };
+  struct Access {
+    llvm::Use* pointer;
+    Range range;
+    std::int64_t end; // Exclusive.
+    bool writes;
+  };
+  struct Region {
+    bool stack;
+    std::int64_t begin;
+    std::int64_t end;
+    bool written;
+    std::vector<const Access*> accesses;
+  };
+
+  void findEntryStack() {
+    const std::uint64_t rsp_offset =
+        offsetof(GuestCpuStateV1, gpr) + static_cast<unsigned>(Gpr::Rsp) * sizeof(std::uint64_t);
+    for (llvm::Instruction& instruction : function_.getEntryBlock()) {
+      if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction);
+          load != nullptr && load->getType()->isIntegerTy(64)) {
+        llvm::APInt offset(64, 0);
+        const llvm::Value* const base =
+            load->getPointerOperand()->stripAndAccumulateConstantOffsets(layout_, offset, true);
+        if (base == function_.getArg(0) && offset == rsp_offset) {
+          entry_rsp_ = load;
+          return;
+        }
+      }
+    }
+  }
+
+  static std::optional<Range> add(const Range& left, const Range& right) {
+    Range sum{left.stack || right.stack, 0, 0};
+    if ((left.stack && right.stack) || llvm::AddOverflow(left.low, right.low, sum.low) ||
+        llvm::AddOverflow(left.high, right.high, sum.high)) {
+      return std::nullopt;
+    }
+    return sum;
+  }
+
+  static std::optional<Range> either(const std::optional<Range>& left,
+                                     const std::optional<Range>& right) {
+    if (!left || !right || left->stack != right->stack) {
+      return std::nullopt;
+    }
+    return Range{left->stack, std::min(left->low, right->low), std::max(left->high, right->high)};
+  }
+
+  // The range of a value's low 64 bits.
+  std::optional<Range> valueRange(llvm::Value* value, unsigned depth) {
+    if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      const std::int64_t bits = constant->getValue().sextOrTrunc(64).getSExtValue();
+      return Range{false, bits, bits};
+    }
+    if (value == entry_rsp_) {
+      return Range{true, 0, 0};
+    }
+    if (const auto found = ranges_.find(value); found != ranges_.end()) {
+      return found->second;
+    }
+    ranges_[value] = std::nullopt; // A cycle through a phi stays unknown.
+    auto result = operatorRange(value, depth);
+    if (!result && value->getType()->isIntegerTy(64)) {
+      const llvm::KnownBits known = llvm::computeKnownBits(value, layout_);
+      result = Range{false, known.getSignedMinValue().getSExtValue(),
+                     known.getSignedMaxValue().getSExtValue()};
+    }
+    ranges_[value] = result;
+    return result;
+  }
+
+  std::optional<Range> operatorRange(llvm::Value* value, unsigned depth) {
+    constexpr unsigned max_depth = 256;
+    if (depth == max_depth) {
+      return std::nullopt;
+    }
+    if (auto* select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+      return either(valueRange(select->getTrueValue(), depth + 1),
+                    valueRange(select->getFalseValue(), depth + 1));
+    }
+    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+      auto range = valueRange(phi->getIncomingValue(0), depth + 1);
+      for (unsigned index = 1; range && index < phi->getNumIncomingValues(); ++index) {
+        range = either(range, valueRange(phi->getIncomingValue(index), depth + 1));
+      }
+      return range;
+    }
+    // LLVM widens some address sums to recover a carry.
+    if (auto* cast = llvm::dyn_cast<llvm::CastInst>(value);
+        cast != nullptr && cast->getSrcTy()->isIntegerTy() &&
+        cast->getSrcTy()->getIntegerBitWidth() >= 64) {
+      return valueRange(cast->getOperand(0), depth + 1);
+    }
+    auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
+    if (binary == nullptr) {
+      return std::nullopt;
+    }
+    const auto* disjoint = llvm::dyn_cast<llvm::PossiblyDisjointInst>(binary);
+    if (binary->getOpcode() == llvm::Instruction::Add ||
+        (disjoint != nullptr && disjoint->isDisjoint())) {
+      const auto left = valueRange(binary->getOperand(0), depth + 1);
+      const auto right = valueRange(binary->getOperand(1), depth + 1);
+      return left && right ? add(*left, *right) : std::nullopt;
+    }
+    const auto* mask = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+    if (binary->getOpcode() == llvm::Instruction::And && mask != nullptr &&
+        mask->getValue().countr_one() >= 64) {
+      return valueRange(binary->getOperand(0), depth + 1);
+    }
+    if (binary->getOpcode() == llvm::Instruction::And && mask != nullptr &&
+        mask->getBitWidth() == 64 && mask->getValue().isNegatedPowerOf2()) {
+      // Aligning down lowers an unknown stack address by less than the alignment.
+      const auto aligned = valueRange(binary->getOperand(0), depth + 1);
+      if (aligned && aligned->stack) {
+        return add(*aligned, Range{false, mask->getSExtValue() + 1, 0});
+      }
+    }
+    return std::nullopt;
+  }
+
+  std::optional<Range> pointerRange(llvm::Value* pointer, unsigned depth = 0) {
+    constexpr unsigned max_depth = 8;
+    if (depth == max_depth) {
+      return std::nullopt;
+    }
+    llvm::APInt offset(64, 0);
+    llvm::Value* const base =
+        pointer->stripAndAccumulateConstantOffsets(layout_, offset, true);
+    std::optional<Range> range;
+    if (auto* conversion = llvm::dyn_cast<llvm::Operator>(base);
+        conversion != nullptr && conversion->getOpcode() == llvm::Instruction::IntToPtr) {
+      range = valueRange(conversion->getOperand(0), 0);
+    } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(base);
+               gep != nullptr && gep->getNumIndices() == 1 &&
+               gep->getSourceElementType()->isIntegerTy(8) &&
+               gep->getOperand(1)->getType()->isIntegerTy(64)) {
+      const auto origin = pointerRange(gep->getPointerOperand(), depth + 1);
+      const auto index = valueRange(gep->getOperand(1), 0);
+      range = origin && index ? add(*origin, *index) : std::nullopt;
+    } else if (auto* select = llvm::dyn_cast<llvm::SelectInst>(base)) {
+      range = either(pointerRange(select->getTrueValue(), depth + 1),
+                     pointerRange(select->getFalseValue(), depth + 1));
+    } else if (auto* phi = llvm::dyn_cast<llvm::PHINode>(base)) {
+      range = pointerRange(phi->getIncomingValue(0), depth + 1);
+      for (unsigned index = 1; range && index < phi->getNumIncomingValues(); ++index) {
+        range = either(range, pointerRange(phi->getIncomingValue(index), depth + 1));
+      }
+    }
+    return range ? add(*range, Range{false, offset.getSExtValue(), offset.getSExtValue()})
+                 : std::nullopt;
+  }
+
+  // Obfuscated constants, as the emitter proves them.
+  std::optional<Range> hiddenConstant(llvm::Value* pointer) {
+    llvm::APInt offset(64, 0);
+    auto* conversion = llvm::dyn_cast<llvm::IntToPtrInst>(
+        pointer->stripAndAccumulateConstantOffsets(layout_, offset, true));
+    if (conversion == nullptr || !conversion->getOperand(0)->getType()->isIntegerTy(64)) {
+      return std::nullopt;
+    }
+    const auto values = mergedValues(conversion->getOperand(0), true);
+    if (!values || values->empty()) {
+      return std::nullopt;
+    }
+    std::optional<Range> range;
+    for (const llvm::APInt& value : *values) {
+      const std::int64_t address = (value + offset).getSExtValue();
+      const Range single{false, address, address};
+      range = range ? either(range, single) : single;
+    }
+    return range;
+  }
+
+  // Gives an access through inttoptr(phi) a pointer phi of its own, so that
+  // each incoming address can be redirected separately.
+  llvm::PHINode* splitJoinedAddress(llvm::Use& pointer) {
+    llvm::APInt offset(64, 0);
+    auto* conversion = llvm::dyn_cast<llvm::IntToPtrInst>(
+        pointer->stripAndAccumulateConstantOffsets(layout_, offset, true));
+    if (conversion == nullptr || !conversion->getOperand(0)->getType()->isIntegerTy(64)) {
+      return nullptr;
+    }
+    llvm::Value* address = conversion->getOperand(0);
+    while (auto* sum = llvm::dyn_cast<llvm::BinaryOperator>(address)) {
+      auto* constant = llvm::dyn_cast<llvm::ConstantInt>(sum->getOperand(1));
+      if (sum->getOpcode() != llvm::Instruction::Add || constant == nullptr) {
+        break;
+      }
+      offset += constant->getValue();
+      address = sum->getOperand(0);
+    }
+    auto* joined = llvm::dyn_cast<llvm::PHINode>(address);
+    if (joined == nullptr) {
+      return nullptr;
+    }
+    llvm::SmallPtrSet<llvm::BasicBlock*, 8> sources;
+    for (llvm::BasicBlock* source : joined->blocks()) {
+      if (!sources.insert(source).second) {
+        return nullptr;
+      }
+    }
+    auto* split = llvm::PHINode::Create(pointer->getType(), joined->getNumIncomingValues(),
+                                        "private.joined", joined);
+    for (unsigned index = 0; index < joined->getNumIncomingValues(); ++index) {
+      llvm::BasicBlock* const source = joined->getIncomingBlock(index);
+      llvm::IRBuilder<> builder(source->getTerminator());
+      split->addIncoming(
+          builder.CreateIntToPtr(builder.CreateAdd(joined->getIncomingValue(index),
+                                                   builder.getInt(offset)),
+                                 pointer->getType()),
+          source);
+    }
+    pointer.set(split);
+    return split;
+  }
+
+  // False when the instruction may or may not touch private memory.
+  bool classify(llvm::Instruction& instruction) {
+    if (!instruction.mayReadOrWriteMemory()) {
+      return true;
+    }
+    if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      // Without host calls, callbacks only answer CPUID, RDTSC and XGETBV.
+      const auto* intrinsic = llvm::dyn_cast<llvm::MemIntrinsic>(call);
+      if (intrinsic == nullptr) {
+        return true;
+      }
+      const auto* length = llvm::dyn_cast<llvm::ConstantInt>(intrinsic->getLength());
+      const std::int64_t size = length != nullptr && length->getValue().ule(kMaxRegion)
+                                    ? length->getSExtValue()
+                                    : kMaxRegion + 1;
+      return classify(call->getArgOperandUse(0), size, true) &&
+             (!llvm::isa<llvm::MemTransferInst>(intrinsic) ||
+              classify(call->getArgOperandUse(1), size, false));
+    }
+    if (llvm::getLoadStorePointerOperand(&instruction) == nullptr) {
+      return false;
+    }
+    const bool writes = llvm::isa<llvm::StoreInst>(instruction);
+    return classify(instruction.getOperandUse(
+                        writes ? llvm::StoreInst::getPointerOperandIndex()
+                               : llvm::LoadInst::getPointerOperandIndex()),
+                    static_cast<std::int64_t>(
+                        layout_.getTypeStoreSize(llvm::getLoadStoreType(&instruction))
+                            .getFixedValue()),
+                    writes);
+  }
+
+  bool classify(llvm::Use& pointer, std::int64_t size, bool writes, unsigned depth = 0) {
+    if (isHostObject(pointer)) {
+      return true;
+    }
+    // A wide range would tie unrelated slots into one region, so look for the
+    // exact addresses first.
+    const auto range = pointerRange(pointer);
+    const bool exact = range && range->low == range->high;
+    if ((!exact && record(pointer, hiddenConstant(pointer), size, writes)) ||
+        record(pointer, range, size, writes)) {
+      return true;
+    }
+    constexpr unsigned max_depth = 4;
+    llvm::PHINode* const joined =
+        depth < max_depth ? splitJoinedAddress(pointer) : nullptr;
+    if (joined == nullptr) {
+      return false;
+    }
+    for (llvm::Use& source : joined->incoming_values()) {
+      if (!classify(source, size, writes, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Remembers a private access. False when `range` is not clearly on one side.
+  bool record(llvm::Use& pointer, const std::optional<Range>& range, std::int64_t size,
+              bool writes) {
+    std::int64_t end = 0;
+    if (!range || llvm::AddOverflow(range->high, size, end)) {
+      return false;
+    }
+    const auto within = [&](std::uint64_t first, std::uint64_t last) {
+      return range->low >= static_cast<std::int64_t>(first) &&
+             end <= static_cast<std::int64_t>(last);
+    };
+    bool is_private = false;
+    if (range->stack) {
+      if (range->low < 0 && end > 0) {
+        return false;
+      }
+      is_private = range->low < 0;
+    } else {
+      // The caller asserts that only RSP leads to the private stack.
+      for (const auto& [first, last] : memory_) {
+        const bool inside = within(first, last);
+        if (!inside && end > static_cast<std::int64_t>(first) &&
+            range->low < static_cast<std::int64_t>(last)) {
+          return false;
+        }
+        is_private |= inside;
+      }
+    }
+    if (is_private) {
+      accesses_.push_back({&pointer, *range, end, writes});
+    }
+    return true;
+  }
+
+  static bool isHostObject(const llvm::Value* pointer) {
+    return llvm::isa<llvm::AllocaInst, llvm::Argument, llvm::GlobalVariable>(
+        llvm::getUnderlyingObject(pointer, 0));
+  }
+
+  // Overlapping accesses share one region.
+  bool group(std::vector<Region>& regions) const {
+    std::vector<const Access*> order;
+    order.reserve(accesses_.size());
+    for (const Access& access : accesses_) {
+      order.push_back(&access);
+    }
+    std::stable_sort(order.begin(), order.end(), [](const Access* left, const Access* right) {
+      return std::pair{left->range.stack, left->range.low} <
+             std::pair{right->range.stack, right->range.low};
+    });
+    std::int64_t total = 0;
+    for (const Access* access : order) {
+      if (regions.empty() || regions.back().stack != access->range.stack ||
+          access->range.low >= regions.back().end) {
+        regions.push_back({access->range.stack, access->range.low, access->range.low, false, {}});
+      }
+      Region& region = regions.back();
+      total += std::max<std::int64_t>(access->end - region.end, 0);
+      region.end = std::max(region.end, access->end);
+      region.written |= access->writes;
+      region.accesses.push_back(access);
+    }
+    return total <= kMaxRegion;
+  }
+
+  void promote(const Region& region) {
+    llvm::BasicBlock& entry = function_.getEntryBlock();
+    llvm::IRBuilder<> builder(&entry, entry.begin());
+    llvm::Type* const byte = builder.getInt8Ty();
+    llvm::PointerType* const pointer = builder.getPtrTy();
+    const std::int64_t size = region.end - region.begin;
+    llvm::AllocaInst* const copy = builder.CreateAlloca(
+        llvm::ArrayType::get(byte, static_cast<std::uint64_t>(size)), nullptr,
+        region.stack ? "private.stack" : "private.section");
+    copy->setAlignment(llvm::Align(16));
+    if (region.stack) {
+      builder.SetInsertPoint(entry_rsp_->getNextNode());
+    }
+    llvm::Value* const origin =
+        region.stack ? builder.CreateAdd(entry_rsp_, builder.getInt64(region.begin))
+                     : builder.getInt64(region.begin);
+    builder.CreateMemCpy(copy, llvm::Align(16), builder.CreateIntToPtr(origin, pointer),
+                         llvm::Align(1), static_cast<std::uint64_t>(size));
+    for (const Access* access : region.accesses) {
+      auto* const user = llvm::cast<llvm::Instruction>(access->pointer->getUser());
+      auto* const joined = llvm::dyn_cast<llvm::PHINode>(user);
+      builder.SetInsertPoint(joined != nullptr
+                                 ? joined->getIncomingBlock(*access->pointer)->getTerminator()
+                                 : user);
+      llvm::APInt offset(64, 0);
+      llvm::Value* const base = access->pointer->get()->stripAndAccumulateConstantOffsets(
+          layout_, offset, true);
+      const auto* const conversion = llvm::dyn_cast<llvm::IntToPtrInst>(base);
+      llvm::Value* const address =
+          conversion != nullptr && conversion->getOperand(0)->getType()->isIntegerTy(64)
+              ? conversion->getOperand(0)
+              : builder.CreatePtrToInt(base, builder.getInt64Ty());
+      llvm::Value* const index =
+          access->range.low == access->range.high
+              ? builder.getInt64(access->range.low - region.begin)
+              : builder.CreateSub(builder.CreateAdd(address, builder.getInt(offset)), origin);
+      access->pointer->set(builder.CreateInBoundsGEP(byte, copy, index));
+    }
+  }
+
+  static constexpr std::int64_t kMaxRegion = 1 << 20;
+
+  llvm::Function& function_;
+  const PrivateMemory& memory_;
+  const llvm::DataLayout& layout_;
+  llvm::LoadInst* entry_rsp_ = nullptr;
+  llvm::DenseMap<llvm::Value*, std::optional<Range>> ranges_;
+  std::vector<Access> accesses_;
+};
+
+// A private copy accessed at an index that depends on the path cannot become
+// SSA values. When each such index has only a few possible values, this rewrites
+// the access as a choice between fixed slots.
+bool expandPrivateIndexes(llvm::Function& function) {
+  constexpr std::size_t max_slots = 8;
+  constexpr std::size_t max_total = 4096;
+  struct Dynamic {
+    llvm::Instruction* access;
+    llvm::Value* index;
+    std::int64_t offset; // Added to the index.
+    std::vector<llvm::APInt> slots;
+  };
+  const llvm::DataLayout& layout = function.getParent()->getDataLayout();
+  bool changed = false;
+  for (llvm::Instruction& candidate : llvm::make_early_inc_range(function.getEntryBlock())) {
+    auto* const copy = llvm::dyn_cast<llvm::AllocaInst>(&candidate);
+    if (copy == nullptr || !copy->getAllocatedType()->isArrayTy() || !copy->isStaticAlloca()) {
+      continue;
+    }
+    struct Pointer {
+      llvm::Value* value;
+      llvm::Value* index; // Null for a fixed offset.
+      std::int64_t offset;
+    };
+    const auto size =
+        static_cast<std::int64_t>(layout.getTypeAllocSize(copy->getAllocatedType()).getFixedValue());
+    std::vector<Pointer> pending{{copy, nullptr, 0}};
+    std::vector<Dynamic> accesses;
+    std::size_t total = 0;
+    bool known = true;
+    while (known && !pending.empty()) {
+      const Pointer pointer = pending.back();
+      pending.pop_back();
+      for (llvm::User* user : pointer.value->users()) {
+        if (auto* const gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+          llvm::APInt offset(64, 0);
+          if (gep->accumulateConstantOffset(layout, offset)) {
+            pending.push_back({gep, pointer.index, pointer.offset + offset.getSExtValue()});
+          } else if (pointer.index == nullptr && gep->getNumIndices() == 1 &&
+                     gep->getSourceElementType()->isIntegerTy(8) &&
+                     gep->getOperand(1)->getType()->isIntegerTy(64)) {
+            pending.push_back({gep, gep->getOperand(1), pointer.offset});
+          } else {
+            known = false;
+          }
+          continue;
+        }
+        auto* const load = llvm::dyn_cast<llvm::LoadInst>(user);
+        auto* const store = llvm::dyn_cast<llvm::StoreInst>(user);
+        const bool simple = (load != nullptr && load->isSimple()) ||
+                            (store != nullptr && store->isSimple() &&
+                             store->getValueOperand() != pointer.value);
+        if (pointer.index == nullptr) {
+          known &= simple || llvm::isa<llvm::MemIntrinsic>(user);
+          continue;
+        }
+        auto slots = simple ? mergedValues(pointer.index, true) : std::nullopt;
+        if (!slots || slots->empty() || slots->size() > max_slots) {
+          known = false;
+          break;
+        }
+        const auto bytes = static_cast<std::int64_t>(
+            layout.getTypeStoreSize(llvm::getLoadStoreType(user)).getFixedValue());
+        known &= std::all_of(slots->begin(), slots->end(), [&](const llvm::APInt& slot) {
+          const std::int64_t first = slot.getSExtValue() + pointer.offset;
+          return first >= 0 && first <= size - bytes;
+        });
+        total += slots->size();
+        accesses.push_back({llvm::cast<llvm::Instruction>(user), pointer.index, pointer.offset,
+                            std::move(*slots)});
+      }
+    }
+    if (!known || accesses.empty() || total > max_total) {
+      continue;
+    }
+    for (const Dynamic& dynamic : accesses) {
+      llvm::IRBuilder<> builder(dynamic.access);
+      auto* const store = llvm::dyn_cast<llvm::StoreInst>(dynamic.access);
+      llvm::Type* const type = llvm::getLoadStoreType(dynamic.access);
+      llvm::Value* loaded = nullptr;
+      for (const llvm::APInt& slot : dynamic.slots) {
+        llvm::Value* const pointer = builder.CreateConstInBoundsGEP1_64(
+            builder.getInt8Ty(), copy,
+            static_cast<std::uint64_t>(slot.getSExtValue() + dynamic.offset));
+        llvm::Value* const previous = builder.CreateAlignedLoad(type, pointer, llvm::Align(1));
+        llvm::Value* const selected = builder.CreateICmpEQ(dynamic.index, builder.getInt(slot));
+        if (store != nullptr) {
+          builder.CreateAlignedStore(
+              builder.CreateSelect(selected, store->getValueOperand(), previous), pointer,
+              llvm::Align(1));
+        } else {
+          loaded = loaded != nullptr ? builder.CreateSelect(selected, previous, loaded) : previous;
+        }
+      }
+      if (loaded != nullptr) {
+        dynamic.access->replaceAllUsesWith(loaded);
+      }
+      dynamic.access->eraseFromParent();
+    }
+    changed = true;
+  }
+  return changed;
+}
+
+// Replaces integer values by simpler ones that LinearForm proves equal: a
+// constant, an earlier value, or a shorter expression. Phis and selects are
+// looked through when both sides agree, also given the condition that picked the
+// side, so a branch that only chose between equal results becomes dead. Values
+// that several choices decide together are compared on every path, when made-up
+// inputs suggest what they equal.
+class ProvenValueSimplifier {
+public:
+  explicit ProvenValueSimplifier(llvm::Function& function)
+      : function_(function), dominators_(function) {}
+
+  bool run() {
+    if (lowerSmallSwitches()) {
+      dominators_.recalculate(function_);
+    }
+    dropPoisonFlags();
+    findPoison();
+    samples_.emplace(function_);
+    bool changed = false;
+    llvm::ReversePostOrderTraversal<llvm::Function*> order(&function_);
+    for (llvm::BasicBlock* block : order) {
+      numbers_.try_emplace(block, static_cast<unsigned>(numbers_.size()));
+    }
+    for (llvm::BasicBlock* block : order) {
+      here_ = Assumption{conditionsAt(*block)};
+      here_.budget = 4096;
+      for (llvm::Instruction& instruction : llvm::make_early_inc_range(*block)) {
+        if (instruction.getType()->isIntegerTy()) {
+          changed |= visit(instruction);
+        }
+      }
+    }
+    return changed;
+  }
+
+private:
+  using Forms = llvm::DenseMap<const llvm::Value*, LinearForm>;
+  using Key = std::tuple<unsigned, std::uintptr_t, unsigned, std::vector<LinearForm>>;
+  struct Condition {
+    LinearForm form;
+    bool holds;
+    const llvm::Value* value;
+  };
+  // Branch and select conditions that hold where a value is used.
+  struct Assumption {
+    std::vector<Condition> conditions;
+    Forms known = Forms();
+    unsigned budget = 256;
+  };
+  // A phi operand and the conditions under which its edge is taken.
+  struct Arm {
+    const llvm::Value* value;
+    std::vector<Condition> conditions;
+  };
+  // What an unknown computes: an operation on other forms, or without one, a
+  // test of whether a form is zero.
+  struct Definition {
+    const llvm::Instruction* operation;
+    std::vector<LinearForm> operands; // For a phi, in llvm::predecessors() order.
+    bool zero = true;                 // Whether such a test holds for zero.
+  };
+  // Whether a form is zero, as the simplest test of that or its outcome.
+  struct ZeroTest {
+    LinearForm key;
+    bool zero = true; // Whether it holds when the key is zero.
+    std::optional<bool> outcome;
+  };
+  // Some facts of a question, by index.
+  using Facts = std::uint64_t;
+  struct Fact {
+    LinearForm form; // Of an i1.
+    bool holds;
+    Facts basis; // What it follows from in the question this one came from.
+  };
+  // Whether two forms are equal whenever execution gets to a block and the facts
+  // hold. Unknowns that the block cannot see can be anything.
+  struct Question {
+    LinearForm left;
+    LinearForm right;
+    std::vector<Fact> facts;
+    Facts basis = 0; // What the forms use from the question this one came from.
+    std::optional<Facts> settled = std::nullopt; // Why the answer is yes.
+    bool vacuous = false;                        // The facts contradict each other.
+  };
+  // The answer yes, what it used from the question this one came from, and
+  // whether that is contradictory for any forms.
+  struct Answer {
+    Facts needed;
+    bool vacuous;
+  };
+  using Lemma = std::vector<std::pair<LinearForm, bool>>; // The facts it needs.
+  // A form, and the facts used to get it.
+  using Replacement = std::pair<LinearForm, Facts>;
+  struct Rewrite {
+    llvm::DenseMap<unsigned, Replacement> known;
+    llvm::SparseBitVector<> targets; // The unknowns to replace.
+    unsigned depth = 0;
+
+    void replace(unsigned id, LinearForm form, Facts basis) {
+      targets.set(id);
+      known.try_emplace(id, std::move(form), basis);
+    }
+  };
+  static constexpr std::size_t kMaxConditions = 8;
+  static constexpr std::size_t kMaxTerms = 48;
+  static constexpr unsigned kMaxDepth = 32;
+
+  // Conditions are only read from branches, so this turns small switches into
+  // chains of them. SimplifyCFG folds a chain that remains into a switch again.
+  bool lowerSmallSwitches() {
+    constexpr unsigned max_cases = 4;
+    std::vector<llvm::SwitchInst*> choices;
+    for (llvm::BasicBlock& block : function_) {
+      auto* const choice = llvm::dyn_cast<llvm::SwitchInst>(block.getTerminator());
+      if (choice != nullptr && choice->getNumCases() != 0 && choice->getNumCases() <= max_cases) {
+        choices.push_back(choice);
+      }
+    }
+    for (llvm::SwitchInst* choice : choices) {
+      llvm::BasicBlock* const block = choice->getParent();
+      llvm::Value* const value = choice->getCondition();
+      std::vector<std::pair<llvm::ConstantInt*, llvm::BasicBlock*>> cases;
+      for (const auto& option : choice->cases()) {
+        cases.emplace_back(option.getCaseValue(), option.getCaseSuccessor());
+      }
+      llvm::BasicBlock* last = choice->getDefaultDest();
+      // What each phi receives from this block, whichever edge is taken.
+      std::map<llvm::BasicBlock*, std::vector<std::pair<llvm::PHINode*, llvm::Value*>>> incoming;
+      for (llvm::BasicBlock* successor : llvm::successors(block)) {
+        if (const auto [found, inserted] = incoming.try_emplace(successor); inserted) {
+          for (llvm::PHINode& phi : successor->phis()) {
+            found->second.emplace_back(&phi, phi.getIncomingValueForBlock(block));
+          }
+        }
+      }
+      for (const auto& [successor, values] : incoming) {
+        for (const auto& [phi, unused] : values) {
+          while (phi->getBasicBlockIndex(block) >= 0) {
+            phi->removeIncomingValue(block, false);
+          }
+        }
+      }
+      if (llvm::isa<llvm::UnreachableInst>(last->getFirstNonPHI())) {
+        last = cases.back().second;
+        cases.pop_back();
+      }
+      choice->eraseFromParent();
+      const auto enter = [&](llvm::BasicBlock* successor, llvm::BasicBlock* from) {
+        for (const auto& [phi, received] : incoming.at(successor)) {
+          phi->addIncoming(received, from);
+        }
+      };
+      llvm::BasicBlock* from = block;
+      for (std::size_t index = 0; index < cases.size(); ++index) {
+        const bool final = index + 1 == cases.size();
+        llvm::BasicBlock* const next =
+            final ? last
+                  : llvm::BasicBlock::Create(function_.getContext(), "", &function_,
+                                             from->getNextNode());
+        llvm::IRBuilder<> builder(from);
+        builder.CreateCondBr(builder.CreateICmpEQ(value, cases[index].first), cases[index].second,
+                             next);
+        enter(cases[index].second, from);
+        if (final) {
+          enter(last, from);
+        }
+        from = next;
+      }
+      if (cases.empty()) {
+        llvm::IRBuilder<>(block).CreateBr(last);
+        enter(last, block);
+      }
+    }
+    return !choices.empty();
+  }
+
+  static bool same(const LinearForm& left, const LinearForm& right) {
+    return left.width() == right.width() && !(left < right) && !(right < left);
+  }
+
+  // A form drops operations whose flags could make the original poison and its
+  // replacement not, or the reverse. LLVM infers the flags again.
+  void dropPoisonFlags() {
+    for (llvm::Instruction& instruction : llvm::instructions(function_)) {
+      if (instruction.getType()->isIntegerTy()) {
+        instruction.dropPoisonGeneratingFlags();
+      }
+    }
+  }
+
+  // Finds values that can still be poison, or undefined. They are never used
+  // to replace another value.
+  void findPoison() {
+    std::vector<const llvm::Value*> pending;
+    const llvm::DataLayout& layout = function_.getParent()->getDataLayout();
+    for (const llvm::Instruction& instruction : llvm::instructions(function_)) {
+      bool source = std::any_of(instruction.op_begin(), instruction.op_end(), [](const auto& use) {
+        return llvm::isa<llvm::UndefValue>(use.get());
+      });
+      if (instruction.isShift()) {
+        source |= llvm::computeKnownBits(instruction.getOperand(1), layout)
+                      .getMaxValue()
+                      .uge(instruction.getType()->getScalarSizeInBits());
+      } else if (instruction.getType()->isIntegerTy() &&
+                 !llvm::isa<llvm::LoadInst, llvm::CallBase>(instruction)) {
+        source |= llvm::canCreateUndefOrPoison(llvm::cast<llvm::Operator>(&instruction));
+      }
+      if (source && poison_.insert(&instruction).second) {
+        pending.push_back(&instruction);
+      }
+    }
+    while (!pending.empty()) {
+      const llvm::Value* const value = pending.back();
+      pending.pop_back();
+      for (const llvm::User* user : value->users()) {
+        if (poison_.insert(user).second) {
+          pending.push_back(user);
+        }
+      }
+    }
+  }
+
+  LinearForm formOf(const llvm::Value* value) {
+    if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+      return LinearForm::known(constant->getValue());
+    }
+    const auto found = forms_.find(value);
+    return found != forms_.end() ? found->second : unknowns_.of(value);
+  }
+
+  LinearForm shared(const llvm::Value* value, unsigned opcode, std::uintptr_t detail,
+                    std::vector<LinearForm> operands) {
+    const unsigned width = value->getType()->getIntegerBitWidth();
+    const auto [found, inserted] =
+        operations_.try_emplace(Key{opcode, detail, width, operands}, value);
+    LinearForm name = unknowns_.of(found->second);
+    if (inserted) {
+      definitions_.try_emplace(
+          name.terms[0].first,
+          Definition{llvm::cast<llvm::Instruction>(value), std::move(operands)});
+    }
+    return name;
+  }
+
+  static bool isPure(const llvm::Instruction& instruction) {
+    const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+    if (intrinsic != nullptr ? !intrinsic->doesNotAccessMemory() || intrinsic->isConvergent()
+                             : !llvm::isa<llvm::BinaryOperator, llvm::CastInst, llvm::ICmpInst,
+                                          llvm::SelectInst>(instruction)) {
+      return false;
+    }
+    const unsigned count = intrinsic != nullptr ? intrinsic->arg_size()
+                                                : instruction.getNumOperands();
+    for (unsigned index = 0; index < count; ++index) {
+      const llvm::Value* const operand = instruction.getOperand(index);
+      if (!operand->getType()->isIntegerTy() ||
+          (llvm::isa<llvm::Constant>(operand) && !llvm::isa<llvm::ConstantInt>(operand))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  LinearForm operation(const llvm::Instruction& instruction, std::vector<LinearForm> operands) {
+    if (const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction)) {
+      if (operands[0].isConstant() && operands[1].isConstant()) {
+        return *linearOperation(instruction, {&operands[0], &operands[1]}, unknowns_);
+      }
+      if (auto form = equality(*compare, operands, true)) {
+        return std::move(*form);
+      }
+      return shared(&instruction, instruction.getOpcode(), compare->getPredicate(),
+                    std::move(operands));
+    }
+    if (auto form = arithmetic(instruction, operands)) {
+      return std::move(*form);
+    }
+    return shared(&instruction, instruction.getOpcode(), detailOf(instruction),
+                  std::move(operands));
+  }
+
+  // What tells operations with the same opcode apart.
+  static std::uintptr_t detailOf(const llvm::Instruction& instruction) {
+    if (const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction)) {
+      return compare->getPredicate();
+    }
+    const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+    return intrinsic != nullptr ? intrinsic->getIntrinsicID() : 0;
+  }
+
+  // The form of an operation that is linear in its operands.
+  std::optional<LinearForm> arithmetic(const llvm::Instruction& instruction,
+                                       const std::vector<LinearForm>& operands) {
+    if (const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+        intrinsic != nullptr && intrinsic->getIntrinsicID() != llvm::Intrinsic::fshl &&
+        intrinsic->getIntrinsicID() != llvm::Intrinsic::fshr &&
+        intrinsic->getIntrinsicID() != llvm::Intrinsic::ctpop) {
+      return std::nullopt;
+    }
+    std::vector<const LinearForm*> pointers;
+    for (const LinearForm& operand : operands) {
+      pointers.push_back(&operand);
+    }
+    auto form = linearOperation(instruction, pointers, unknowns_);
+    if (!form || form->exact != form->width() || form->terms.size() > kMaxTerms) {
+      return std::nullopt;
+    }
+    return finished(std::move(*form));
+  }
+
+  // Bits of x >> amount are zero exactly when the bits above them in x are.
+  LinearForm withoutShifts(LinearForm difference) {
+    const auto sole = [](const LinearForm& form) {
+      return form.terms.size() == 1 && form.constant.isZero() && form.exact == form.width() &&
+             form.terms[0].second.isOne();
+    };
+    constexpr unsigned max_rounds = 4;
+    for (unsigned round = 0; round < max_rounds && sole(difference); ++round) {
+      LinearUnknowns::Origin source = unknowns_.origin(difference.terms[0].first);
+      llvm::APInt mask = llvm::APInt::getAllOnes(difference.width());
+      if (source.isAnd() && source.right.isConstant() && sole(source.left)) {
+        mask &= source.right.constant.zextOrTrunc(mask.getBitWidth());
+        source = unknowns_.origin(LinearForm(source.left).terms[0].first);
+      }
+      const auto* const shift = llvm::dyn_cast_or_null<llvm::BinaryOperator>(source.value);
+      const auto* const amount =
+          shift != nullptr && shift->getOpcode() == llvm::Instruction::LShr
+              ? llvm::dyn_cast<llvm::ConstantInt>(shift->getOperand(1))
+              : nullptr;
+      if (amount == nullptr) {
+        break;
+      }
+      const LinearForm base = formOf(shift->getOperand(0));
+      if (base.exact != base.width() || mask.getBitWidth() > base.width() ||
+          amount->getValue().uge(base.width())) {
+        break;
+      }
+      mask = mask.zext(base.width()).shl(static_cast<unsigned>(amount->getZExtValue()));
+      difference = unknowns_.zeroTest(unknowns_.canonical(
+          unknowns_.bitAnd(base, LinearForm::known(std::move(mask)))));
+    }
+    return difference;
+  }
+
+  ZeroTest zeroTest(LinearForm difference) {
+    bool zero = true;
+    difference = unknowns_.canonical(std::move(difference));
+    if (!difference.isConstant() && !difference.constant.isZero()) {
+      LinearForm rest = difference;
+      rest.constant.clearAllBits();
+      if (const auto only = unknowns_.onlyValue(rest)) {
+        if (*only != -difference.constant) {
+          return {{}, true, false};
+        }
+        difference = std::move(rest); // Equal to that value: not zero.
+        zero = false;
+      }
+    }
+    difference = withoutShifts(unknowns_.zeroTest(std::move(difference)));
+    if (difference.isConstant()) {
+      return {{}, true, difference.constant.isZero() == zero};
+    }
+    LinearForm negated = LinearForm::known(llvm::APInt(difference.width(), 0));
+    negated.add(difference, llvm::APInt::getAllOnes(difference.width()));
+    return {negated < difference ? std::move(negated) : std::move(difference), zero, std::nullopt};
+  }
+
+  // What a comparison tests for zero, and whether it holds then: the difference
+  // of its operands, or the sign bit. Others have no such form.
+  std::optional<std::pair<LinearForm, bool>> tested(const llvm::ICmpInst& compare,
+                                                    const std::vector<LinearForm>& operands) {
+    const LinearForm& left = operands[0];
+    const LinearForm& right = operands[1];
+    const unsigned width = left.width();
+    if (compare.isEquality()) {
+      LinearForm difference = left;
+      difference.add(right, llvm::APInt::getAllOnes(width));
+      return std::pair{std::move(difference),
+                       compare.getPredicate() == llvm::CmpInst::ICMP_EQ};
+    }
+    const bool negative = compare.getPredicate() == llvm::CmpInst::ICMP_SLT;
+    if (left.exact != width || !right.isConstant() ||
+        (negative ? !right.constant.isZero()
+                  : compare.getPredicate() != llvm::CmpInst::ICMP_SGT ||
+                        !right.constant.isAllOnes())) {
+      return std::nullopt;
+    }
+    return std::pair{
+        unknowns_.bitAnd(left, LinearForm::known(llvm::APInt::getSignMask(width))), !negative};
+  }
+
+  // The form of a comparison that tests something for zero. With `name`, a new
+  // test is named after `compare`; otherwise it has no form.
+  std::optional<LinearForm> equality(const llvm::ICmpInst& compare,
+                                     const std::vector<LinearForm>& operands, bool name) {
+    auto test = tested(compare, operands);
+    if (!test) {
+      return std::nullopt;
+    }
+    const bool equal = test->second;
+    ZeroTest zero = zeroTest(std::move(test->first));
+    if (zero.outcome) {
+      return LinearForm::known(llvm::APInt(1, *zero.outcome == equal ? 1 : 0));
+    }
+    const bool wants_equal = zero.zero == equal;
+    auto found = equalities_.find(zero.key);
+    if (found == equalities_.end()) {
+      if (!name) {
+        return std::nullopt;
+      }
+      found = equalities_.try_emplace(zero.key, std::pair{&compare, wants_equal}).first;
+      definitions_.insert_or_assign(unknowns_.of(&compare).terms[0].first,
+                                    Definition{nullptr, {std::move(zero.key)}, wants_equal});
+    }
+    // The first value with this difference may have been the inverse test.
+    const LinearForm known = unknowns_.of(found->second.first);
+    return found->second.second == wants_equal ? known : known.complement();
+  }
+
+  LinearForm choose(const llvm::SelectInst& value, const LinearForm& condition,
+                    const llvm::Value* when_true, const llvm::Value* when_false) {
+    if (condition.isConstant()) {
+      return formHere(condition.constant.isZero() ? when_false : when_true);
+    }
+    Assumption holds{here_.conditions};
+    holds.conditions.push_back({condition, true, value.getCondition()});
+    Assumption fails{here_.conditions};
+    fails.conditions.push_back({condition, false, value.getCondition()});
+    LinearForm first = formUnder(when_true, holds, 0);
+    LinearForm second = formUnder(when_false, fails, 0);
+    if (same(first, second)) {
+      return first;
+    }
+    return shared(&value, llvm::Instruction::Select, 0,
+                  {condition, std::move(first), std::move(second)});
+  }
+
+  LinearForm formHere(const llvm::Value* value) {
+    return here_.conditions.empty() ? formOf(value) : formUnder(value, here_, 0);
+  }
+
+  // The nearest branch conditions that every path to the block has passed.
+  std::vector<Condition> conditionsAt(const llvm::BasicBlock& block) {
+    std::vector<Condition> conditions;
+    constexpr unsigned max_steps = 64;
+    const auto* node = dominators_.getNode(&block);
+    for (unsigned step = 0; node != nullptr && node->getIDom() != nullptr && step < max_steps &&
+                            conditions.size() < kMaxConditions;
+         ++step, node = node->getIDom()) {
+      const llvm::BasicBlock* const above = node->getIDom()->getBlock();
+      if (node->getBlock()->getSinglePredecessor() == above) {
+        addEdge(*above, *node->getBlock(), conditions);
+      }
+    }
+    return conditions;
+  }
+
+  void addEdge(const llvm::BasicBlock& from, const llvm::BasicBlock& to,
+               std::vector<Condition>& conditions) {
+    const auto* const branch = llvm::dyn_cast<llvm::BranchInst>(from.getTerminator());
+    if (branch != nullptr && branch->isConditional() &&
+        branch->getSuccessor(0) != branch->getSuccessor(1)) {
+      if (LinearForm form = formOf(branch->getCondition()); !form.isConstant()) {
+        conditions.push_back(
+            {std::move(form), branch->getSuccessor(0) == &to, branch->getCondition()});
+      }
+    }
+  }
+
+  // What the conditions say about an i1.
+  static std::optional<bool> decided(const LinearForm& form,
+                                     const std::vector<Condition>& conditions) {
+    for (const Condition& condition : conditions) {
+      if (same(form, condition.form)) {
+        return condition.holds;
+      }
+      if (same(form.complement(), condition.form)) {
+        return !condition.holds;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // The form for whether `form` is zero.
+  LinearForm nameTest(LinearForm form) {
+    ZeroTest zero = zeroTest(std::move(form));
+    if (zero.outcome) {
+      return LinearForm::known(llvm::APInt(1, *zero.outcome ? 1 : 0));
+    }
+    LinearForm test;
+    bool when_zero = true;
+    if (const auto found = equalities_.find(zero.key); found != equalities_.end()) {
+      test = unknowns_.of(found->second.first);
+      when_zero = found->second.second;
+    } else {
+      const auto [made, inserted] = tests_.try_emplace(zero.key, 0);
+      if (inserted) {
+        made->second = unknowns_.opaque(1);
+        definitions_.try_emplace(made->second, Definition{nullptr, {std::move(zero.key)}});
+      }
+      test = LinearForm::unknown(made->second, 1);
+    }
+    return zero.zero == when_zero ? test : test.complement();
+  }
+
+  // Like operation(), for operands that no value might have.
+  LinearForm nameOperation(const llvm::Instruction& operation, std::vector<LinearForm> operands) {
+    const unsigned width = operation.getType()->getIntegerBitWidth();
+    if (llvm::isa<llvm::SelectInst>(operation)) {
+      operands[0] = asTest(std::move(operands[0]));
+      if (operands[0].isConstant()) {
+        return operands[operands[0].constant.isZero() ? 2 : 1];
+      }
+      if (same(operands[1], operands[2])) {
+        return operands[1];
+      }
+    } else if (const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(&operation)) {
+      if (operands[0].isConstant() && operands[1].isConstant()) {
+        return *linearOperation(operation, {&operands[0], &operands[1]}, unknowns_);
+      }
+      if (auto test = tested(*compare, operands)) {
+        const LinearForm zero = nameTest(std::move(test->first));
+        return test->second ? zero : zero.complement();
+      }
+    } else if (llvm::isa<llvm::ZExtInst>(operation)) {
+      return unknowns_.extend(operands[0], width);
+    } else if (auto form = arithmetic(operation, operands)) {
+      return std::move(*form);
+    }
+    const auto [made, inserted] = named_.try_emplace(
+        Key{operation.getOpcode(), detailOf(operation), width, operands}, 0);
+    if (inserted) {
+      made->second = unknowns_.opaque(width);
+      definitions_.try_emplace(made->second, Definition{&operation, std::move(operands)});
+    }
+    return LinearForm::unknown(made->second, width);
+  }
+
+  // The low bit of a wider value, as the test of that bit.
+  LinearForm asTest(LinearForm form) {
+    if (form.width() != 1 ||
+        std::all_of(form.terms.begin(), form.terms.end(), [&](const auto& term) {
+          return unknowns_.origin(term.first).width() == 1;
+        })) {
+      return form;
+    }
+    return nameTest(std::move(form)).complement();
+  }
+
+  // What an unknown computes in its own block, unlike a phi.
+  const Definition* definitionOf(unsigned id) const {
+    const auto found = definitions_.find(id);
+    return found != definitions_.end() &&
+                   (found->second.operation == nullptr ||
+                    !llvm::isa<llvm::PHINode>(found->second.operation))
+               ? &found->second
+               : nullptr;
+  }
+
+  // The unknown and all others that it is computed from.
+  const llvm::SparseBitVector<>& sources(unsigned id) {
+    if (const auto found = sources_.find(id); found != sources_.end()) {
+      return found->second;
+    }
+    llvm::SparseBitVector<> all;
+    all.set(id);
+    const LinearUnknowns::Origin source = unknowns_.origin(id);
+    if (source.isMade()) {
+      addSources(source.left, all);
+      if (source.isAnd()) {
+        addSources(source.right, all);
+      }
+    } else if (const Definition* const definition = definitionOf(id)) {
+      for (const LinearForm& operand : definition->operands) {
+        addSources(operand, all);
+      }
+    }
+    return sources_.try_emplace(id, std::move(all)).first->second;
+  }
+
+  void addSources(const LinearForm& form, llvm::SparseBitVector<>& all) {
+    for (const auto& [id, factor] : form.terms) {
+      all |= sources(id);
+    }
+  }
+
+  // `form` with unknowns replaced, also those that others are computed from.
+  Replacement rewrite(const LinearForm& form, Rewrite& by) {
+    LinearForm result = form;
+    Facts used = 0;
+    bool changed = false;
+    for (const auto& [id, coefficient] : form.terms) {
+      if (!sources(id).intersects(by.targets)) {
+        continue;
+      }
+      const LinearUnknowns::Origin source = unknowns_.origin(id);
+      if (source.isAnd() && !source.right.isConstant() && source.width() == form.width() &&
+          !coefficient[0]) {
+        // An XOR has one form, so -2 * (l & r) becomes (l ^ r) - l - r.
+        const auto left = rewrite(source.left, by);
+        const auto right = rewrite(source.right, by);
+        if (!same(left.first, source.left) || !same(right.first, source.right)) {
+          const llvm::APInt factor = -coefficient.ashr(1);
+          changed = true;
+          used |= left.second | right.second;
+          result.add(LinearForm::unknown(id, form.width()), -coefficient);
+          result.add(unknowns_.bitXor(left.first, right.first), factor);
+          result.add(left.first, -factor);
+          result.add(right.first, -factor);
+        }
+        continue;
+      }
+      const Replacement now = rewriteUnknown(id, source, by);
+      if (source.width() < form.width() ||
+          same(now.first, LinearForm::unknown(id, source.width()))) {
+        continue;
+      }
+      changed = true;
+      used |= now.second;
+      result.add(LinearForm::unknown(id, form.width()), -coefficient);
+      result.add(source.width() == form.width() ? now.first
+                                                : unknowns_.truncated(now.first, form.width()),
+                 coefficient);
+    }
+    if (!changed) {
+      return {form, 0};
+    }
+    return {asTest(finished(std::move(result))), used};
+  }
+
+  Replacement rewriteUnknown(unsigned id, const LinearUnknowns::Origin& source, Rewrite& by) {
+    if (const auto found = by.known.find(id); found != by.known.end()) {
+      return found->second;
+    }
+    constexpr unsigned max_depth = 64;
+    Replacement result{LinearForm::unknown(id, source.width()), 0};
+    ++proof_work_;
+    // Leaving an unknown as it is loses what is known about it, nothing else.
+    if (by.depth < max_depth) {
+      ++by.depth;
+      if (source.isMade()) {
+        const auto left = rewrite(source.left, by);
+        const auto right = source.isAnd() ? rewrite(source.right, by) : Replacement{};
+        if (!same(left.first, source.left) ||
+            (source.isAnd() && !same(right.first, source.right))) {
+          result = {source.extended != 0   ? unknowns_.extend(left.first, source.extended)
+                    : source.rotation != 0 ? unknowns_.rotate(left.first, source.rotation)
+                                           : unknowns_.bitAnd(left.first, right.first),
+                    left.second | right.second};
+        }
+      } else if (const Definition* const found = definitionOf(id)) {
+        const Definition definition = *found; // Naming others can move it.
+        std::vector<LinearForm> operands;
+        Facts used = 0;
+        bool changed = false;
+        for (const LinearForm& operand : definition.operands) {
+          auto now = rewrite(operand, by);
+          changed |= !same(now.first, operand);
+          used |= now.second;
+          operands.push_back(std::move(now.first));
+        }
+        if (changed && definition.operation == nullptr) {
+          const LinearForm test = nameTest(std::move(operands[0]));
+          result = {definition.zero ? test : test.complement(), used};
+        } else if (changed) {
+          result = {nameOperation(*definition.operation, std::move(operands)), used};
+        }
+      }
+      --by.depth;
+    }
+    by.known.try_emplace(id, result);
+    return result;
+  }
+
+  static std::optional<unsigned> soleUnknown(const LinearForm& form) {
+    return form.width() == 1 && form.terms.size() == 1 ? std::optional(form.terms[0].first)
+                                                       : std::nullopt;
+  }
+
+  // What a fact about one unknown says about it and the number it tests.
+  Rewrite consequences(unsigned id, const Fact& fact) {
+    Rewrite by;
+    by.replace(id, LinearForm::known(llvm::APInt(1, fact.holds ? 1 : 0)), fact.basis);
+    const Definition* const definition = definitionOf(id);
+    if (definition == nullptr || definition->operation != nullptr) {
+      return by;
+    }
+    const LinearForm& tested = definition->operands[0];
+    if (tested.terms.size() != 1 || tested.exact != tested.width()) {
+      return by;
+    }
+    const auto& [number, factor] = tested.terms[0];
+    if (unknowns_.origin(number).width() != tested.width()) {
+      return by;
+    }
+    if (fact.holds == definition->zero) {
+      if (factor.isOne() || factor.isAllOnes()) {
+        by.replace(number, LinearForm::known(factor.isOne() ? -tested.constant : tested.constant),
+                   fact.basis);
+      }
+    } else if (const auto bit =
+                   unknowns_.onlyValue(LinearForm::unknown(number, tested.width()));
+               bit && tested.constant.isZero()) {
+      by.replace(number, LinearForm::known(*bit), fact.basis);
+    }
+    return by;
+  }
+
+  // Applies the facts to each other and to the forms.
+  void settle(Question& question) {
+    question.left = asTest(std::move(question.left));
+    question.right = asTest(std::move(question.right));
+    for (Fact& fact : question.facts) {
+      fact.form = asTest(std::move(fact.form));
+    }
+    constexpr unsigned max_rounds = 6;
+    bool changed = true;
+    for (unsigned round = 0; changed && round < max_rounds; ++round) {
+      changed = false;
+      for (std::size_t index = 0; index < question.facts.size(); ++index) {
+        Fact& fact = question.facts[index];
+        if (fact.form.isConstant()) {
+          if (fact.form.constant.isZero() == fact.holds) {
+            question.settled = fact.basis;
+            question.vacuous = true;
+            return;
+          }
+          question.facts.erase(question.facts.begin() + static_cast<std::ptrdiff_t>(index--));
+          continue;
+        }
+        const auto id = soleUnknown(fact.form);
+        if (!id) {
+          continue;
+        }
+        if (!fact.form.constant.isZero()) {
+          fact.form = LinearForm::unknown(*id, 1);
+          fact.holds = !fact.holds;
+        }
+        Rewrite by = consequences(*id, fact);
+        const auto apply = [&](LinearForm& form, Facts& basis) {
+          auto now = rewrite(form, by);
+          if (!same(now.first, form)) {
+            form = std::move(now.first);
+            basis |= now.second;
+            changed = true;
+          }
+        };
+        for (Fact& other : question.facts) {
+          if (&other != &fact) {
+            apply(other.form, other.basis);
+          }
+        }
+        apply(question.left, question.basis);
+        apply(question.right, question.basis);
+      }
+    }
+    // A number with one possible bit is known once a fact tests that bit.
+    for (LinearForm* const side : {&question.left, &question.right}) {
+      const auto bit = side->width() != 1 && !side->isConstant() ? unknowns_.onlyValue(*side)
+                                                                 : std::nullopt;
+      if (!bit) {
+        continue;
+      }
+      const LinearForm test = nameTest(*side);
+      for (const Fact& fact : question.facts) {
+        if (soleUnknown(test) && soleUnknown(test) == soleUnknown(fact.form)) {
+          const bool outcome = fact.holds != !fact.form.constant.isZero();
+          const bool zero = outcome != !test.constant.isZero();
+          *side = LinearForm::known(zero ? llvm::APInt(side->width(), 0) : *bit);
+          question.basis |= fact.basis;
+          break;
+        }
+      }
+    }
+    if (unknowns_.agree(question.left, question.right)) {
+      question.settled = question.basis;
+    } else if (question.left.isConstant() && question.right.isConstant()) {
+      // Only contradictory facts can help now, for any two constants.
+      question.left = LinearForm::known(llvm::APInt(1, 0));
+      question.right = LinearForm::known(llvm::APInt(1, 1));
+      question.basis = 0;
+    }
+  }
+
+  // An i1 that decides a select among `unknowns`, but not one that an earlier
+  // block has made: its operands can still turn out equal above.
+  std::optional<unsigned> openSelect(const llvm::SparseBitVector<>& unknowns,
+                                     const llvm::BasicBlock& block) {
+    std::optional<unsigned> latest;
+    for (const unsigned id : unknowns) {
+      const Definition* const definition = definitionOf(id);
+      if (definition == nullptr || definition->operation == nullptr ||
+          !llvm::isa<llvm::SelectInst>(definition->operation)) {
+        continue;
+      }
+      const llvm::BasicBlock* const made = definition->operation->getParent();
+      if (unknowns_.origin(id).value != nullptr && dominators_.properlyDominates(made, &block)) {
+        continue;
+      }
+      for (const auto& [part, factor] : definition->operands[0].terms) {
+        if (unknowns_.origin(part).width() == 1 && (!latest || part > *latest)) {
+          latest = part;
+        }
+      }
+    }
+    return latest;
+  }
+
+  // An i1 that decides whether the forms are equal, when each has one bit.
+  std::optional<unsigned> openBit(const Question& question) {
+    const auto simple = [&](const LinearForm& form) {
+      return form.isConstant() || form.width() == 1 || unknowns_.onlyValue(form);
+    };
+    if (!simple(question.left) || !simple(question.right)) {
+      return std::nullopt;
+    }
+    for (const LinearForm* const side : {&question.left, &question.right}) {
+      const LinearForm test = side->width() == 1 ? *side : nameTest(*side);
+      for (const auto& [id, factor] : test.terms) {
+        if (unknowns_.origin(id).width() == 1) {
+          return id;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  // The i1 whose outcomes to look at separately, if any.
+  std::optional<unsigned> openChoice(const Question& question,
+                                     const llvm::SparseBitVector<>& relevant,
+                                     const llvm::BasicBlock& block) {
+    llvm::SparseBitVector<> compared;
+    addSources(question.left, compared);
+    addSources(question.right, compared);
+    if (const auto choice = openSelect(compared, block)) {
+      return choice;
+    }
+    if (const auto choice = openBit(question)) {
+      return choice;
+    }
+    if (const auto choice = openSelect(relevant, block)) {
+      return choice;
+    }
+    // The parts of a compound fact say more than its outcome.
+    for (const Fact& fact : question.facts) {
+      if (soleUnknown(fact.form)) {
+        continue;
+      }
+      for (const auto& [id, factor] : fact.form.terms) {
+        if (unknowns_.origin(id).width() == 1) {
+          return id;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  // The unknowns that stand for phis of a block.
+  const llvm::SparseBitVector<>& phisOf(const llvm::BasicBlock& block) {
+    const auto [found, inserted] = phis_.try_emplace(&block);
+    if (inserted) {
+      for (const llvm::PHINode& phi : block.phis()) {
+        if (phi.getType()->isIntegerTy()) {
+          const unsigned id = unknowns_.of(&phi).terms[0].first;
+          if (definitions_.contains(id)) {
+            found->second.set(id);
+          }
+        }
+      }
+    }
+    return found->second;
+  }
+
+  // Replaces the phis of a block by what they receive from its predecessor with
+  // this index.
+  Rewrite& crossing(const llvm::BasicBlock& block, unsigned index) {
+    const auto [found, inserted] = crossings_.try_emplace(std::pair{&block, index});
+    if (inserted) {
+      for (const unsigned id : phisOf(block)) {
+        found->second.replace(id, definitions_.at(id).operands[index], 0);
+      }
+    }
+    return found->second;
+  }
+
+  // An answer already found for this question with the same or fewer facts.
+  static std::optional<Answer> recall(const std::vector<Lemma>& lemmas, const Question& question,
+                                      bool vacuous) {
+    for (const Lemma& lemma : lemmas) {
+      Facts needed = vacuous ? 0 : question.basis;
+      if (std::all_of(lemma.begin(), lemma.end(), [&](const auto& wanted) {
+            const auto fact = std::find_if(
+                question.facts.begin(), question.facts.end(), [&](const Fact& candidate) {
+                  return candidate.holds == wanted.second && same(candidate.form, wanted.first);
+                });
+            needed |= fact != question.facts.end() ? fact->basis : 0;
+            return fact != question.facts.end();
+          })) {
+        return Answer{needed, vacuous};
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Looks for a proof backwards from `block`: for each outcome of an i1 that
+  // matters, then for each way into the block. nullopt when none is found.
+  std::optional<Answer> answer(const Question& question, const llvm::BasicBlock& block) {
+    constexpr unsigned max_work = 20'000;
+    constexpr unsigned max_depth = 400;
+    constexpr std::size_t max_facts = 60;
+    constexpr std::size_t max_fact_terms = 12;
+    if (question.settled) {
+      return Answer{*question.settled, question.vacuous};
+    }
+    if (++proof_work_ > std::min(max_work, proof_budget_) || proof_depth_ == max_depth ||
+        question.facts.size() > max_facts) {
+      return std::nullopt;
+    }
+    const std::tuple key{&block, question.left, question.right};
+    if (const auto known = recall(conflicts_[&block], question, true)) {
+      return known;
+    }
+    if (const auto known = recall(lemmas_[key], question, false)) {
+      return known;
+    }
+    Facts needed = 0;
+    bool vacuous = true;
+    const auto ask = [&](Question next, const llvm::BasicBlock& where) {
+      settle(next);
+      ++proof_depth_;
+      const auto part = answer(next, where);
+      --proof_depth_;
+      if (part) {
+        needed |= part->needed;
+        vacuous &= part->vacuous;
+      }
+      return part.has_value();
+    };
+    Question same_question = question;
+    same_question.basis = 0;
+    for (std::size_t index = 0; index < question.facts.size(); ++index) {
+      same_question.facts[index].basis = Facts{1} << index;
+    }
+    llvm::SparseBitVector<> relevant;
+    addSources(question.left, relevant);
+    addSources(question.right, relevant);
+    for (const Fact& fact : question.facts) {
+      addSources(fact.form, relevant);
+    }
+    if (const auto choice = openChoice(question, relevant, block)) {
+      for (const bool holds : {false, true}) {
+        Question next = same_question;
+        next.facts.push_back({LinearForm::unknown(*choice, 1), holds, 0});
+        if (!ask(std::move(next), block)) {
+          return std::nullopt;
+        }
+      }
+    } else if (const auto* const above = dominators_.getNode(&block)->getIDom();
+               above == nullptr) {
+      return std::nullopt;
+    } else if (!every_edge_ && block.getSinglePredecessor() == nullptr &&
+               !relevant.intersects(phisOf(block))) {
+      // Nothing depends on the way taken from there.
+      if (!ask(std::move(same_question), *above->getBlock())) {
+        return std::nullopt;
+      }
+    } else {
+      unsigned index = 0;
+      llvm::SmallPtrSet<const llvm::BasicBlock*, 8> visited;
+      for (const llvm::BasicBlock* source : llvm::predecessors(&block)) {
+        Rewrite& by = crossing(block, index++);
+        const auto number = numbers_.find(source);
+        if (number == numbers_.end() || !visited.insert(source).second) {
+          continue; // Unreachable, or another edge from the same block.
+        }
+        if (number->second >= numbers_.lookup(&block)) {
+          return std::nullopt; // A loop.
+        }
+        Question next{rewrite(question.left, by).first, rewrite(question.right, by).first, {}};
+        const auto add = [&](LinearForm form, bool holds, Facts basis) {
+          if (next.facts.size() < max_facts && form.terms.size() <= max_fact_terms) {
+            next.facts.push_back({std::move(form), holds, basis});
+          }
+        };
+        for (const Fact& fact : same_question.facts) {
+          add(rewrite(fact.form, by).first, fact.holds, fact.basis);
+        }
+        // A condition known to be constant can show that the edge is dead.
+        if (const auto* const branch = llvm::dyn_cast<llvm::BranchInst>(source->getTerminator());
+            branch != nullptr && branch->isConditional() &&
+            branch->getSuccessor(0) != branch->getSuccessor(1)) {
+          add(formOf(branch->getCondition()), branch->getSuccessor(0) == &block, 0);
+        }
+        if (!ask(std::move(next), *source)) {
+          return std::nullopt;
+        }
+      }
+    }
+    Lemma lemma;
+    Facts basis = vacuous ? 0 : question.basis;
+    for (std::size_t index = 0; index < question.facts.size(); ++index) {
+      if ((needed >> index & 1) != 0) {
+        lemma.emplace_back(question.facts[index].form, question.facts[index].holds);
+        basis |= question.facts[index].basis;
+      }
+    }
+    (vacuous ? conflicts_[&block] : lemmas_[key]).push_back(std::move(lemma));
+    return Answer{basis, vacuous};
+  }
+
+  // Whether two forms are equal whenever execution gets to `block`.
+  bool provesEqual(const LinearForm& left, const LinearForm& right,
+                   const llvm::BasicBlock& block) {
+    bool proven = false;
+    // The conditions passed on the way seldom matter, and cost much more.
+    for (const bool every_edge : {false, true}) {
+      every_edge_ = every_edge;
+      proof_work_ = 0;
+      Question question{left, right, {}};
+      settle(question);
+      proven = answer(question, block).has_value();
+      proof_budget_ -= std::min(proof_budget_, proof_work_);
+      lemmas_.clear();
+      conflicts_.clear();
+      if (proven) {
+        break;
+      }
+    }
+    // The block's later phis have no definition yet.
+    phis_.erase(&block);
+    crossings_.erase(crossings_.lower_bound({&block, 0}),
+                     crossings_.upper_bound({&block, std::numeric_limits<unsigned>::max()}));
+    return proven;
+  }
+
+  // The form of the constant or earlier value that `value` always equals.
+  std::optional<LinearForm> formOfEqual(const llvm::Instruction& value, const LinearForm& form) {
+    const auto candidate = samples_->candidate(value, [&](const llvm::Instruction& other) {
+      return forms_.contains(&other) && available(&other, value);
+    });
+    if (!candidate) {
+      return std::nullopt;
+    }
+    const llvm::Value& other =
+        candidate->value != nullptr
+            ? *candidate->value
+            : *llvm::ConstantInt::get(value.getType(), candidate->constant);
+    LinearForm goal = formOf(&other);
+    if (goal.exact != goal.width() || form.exact != form.width()) {
+      return std::nullopt;
+    }
+    if (candidate->inverted) {
+      goal = goal.complement();
+    }
+    if (goal.width() != form.width()) {
+      goal = goal.width() < form.width() ? unknowns_.extend(goal, form.width())
+                                         : unknowns_.truncated(goal, form.width());
+    }
+    if (same(form, goal) || agreeBitwise(value, other, candidate->inverted) ||
+        provesEqual(form, goal, *value.getParent())) {
+      return goal;
+    }
+    return std::nullopt;
+  }
+
+  // The form of `value` where the assumption applies.
+  LinearForm formUnder(const llvm::Value* value, Assumption& assumption, unsigned depth) {
+    const LinearForm plain = formOf(value);
+    if (plain.isConstant()) {
+      return plain;
+    }
+    if (plain.width() == 1) {
+      if (const auto known = decided(plain, assumption.conditions)) {
+        return LinearForm::known(llvm::APInt(1, *known ? 1 : 0));
+      }
+    }
+    if (const auto* const frozen = llvm::dyn_cast<llvm::FreezeInst>(value);
+        frozen != nullptr && forms_.contains(value) && !poison_.contains(frozen->getOperand(0))) {
+      return formUnder(frozen->getOperand(0), assumption, depth);
+    }
+    const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value);
+    const auto joined = arms_.find(value);
+    if (instruction == nullptr || !forms_.contains(value) ||
+        (joined == arms_.end() && !isPure(*instruction))) {
+      return plain;
+    }
+    if (depth >= kMaxDepth) {
+      return plain;
+    }
+    if (const auto found = assumption.known.find(value); found != assumption.known.end()) {
+      return found->second;
+    }
+    if (assumption.budget == 0) {
+      return plain;
+    }
+    --assumption.budget;
+    if (joined != arms_.end()) {
+      // Edges that contradict the conditions were not taken.
+      std::optional<LinearForm> form;
+      bool agree = true;
+      for (const Arm& arm : joined->second) {
+        if (std::any_of(arm.conditions.begin(), arm.conditions.end(), [&](const auto& condition) {
+              const auto known = decided(condition.form, assumption.conditions);
+              return known && *known != condition.holds;
+            })) {
+          continue;
+        }
+        LinearForm next = formUnder(arm.value, assumption, depth + 1);
+        agree = !form || same(*form, next);
+        form = std::move(next);
+        if (!agree) {
+          break;
+        }
+      }
+      if (!form || !agree) {
+        form = plain;
+      }
+      assumption.known.try_emplace(value, *form);
+      return *form;
+    }
+    const llvm::iterator_range<const llvm::Use*> uses =
+        llvm::isa<llvm::CallBase>(instruction)
+            ? llvm::cast<llvm::CallBase>(instruction)->args()
+            : instruction->operands();
+    std::vector<LinearForm> operands;
+    bool changed = false;
+    for (const llvm::Use& use : uses) {
+      operands.push_back(formUnder(use.get(), assumption, depth + 1));
+      changed |= !same(operands.back(), formOf(use.get()));
+    }
+    LinearForm form = plain;
+    if (changed && llvm::isa<llvm::SelectInst>(instruction)) {
+      if (operands[0].isConstant()) {
+        form = operands[operands[0].constant.isZero() ? 2 : 1];
+      }
+    } else if (changed) {
+      form = specialized(*instruction, operands, plain);
+      if (form.width() == 1 && !form.isConstant()) {
+        if (const auto known = decided(form, assumption.conditions)) {
+          form = LinearForm::known(llvm::APInt(1, *known ? 1 : 0));
+        }
+      }
+    }
+    assumption.known.try_emplace(value, form);
+    return form;
+  }
+
+  // Like operation(), but never names an unknown after `instruction`, whose
+  // operands differ from these.
+  LinearForm specialized(const llvm::Instruction& instruction,
+                         const std::vector<LinearForm>& operands, const LinearForm& plain) {
+    if (const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(&instruction);
+        compare != nullptr && tested(*compare, operands)) {
+      return equality(*compare, operands, false).value_or(plain);
+    }
+    if (llvm::isa<llvm::ZExtInst>(instruction)) {
+      return unknowns_.extend(operands[0], plain.width());
+    }
+    return arithmetic(instruction, operands).value_or(plain);
+  }
+
+  LinearForm finished(LinearForm form) {
+    form = unknowns_.canonical(unknowns_.unwrapped(std::move(form)));
+    unknowns_.recognizeXor(form);
+    return form;
+  }
+
+  // Arithmetic in a wider type than its inputs still has known low bits, which
+  // a later truncation or mask can use. Stores them, and returns the form when
+  // it describes the whole value.
+  std::optional<LinearForm> lowForm(const llvm::Instruction& instruction) {
+    using llvm::Instruction;
+    const bool bitwise = instruction.isBitwiseLogicOp();
+    if (llvm::isa<llvm::CallBase, llvm::ICmpInst>(instruction)) {
+      return std::nullopt;
+    }
+    std::vector<LinearForm> operands;
+    unsigned exact = std::numeric_limits<unsigned>::max();
+    for (const llvm::Use& use : instruction.operands()) {
+      const auto low = low_.find(use.get());
+      operands.push_back(low != low_.end() ? low->second : formHere(use.get()));
+      exact = std::min(exact, operands.back().exact);
+    }
+    const unsigned width = instruction.getType()->getIntegerBitWidth();
+    const bool narrow = std::any_of(operands.begin(), operands.end(), [](const auto& operand) {
+      return operand.exact != operand.width();
+    });
+    if (!narrow && !llvm::isa<llvm::ZExtInst, llvm::SExtInst>(instruction)) {
+      return std::nullopt;
+    }
+    std::optional<LinearForm> form;
+    if (bitwise) {
+      std::vector<LinearForm> low;
+      for (const LinearForm& operand : operands) {
+        low.push_back(operand.resized(exact, false));
+      }
+      if (instruction.getOpcode() == Instruction::Xor) {
+        form = unknowns_.bitXor(low[0], low[1]);
+      } else {
+        const LinearForm both = unknowns_.bitAnd(low[0], low[1]);
+        if (instruction.getOpcode() == Instruction::And) {
+          // A mask within the known bits decides the rest too.
+          if (std::any_of(operands.begin(), operands.end(), [&](const LinearForm& operand) {
+                return operand.isConstant() && operand.constant.getActiveBits() <= exact;
+              })) {
+            return unknowns_.extend(both, width);
+          }
+          form = both;
+        } else {
+          form = low[0];
+          form->add(low[1], llvm::APInt(exact, 1));
+          form->add(both, llvm::APInt::getAllOnes(exact));
+        }
+      }
+      form = form->isConstant() ? LinearForm{form->constant.zext(width), {}, exact}
+                                : form->resized(width, false);
+    } else {
+      std::vector<const LinearForm*> pointers;
+      for (const LinearForm& operand : operands) {
+        pointers.push_back(&operand);
+      }
+      form = linearOperation(instruction, pointers, unknowns_);
+    }
+    if (!form || form->terms.size() > kMaxTerms) {
+      return std::nullopt;
+    }
+    if (form->exact == width) {
+      return finished(std::move(*form));
+    }
+    low_.try_emplace(&instruction, std::move(*form));
+    return std::nullopt;
+  }
+
+  LinearForm join(const llvm::PHINode& phi) {
+    const llvm::BasicBlock* const block = phi.getParent();
+    std::vector<LinearForm> plain;
+    std::vector<LinearForm> arms;
+    std::vector<Arm> choices;
+    for (const llvm::BasicBlock* source : llvm::predecessors(block)) {
+      const llvm::Value* const value = phi.getIncomingValueForBlock(source);
+      // Undefined, or from a loop's next iteration. A constant from there still
+      // comes with conditions of that iteration.
+      const auto number = numbers_.find(source);
+      if (number == numbers_.end() || number->second >= numbers_.lookup(block) ||
+          (!llvm::isa<llvm::ConstantInt, llvm::Argument>(value) && !forms_.contains(value))) {
+        return unknowns_.of(&phi);
+      }
+      plain.push_back(formOf(value));
+      Assumption assumption;
+      addEdge(*source, *block, assumption.conditions);
+      for (Condition& condition : conditionsAt(*source)) {
+        assumption.conditions.push_back(std::move(condition));
+      }
+      arms.push_back(assumption.conditions.empty() ? plain.back()
+                                                   : formUnder(value, assumption, 0));
+      choices.push_back({value, std::move(assumption.conditions)});
+    }
+    // Even when all agree, their common form can depend on earlier choices.
+    arms_.try_emplace(&phi, std::move(choices));
+    if (std::all_of(arms.begin(), arms.end(),
+                    [&](const LinearForm& arm) { return same(arm, arms.front()); })) {
+      return arms.front();
+    }
+    return shared(&phi, llvm::Instruction::PHI, reinterpret_cast<std::uintptr_t>(block),
+                  std::move(plain));
+  }
+
+  LinearForm compute(const llvm::Instruction& instruction) {
+    if (const auto* const phi = llvm::dyn_cast<llvm::PHINode>(&instruction)) {
+      return join(*phi);
+    }
+    if (llvm::isa<llvm::FreezeInst>(instruction) &&
+        !poison_.contains(instruction.getOperand(0))) {
+      return formHere(instruction.getOperand(0));
+    }
+    if (!isPure(instruction)) {
+      return unknowns_.of(&instruction);
+    }
+    if (const auto* const select = llvm::dyn_cast<llvm::SelectInst>(&instruction)) {
+      return choose(*select, formHere(select->getCondition()), select->getTrueValue(),
+                    select->getFalseValue());
+    }
+    if (const auto* const sum = llvm::dyn_cast<llvm::BinaryOperator>(instruction.getOperand(0));
+        instruction.getOpcode() == llvm::Instruction::Sub && sum != nullptr &&
+        sum->getOpcode() == llvm::Instruction::Add) {
+      // Often a ^ b written as (a + b) - 2 * (a & b). Computing the XOR makes
+      // its form known, even when like terms combine in it.
+      static_cast<void>(
+          unknowns_.bitXor(formHere(sum->getOperand(0)), formHere(sum->getOperand(1))));
+    }
+    if (instruction.getOpcode() == llvm::Instruction::Xor) {
+      const auto* const bits = llvm::dyn_cast<llvm::ConstantInt>(instruction.getOperand(1));
+      const llvm::DataLayout& layout = function_.getParent()->getDataLayout();
+      if (const LinearForm form = formHere(instruction.getOperand(0));
+          bits != nullptr && form.exact == form.width() &&
+          (~llvm::computeKnownBits(instruction.getOperand(0), layout).Zero)
+              .isSubsetOf(bits->getValue())) {
+        return finished(LinearUnknowns::flipped(form, bits->getValue()));
+      }
+    }
+    if (auto form = lowForm(instruction)) {
+      return std::move(*form);
+    }
+    if (llvm::isa<llvm::ZExtInst>(instruction)) {
+      return unknowns_.extend(formHere(instruction.getOperand(0)),
+                              instruction.getType()->getIntegerBitWidth());
+    }
+    std::vector<LinearForm> operands;
+    if (const auto* const call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+      for (const llvm::Use& argument : call->args()) {
+        operands.push_back(formHere(argument.get()));
+      }
+    } else {
+      for (const llvm::Use& operand : instruction.operands()) {
+        operands.push_back(formHere(operand.get()));
+      }
+    }
+    return operation(instruction, std::move(operands));
+  }
+
+  bool available(const llvm::Value* value, const llvm::Instruction& at) const {
+    if (poison_.contains(value)) {
+      return false;
+    }
+    const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value);
+    return instruction == nullptr || dominators_.dominates(instruction, &at);
+  }
+
+  llvm::Value* earlier(const LinearForm& form, const llvm::Instruction& at) const {
+    const auto found = leaders_.find({form.width(), form});
+    if (found == leaders_.end()) {
+      return nullptr;
+    }
+    const auto leader =
+        std::find_if(found->second.begin(), found->second.end(),
+                     [&](llvm::Value* value) { return available(value, at); });
+    return leader != found->second.end() ? *leader : nullptr;
+  }
+
+  // An existing value that differs from `form` by a constant, and that constant.
+  std::optional<std::pair<llvm::Value*, llvm::APInt>> nearby(const LinearForm& form,
+                                                             const llvm::Instruction& at) const {
+    LinearForm rest = form;
+    rest.constant.clearAllBits();
+    const auto found = offsets_.find({form.width(), rest});
+    if (found == offsets_.end()) {
+      return std::nullopt;
+    }
+    for (llvm::Value* value : found->second) {
+      if (available(value, at)) {
+        return std::pair{value, form.constant - forms_.find(value)->second.constant};
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Operations needed to compute `form` before `at` from values that exist
+  // there, which are added to `kept`; nullopt when that is impossible.
+  std::optional<unsigned> cost(const LinearForm& form, const llvm::Instruction& at,
+                               llvm::SmallPtrSetImpl<const llvm::Value*>& kept, unsigned depth) {
+    constexpr unsigned max_depth = 8;
+    if (form.isConstant()) {
+      return 0;
+    }
+    if (const llvm::Value* const value = earlier(form, at)) {
+      kept.insert(value);
+      return 0;
+    }
+    if (const auto value = nearby(form, at)) {
+      kept.insert(value->first);
+      return 1;
+    }
+    if (depth == max_depth) {
+      return std::nullopt;
+    }
+    unsigned total = 0;
+    const auto add = [&](const std::optional<unsigned>& part) {
+      total += part.value_or(0);
+      return part.has_value();
+    };
+    if (const auto parts = unknowns_.xorParts(form);
+        parts.terms.size() + (parts.constant.isZero() ? 0 : 1) > 1) {
+      if (!parts.constant.isZero()) {
+        if (const llvm::Value* const value =
+                earlier(unknowns_.bitXor(form, LinearForm::known(parts.constant)), at)) {
+          kept.insert(value);
+          return 1;
+        }
+      }
+      for (const LinearForm& term : parts.terms) {
+        if (!add(cost(term, at, kept, depth + 1))) {
+          return std::nullopt;
+        }
+      }
+      return total + static_cast<unsigned>(parts.terms.size()) -
+             (parts.constant.isZero() ? 1 : 0);
+    }
+    bool positive = !form.constant.isZero();
+    for (const auto& [id, coefficient] : form.terms) {
+      if (!add(unknownCost(id, form.width(), at, kept, depth))) {
+        return std::nullopt;
+      }
+      total += coefficient.isOne() || coefficient.isAllOnes() ? 0 : 1;
+      positive |= !coefficient.isAllOnes();
+    }
+    return total + static_cast<unsigned>(form.terms.size()) - 1 +
+           (form.constant.isZero() ? 0 : 1) + (positive ? 0 : 1);
+  }
+
+  std::optional<unsigned> unknownCost(unsigned id, unsigned width, const llvm::Instruction& at,
+                                      llvm::SmallPtrSetImpl<const llvm::Value*>& kept,
+                                      unsigned depth) {
+    const LinearUnknowns::Origin source = unknowns_.origin(id);
+    if (source.value != nullptr) {
+      if (!available(source.value, at)) {
+        return std::nullopt;
+      }
+      kept.insert(source.value);
+      return source.value->getType()->getIntegerBitWidth() == width ? 0 : 1;
+    }
+    if (!source.isMade()) {
+      return std::nullopt; // Nothing computes it.
+    }
+    const unsigned narrow = source.width() == width ? 0 : 1;
+    if (const llvm::Value* const value =
+            earlier(LinearForm::unknown(id, source.width()), at)) {
+      kept.insert(value);
+      return narrow;
+    }
+    const auto left = cost(source.left, at, kept, depth + 1);
+    const auto right =
+        source.isAnd() ? cost(source.right, at, kept, depth + 1) : std::optional<unsigned>(0);
+    return left && right ? std::optional<unsigned>(*left + *right + 1 + narrow) : std::nullopt;
+  }
+
+  // Emits what cost() counted.
+  llvm::Value* build(const LinearForm& form, llvm::Instruction& at, llvm::IRBuilder<>& builder) {
+    if (form.isConstant()) {
+      return builder.getInt(form.constant);
+    }
+    if (llvm::Value* const value = earlier(form, at)) {
+      return value;
+    }
+    if (const auto value = nearby(form, at)) {
+      return remember(form, builder.CreateAdd(value->first, builder.getInt(value->second)));
+    }
+    llvm::Value* result = nullptr;
+    const auto parts = unknowns_.xorParts(form);
+    if (parts.terms.size() + (parts.constant.isZero() ? 0 : 1) > 1) {
+      if (!parts.constant.isZero()) {
+        if (llvm::Value* const value =
+                earlier(unknowns_.bitXor(form, LinearForm::known(parts.constant)), at)) {
+          return remember(form, builder.CreateXor(value, builder.getInt(parts.constant)));
+        }
+      }
+      for (const LinearForm& term : parts.terms) {
+        llvm::Value* const value = build(term, at, builder);
+        result = result != nullptr ? builder.CreateXor(result, value) : value;
+      }
+      if (!parts.constant.isZero()) {
+        result = builder.CreateXor(result, builder.getInt(parts.constant));
+      }
+    } else {
+      for (const bool negative : {false, true}) {
+        for (const auto& [id, coefficient] : form.terms) {
+          if (coefficient.isAllOnes() != negative) {
+            continue;
+          }
+          if (negative && result == nullptr) {
+            result = builder.getInt(form.constant);
+          }
+          llvm::Value* value = buildUnknown(id, form.width(), at, builder);
+          if (!coefficient.isOne() && !negative) {
+            value = builder.CreateMul(value, builder.getInt(coefficient));
+          }
+          result = negative            ? builder.CreateSub(result, value)
+                   : result != nullptr ? builder.CreateAdd(result, value)
+                                       : value;
+        }
+      }
+      const bool started_from_constant =
+          std::all_of(form.terms.begin(), form.terms.end(),
+                      [](const auto& term) { return term.second.isAllOnes(); });
+      if (!form.constant.isZero() && !started_from_constant) {
+        result = builder.CreateAdd(result, builder.getInt(form.constant));
+      }
+    }
+    return remember(form, result);
+  }
+
+  llvm::Value* buildUnknown(unsigned id, unsigned width, llvm::Instruction& at,
+                            llvm::IRBuilder<>& builder) {
+    const LinearUnknowns::Origin source = unknowns_.origin(id);
+    llvm::Value* value = const_cast<llvm::Value*>(source.value);
+    if (value == nullptr) {
+      const LinearForm whole = LinearForm::unknown(id, source.width());
+      value = earlier(whole, at);
+      if (value == nullptr) {
+        llvm::Value* const left = build(source.left, at, builder);
+        value = source.extended != 0
+                    ? builder.CreateZExt(left, builder.getIntNTy(source.extended))
+                : source.rotation != 0
+                    ? builder.CreateIntrinsic(
+                          llvm::Intrinsic::fshl, {left->getType()},
+                          {left, left, llvm::ConstantInt::get(left->getType(), source.rotation)})
+                    : builder.CreateAnd(left, build(source.right, at, builder));
+        remember(whole, value);
+      }
+    }
+    return value->getType()->getIntegerBitWidth() == width
+               ? value
+               : builder.CreateTrunc(value, builder.getIntNTy(width));
+  }
+
+  llvm::Value* remember(const LinearForm& form, llvm::Value* value) {
+    if (!llvm::isa<llvm::Constant>(value) && !poison_.contains(value)) {
+      constexpr std::size_t max_leaders = 8;
+      forms_.try_emplace(value, form);
+      LinearForm rest = form;
+      rest.constant.clearAllBits();
+      for (auto* const values : {&leaders_[{form.width(), form}],
+                                 &offsets_[{form.width(), std::move(rest)}]}) {
+        if (values->size() < max_leaders) {
+          values->push_back(value);
+        }
+      }
+    }
+    return value;
+  }
+
+  // Operations that disappear with `value`.
+  static unsigned removable(const llvm::Instruction& value,
+                            const llvm::SmallPtrSetImpl<const llvm::Value*>& kept,
+                            unsigned depth) {
+    unsigned total = 1;
+    for (const llvm::Use& use : value.operands()) {
+      const auto* const operand = llvm::dyn_cast<llvm::Instruction>(use.get());
+      if (operand != nullptr && operand->hasOneUse() && isPure(*operand) &&
+          !kept.contains(operand) && depth < kMaxDepth) {
+        total += removable(*operand, kept, depth + 1);
+      }
+    }
+    return total;
+  }
+
+  bool visit(llvm::Instruction& instruction) {
+    LinearForm form = compute(instruction);
+    forms_.try_emplace(&instruction, form);
+    if (instruction.use_empty()) {
+      return false;
+    }
+    if (!form.isConstant() && (isPure(instruction) || arms_.contains(&instruction))) {
+      if (auto equal = formOfEqual(instruction, form)) {
+        form = std::move(*equal);
+        forms_[&instruction] = form;
+      }
+    }
+    llvm::Value* replacement = nullptr;
+    if (form.isConstant()) {
+      replacement = llvm::ConstantInt::get(instruction.getType(), form.constant);
+    } else if (llvm::Value* const value = earlier(form, instruction)) {
+      replacement = value;
+    } else if (isPure(instruction) || llvm::isa<llvm::PHINode>(instruction)) {
+      llvm::SmallPtrSet<const llvm::Value*, 8> kept;
+      const auto needed = cost(form, instruction, kept, 0);
+      const unsigned saved = needed ? removable(instruction, kept, 0) : 0;
+      // Casting the original value instead of one computed from it costs the
+      // same, but frees the computation once all its users do so.
+      const bool shortcut = needed && *needed == 1 && saved == 1 && kept.size() == 1 &&
+                            llvm::isa<llvm::TruncInst>(instruction) &&
+                            !kept.contains(instruction.getOperand(0));
+      if (needed && (*needed < saved || shortcut)) {
+        llvm::IRBuilder<> builder(
+            llvm::isa<llvm::PHINode>(instruction)
+                ? &*instruction.getParent()->getFirstInsertionPt()
+                : &instruction);
+        builder.CollectMetadataToCopy(&instruction,
+                                      {instruction.getContext().getMDKindID("mergen.guest")});
+        replacement = build(form, instruction, builder);
+      }
+    }
+    if (replacement == nullptr || replacement == &instruction) {
+      remember(form, &instruction);
+      return false;
+    }
+    instruction.replaceAllUsesWith(replacement);
+    return true;
+  }
+
+  llvm::Function& function_;
+  llvm::DominatorTree dominators_;
+  LinearUnknowns unknowns_;
+  Forms forms_;
+  llvm::SmallPtrSet<const llvm::Value*, 32> poison_;
+  Assumption here_; // For the block being visited.
+  Forms low_; // Only for values wider than what is known about them.
+  std::unordered_map<const llvm::Value*, std::vector<Arm>> arms_;
+  llvm::DenseMap<const llvm::BasicBlock*, unsigned> numbers_; // In reverse post-order.
+  using Leaders = std::map<std::pair<unsigned, LinearForm>, llvm::SmallVector<llvm::Value*, 2>>;
+  Leaders leaders_;
+  Leaders offsets_; // By form without its constant.
+  std::map<Key, const llvm::Value*> operations_;
+  std::map<LinearForm, std::pair<const llvm::Instruction*, bool>> equalities_;
+  std::optional<SampledValues> samples_;
+  // Unknowns that only occur in proofs.
+  std::map<LinearForm, unsigned> tests_;
+  std::map<Key, unsigned> named_;
+  // By unknown. References stay valid while others are added.
+  std::unordered_map<unsigned, Definition> definitions_;
+  std::unordered_map<unsigned, llvm::SparseBitVector<>> sources_;
+  std::map<const llvm::BasicBlock*, llvm::SparseBitVector<>> phis_;
+  std::map<std::pair<const llvm::BasicBlock*, unsigned>, Rewrite> crossings_;
+  // What the current proof has already found out, by block.
+  std::map<std::tuple<const llvm::BasicBlock*, LinearForm, LinearForm>, std::vector<Lemma>>
+      lemmas_;
+  std::map<const llvm::BasicBlock*, std::vector<Lemma>> conflicts_; // Contradictory facts.
+  unsigned proof_work_ = 0; // Of the current proof.
+  unsigned proof_depth_ = 0;
+  unsigned proof_budget_ = 400'000; // Work left for the whole function.
+  bool every_edge_ = false;
+};
+
 Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
+                                   const PrivateMemory& private_memory = {},
                                    const OptimizePreview& abandon = {}) {
   RecoveryReport recovery;
   recovery.entry = entry;
@@ -9645,13 +14191,20 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
   pass_builder.registerLoopAnalyses(loop_analyses);
   pass_builder.crossRegisterProxies(loop_analyses, function_analyses,
                                     cgscc_analyses, module_analyses);
-  const auto recover = [&module](bool simplify_mba) {
+  const auto recover = [&module, &recovery](bool simplify_mba) {
     bool changed = false;
     for (llvm::Function& function : module) {
       if (simplify_mba) {
+        if (recovery.options.mode == LiftMode::Static && !function.isDeclaration()) {
+          changed |= ProvenValueSimplifier(function).run();
+        }
         changed |= simplifyMbaExpressions(function);
       }
-      changed |= threadFiniteStateDispatchers(function);
+      // Threading copies blocks for each value of a state. Once a VM's private
+      // memory is gone, its choices are better proven equal than copied.
+      if (!recovery.private_memory_removed) {
+        changed |= threadFiniteStateDispatchers(function);
+      }
     }
     return changed;
   };
@@ -9680,6 +14233,40 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
     }
     return changed;
   };
+  // Emission leaves about one block per guest instruction. InstCombine walks
+  // up the dominator tree from each block, which dominates the time on very long
+  // traces, so their chains are merged first. Merging changes what the later
+  // passes produce, so shorter functions keep their blocks.
+  constexpr std::size_t kLongTraceBlocks = 65536;
+  for (llvm::Function& function : module) {
+    if (function.size() < kLongTraceBlocks) {
+      continue;
+    }
+    for (llvm::BasicBlock& block : llvm::make_early_inc_range(function)) {
+      llvm::MergeBlockIntoPredecessor(&block);
+    }
+  }
+  // Static mode owns guest memory, so flat atomics need not stay indivisible
+  // and dead stores around them can go (ADR 0013).
+  const bool owns_memory = recovery.options.mode == LiftMode::Static &&
+                           recovery.options.memory == MemoryModel::Flat;
+  const auto run_function_pass = [&module, &module_analyses](auto pass) {
+    module_analyses.invalidate(module, llvm::PreservedAnalyses::none());
+    llvm::ModulePassManager manager;
+    manager.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(pass)));
+    manager.run(module, module_analyses);
+  };
+  if (owns_memory) {
+    run_function_pass(llvm::LowerAtomicPass());
+  }
+  const auto remove_private_memory = [&]() {
+    if (!owns_memory || private_memory.empty()) {
+      return false;
+    }
+    llvm::Function* const lifted = module.getFunction("lifted");
+    recovery.private_memory_removed = PrivateMemoryPromotion{*lifted, private_memory}.run();
+    return recovery.private_memory_removed;
+  };
   // Promote the private CPU copy first so guest addresses become SSA sums,
   // then rebase flat host pointers and forward memory through them. Thread
   // finite-state dispatchers before O2's loop canonicalization can hoist state
@@ -9689,6 +14276,25 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
   if (rebase()) {
     scalar_cleanup(true);
   }
+  if (remove_private_memory()) {
+    // Before O2, which merges pointers to different slots.
+    expandPrivateIndexes(*module.getFunction("lifted"));
+    scalar_cleanup(true);
+  }
+  if (owns_memory) {
+    // DSE gives up on a store after a fixed amount of work, which long traces
+    // reach; every round clears the way for the next.
+    constexpr unsigned kMaxRounds = 8;
+    std::size_t before = module.getInstructionCount();
+    for (unsigned round = 0; round < kMaxRounds; ++round) {
+      run_function_pass(llvm::DSEPass());
+      const std::size_t after = module.getInstructionCount();
+      if (after == before) {
+        break;
+      }
+      before = after;
+    }
+  }
   // Separate paths are still separate here, while unrolled constant work is
   // gone. The remaining passes have been seen to shrink this up to 2.6 times.
   constexpr unsigned kRemainingShrink = 3;
@@ -9696,15 +14302,40 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
     return Result<OptimizedIr>::success(OptimizedIr{{}, std::move(recovery), 0});
   }
   recover(false);
-  module_analyses.invalidate(module, llvm::PreservedAnalyses::none());
-  auto pipeline = pass_builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
-  pipeline.run(module, module_analyses);
+  // Built for each run: the inliner stage empties itself.
+  const auto run_pipeline = [&]() {
+    module_analyses.invalidate(module, llvm::PreservedAnalyses::none());
+    pass_builder.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
+        .run(module, module_analyses);
+  };
+  run_pipeline();
+  if (!recovery.private_memory_removed && remove_private_memory()) {
+    // O2 resolved the addresses that stood in the way.
+    run_pipeline();
+  }
   // O2 can expose new address sums and constant-state edges; cleanup can also
   // merge a forwarding block into a dispatcher header. Retry a bounded number
   // of rounds, forwarding memory again only after a rebasing change.
   bool forward_memory = rebase();
-  for (unsigned round = 0; round < 3; ++round) {
+  // In Static mode each round can resolve the condition of the next branch, so
+  // it goes on while that makes the function smaller.
+  const bool until_stable = recovery.options.mode == LiftMode::Static;
+  const unsigned rounds = until_stable ? 64 : 3;
+  std::size_t smallest = module.getInstructionCount();
+  unsigned stalled = 0;
+  for (unsigned round = 0; round < rounds; ++round) {
+    if (until_stable && round != 0) {
+      const std::size_t count = module.getInstructionCount();
+      stalled = count < smallest ? 0 : stalled + 1;
+      smallest = std::min(smallest, count);
+      if (stalled == 3) {
+        break;
+      }
+    }
     const bool recovered = recover(true);
+    if (recovery.private_memory_removed) {
+      forward_memory |= expandPrivateIndexes(*module.getFunction("lifted"));
+    }
     if (!recovered && !forward_memory) {
       break;
     }
@@ -9736,7 +14367,7 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
 
 Result<OptimizedIr> IrEmitter::optimize(EmittedIr emitted, Va entry,
                                         const OptimizePreview& abandon) const {
-  return optimizeModule(*emitted.module, entry, abandon);
+  return optimizeModule(*emitted.module, entry, emitted.private_memory, abandon);
 }
 
 Result<OptimizedIr> IrEmitter::optimize(std::string_view raw_ir, Va entry) const {

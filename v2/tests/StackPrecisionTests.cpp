@@ -1058,10 +1058,226 @@ bool testProfileKnownConditionalAndInvalidSuccessor() {
 
 } // namespace
 
+namespace {
+
+// The branch is decided by bit 0, but only through more operations than
+// llvm::computeKnownBits follows. Its other side is not decodable.
+bool testDeepKnownPredicate() {
+  Bytes code{0x83, 0xc9, 0x01}; // or ecx,1
+  for (unsigned index = 0; index < 8; ++index) {
+    code.insert(code.end(), {0x83, 0xf1, 0x02, 0x83, 0xc1, 0x02}); // xor ecx,2; add ecx,2
+  }
+  code.insert(code.end(), {0xf6, 0xc1, 0x01, 0x75, 0x01, 0x27}); // test cl,1; jne +1; junk
+  code.insert(code.end(), {0xb8, 42, 0, 0, 0, 0xc3});
+  return lift(code, LiftMode::Static).has_value();
+}
+
+std::uint32_t compareExchange(void* context, std::uint64_t address, std::uint32_t size,
+                              GuestAtomicMemoryOperation operation, std::uint64_t operand,
+                              std::uint64_t expected, std::uint64_t* old_value) {
+  if (operation != GuestAtomicMemoryOperation::CompareExchange ||
+      readMemory(context, address, size, old_value) != 0) {
+    return 1;
+  }
+  if (*old_value == expected) {
+    static_cast<Memory*>(context)->put(address, operand, size);
+  }
+  return 0;
+}
+
+// Six undecided branches force arm merging. A saved jump target then has to
+// survive a store whose address mentions caller junk that cancels out, either
+// arithmetically, as (x | m) + (x & m) - x, or through nested XORs. With `real`
+// the junk does not cancel and the target must not be assumed.
+bool testCancellingJunkAddress() {
+  constexpr std::size_t body = 0xa0;
+  constexpr std::uint32_t slot = 0x100;
+  bool ok = true;
+  for (const unsigned variant : {0u, 1u, 2u}) {
+    const bool real = variant == 2;
+    Bytes code{0x48, 0xb8}; // mov rax,body
+    immediate64(code, kEntryVa + body);
+    code.insert(code.end(), {0x48, 0x89, 0x05, slot + 8 - 17, 0, 0, 0}); // mov [slot+8],rax
+    for (unsigned index = 0; index < 6; ++index) {
+      code.insert(code.end(), {0x49, 0xd1, 0xe8, 0x73, 0x04, // shr r8,1; jae other
+                               0x01, 0xd1, 0xeb, 0x02,       // add ecx,edx; jmp join
+                               0x29, 0xd1});                 // other: sub ecx,edx
+    }
+    code.insert(code.end(), {0x48, 0x8d, 0x05}); // lea rax,[slot]
+    const auto next = static_cast<std::uint32_t>(code.size() + 4);
+    for (unsigned byte = 0; byte < 4; ++byte) {
+      code.push_back(static_cast<std::uint8_t>((slot - next) >> (8 * byte)));
+    }
+    if (variant == 1) {
+      code.insert(code.end(), {0x4d, 0x89, 0xca,         // mov r10,r9
+                               0x49, 0x83, 0xf2, 0x15,   // xor r10,0x15
+                               0x4c, 0x31, 0xd0,         // xor rax,r10
+                               0x4c, 0x31, 0xc8,         // xor rax,r9
+                               0x48, 0x83, 0xf0, 0x15}); // xor rax,0x15
+    } else {
+      code.insert(code.end(), {0x4d, 0x89, 0xca,         // mov r10,r9
+                               0x49, 0x83, 0xca, 0x15,   // or r10,0x15
+                               0x4d, 0x89, 0xcb,         // mov r11,r9
+                               0x49, 0x83, 0xe3, 0x15,   // and r11,0x15
+                               0x4d, 0x01, 0xda,         // add r10,r11
+                               0x4c, 0x01, 0xd0,         // add rax,r10
+                               0x48, 0x83, 0xe8, 0x15}); // sub rax,0x15
+      if (!real) {
+        code.insert(code.end(), {0x4c, 0x29, 0xc8}); // sub rax,r9
+      }
+    }
+    code.insert(code.end(), {0x89, 0x10, 0xff, 0x25}); // mov [rax],edx; jmp [slot+8]
+    const auto end = static_cast<std::uint32_t>(code.size() + 4);
+    for (unsigned byte = 0; byte < 4; ++byte) {
+      code.push_back(static_cast<std::uint8_t>((slot + 8 - end) >> (8 * byte)));
+    }
+    if (!expect(code.size() <= body, "junk address fixture fits")) {
+      return false;
+    }
+    code.resize(body, 0x27);
+    code.insert(code.end(), {0x89, 0xc8, 0xc3}); // mov eax,ecx; ret
+    code.resize(slot + 16, 0);
+
+    auto image = makePe(code);
+    writeU32(image, kOptionalHeaderOffset + 0xf0 + 36, 0xe0000020); // writable section
+    LiftRequest request{image, Va{kEntryVa}, {160, 1600}};
+    request.options.mode = LiftMode::Static;
+    const auto lifted = LiftService{}.lift(request);
+    if (!expect(static_cast<bool>(lifted), "junk address fixture lifts" +
+                    (lifted ? std::string{} : ": " + lifted.error().message))) {
+      return false;
+    }
+    for (const auto* ir : {&lifted.value().raw_ir, &lifted.value().optimized_ir}) {
+      auto compiled = compile(*ir);
+      if (!compiled) {
+        return false;
+      }
+      for (const std::uint64_t junk : {0ULL, 0x15ULL, 0xfeedface12345678ULL, ~0ULL}) {
+        // The last case overwrites the jump target when the junk is real.
+        const std::uint64_t r9 = real ? 8 : junk;
+        Memory backing;
+        GuestMemoryV1 memory{&backing, &readMemory, &writeMemory};
+        GuestCpuStateV1 state{};
+        state.gpr[1] = 1000;
+        state.gpr[2] = 7;
+        state.gpr[4] = 0x20000;
+        state.gpr[8] = junk;
+        state.gpr[9] = r9;
+        state.rflags = 2;
+        std::uint32_t expected = 1000;
+        for (unsigned index = 0; index < 6; ++index) {
+          expected += ((junk >> index) & 1) != 0 ? 7u : 0u - 7u;
+        }
+        const auto exit = compiled->function(&state, &memory);
+        if (real) {
+          ok &= expect(exit == static_cast<unsigned>(LiftExitCode::IndirectTargetPending) &&
+                           state.rip == ((kEntryVa + body) & ~0xffffffffULL) + 7,
+                       "a store through real junk leaves the actual jump target");
+        } else {
+          ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                           state.gpr[0] == expected,
+                       "junk that cancels out of an address keeps the jump target");
+        }
+      }
+    }
+  }
+  return ok;
+}
+
+// A spin lock, six branches on caller junk, and a jump target one arm changes
+// and a later correlated branch restores. Lifting each path separately exceeds
+// the limit; joining the arms does not.
+bool testMergedArms() {
+  constexpr unsigned diamonds = 6;
+  constexpr std::size_t body = 0xa0;
+  constexpr std::size_t lock = 0x100;
+  Bytes code{0x31, 0xc0,                                     // spin: xor eax,eax
+             0xf0, 0x0f, 0xb1, 0x15, lock - 10, 0, 0, 0,     // lock cmpxchg [lock],edx
+             0x75, 0xf4,                                     // jne spin
+             0x48, 0xb8};                                    // mov rax,body
+  immediate64(code, kEntryVa + body);
+  code.push_back(0x50); // push rax
+  for (unsigned index = 0; index < diamonds; ++index) {
+    code.insert(code.end(), {0x49, 0xd1, 0xe8,             // shr r8,1
+                             0x73, 0x06,                   // jae other
+                             0x53, 0x01, 0xd1, 0x5b,       // push rbx; add ecx,edx; pop rbx
+                             0xeb, 0x02,                   // jmp join
+                             0x29, 0xd1});                 // other: sub ecx,edx
+  }
+  code.insert(code.end(), {0x58,                               // pop rax
+                           0x45, 0x31, 0xc9,                   // xor r9d,r9d
+                           0x49, 0xd1, 0xe8, 0x73, 0x0a,       // shr r8,1; jae skip
+                           0x41, 0xb9, 1, 0, 0, 0,             // mov r9d,1
+                           0x48, 0x83, 0xf0, 0x40,             // xor rax,0x40
+                           0x45, 0x85, 0xc9, 0x74, 0x04,       // skip: test r9d,r9d; je done
+                           0x48, 0x83, 0xf0, 0x40,             // xor rax,0x40
+                           0xff, 0xe0});                       // done: jmp rax
+  if (!expect(code.size() <= body, "merge fixture fits")) {
+    return false;
+  }
+  code.resize(body, 0x27);
+  code.insert(code.end(), {0x89, 0xc8, 0xc3}); // mov eax,ecx; ret
+  code.resize(lock + 4, 0);
+
+  auto image = makePe(code);
+  writeU32(image, kOptionalHeaderOffset + 0xf0 + 36, 0xe0000020); // writable section
+  bool ok = true;
+  LiftRequest request{image, Va{kEntryVa}, {300, 3000}};
+  request.options.mode = LiftMode::Static;
+  const auto lifted = LiftService{}.lift(request);
+  if (!expect(static_cast<bool>(lifted), "undecided arms merge within the limit" +
+                  (lifted ? std::string{} : ": " + lifted.error().message))) {
+    return false;
+  }
+  for (const auto* ir : {&lifted.value().raw_ir, &lifted.value().optimized_ir}) {
+    auto compiled = compile(*ir);
+    if (!compiled) {
+      return false;
+    }
+    for (std::uint64_t junk = 0; junk < (1u << (diamonds + 1)); ++junk) {
+      for (const bool held : {false, true}) {
+        Memory backing;
+        backing.put(kEntryVa + lock, held ? 1 : 0, 4);
+        GuestMemoryV1 memory{&backing, &readMemory, &writeMemory};
+        memory.atomic_rmw = &compareExchange;
+        GuestCpuStateV1 state{};
+        state.gpr[1] = 1000;
+        state.gpr[2] = 7;
+        state.gpr[4] = 0x20000;
+        state.gpr[8] = junk;
+        state.rflags = 2;
+        const auto exit = compiled->function(&state, &memory);
+        if (held) {
+          ok &= expect(exit == static_cast<unsigned>(LiftExitCode::SpeculationMismatch) &&
+                           state.rip == kEntryVa + 2 && state.gpr[1] == 1000 &&
+                           state.gpr[4] == 0x20000 && backing.writes == 0,
+                       "a held lock exits before the compare-exchange");
+          continue;
+        }
+        std::uint32_t expected = 1000;
+        for (unsigned index = 0; index < diamonds; ++index) {
+          expected += ((junk >> index) & 1) != 0 ? 7u : 0u - 7u;
+        }
+        ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                         state.gpr[0] == expected && state.gpr[4] == 0x20000 &&
+                         state.gpr[9] == ((junk >> diamonds) & 1) &&
+                         state.gpr[8] == junk >> (diamonds + 1),
+                     "merged arms keep every path's result");
+      }
+    }
+  }
+  return ok;
+}
+
+} // namespace
+
 int main() {
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
   bool ok = true;
+  ok &= testDeepKnownPredicate();
+  ok &= testMergedArms();
+  ok &= testCancellingJunkAddress();
   ok &= testAlignedDisjointSavedSlot();
   ok &= testUnprovedAliasesInvalidate(false);
   ok &= testUnprovedAliasesInvalidate(true);

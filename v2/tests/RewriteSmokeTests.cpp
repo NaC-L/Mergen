@@ -10,6 +10,7 @@
 #include "mergen/v2/LiftService.hpp"
 #include "mergen/v2/PeImage.hpp"
 
+#include "support/TestJit.hpp"
 #include "support/TestSupport.hpp"
 
 #include <llvm/AsmParser/Parser.h>
@@ -733,7 +734,7 @@ std::optional<Compiled> compile(const std::string& ir, std::string& error,
       return std::nullopt;
     }
   }
-  auto jit = llvm::orc::LLJITBuilder().create();
+  auto jit = mergen::v2::test::createTestJit();
   if (!jit) {
     error = "JIT creation failed: " + llvm::toString(jit.takeError());
     return std::nullopt;
@@ -1086,10 +1087,20 @@ Outcome runSample(const fs::path& source, const fs::path& samples,
 } // namespace
 
 int main(int argc, char** argv) {
+  // A trailing --sample=<stem> restricts the run to one corpus source.
+  constexpr std::string_view kSamplePrefix = "--sample=";
+  std::string_view only_sample;
+  if (argc > 3 && std::string_view{argv[argc - 1]}.starts_with(kSamplePrefix)) {
+    only_sample = std::string_view{argv[--argc]}.substr(kSamplePrefix.size());
+    if (only_sample.empty()) {
+      std::cerr << "--sample needs a name\n";
+      return 2;
+    }
+  }
   if (argc != 3 && argc != 4) {
     std::cerr << "usage: " << argv[0]
               << " <corpus-source-dir> <built-samples-dir> "
-                 "[<plain-samples-dir>|--deobfuscate|--prefer-loops]\n";
+                 "[<plain-samples-dir>|--deobfuscate|--prefer-loops] [--sample=<name>]\n";
     return 2;
   }
   llvm::InitializeNativeTarget();
@@ -1119,6 +1130,9 @@ int main(int argc, char** argv) {
   std::size_t selected = 0;
   for (const auto& source : sources) {
     const std::string stem = source.stem().string();
+    if (!only_sample.empty() && stem != only_sample) {
+      continue;
+    }
     ++selected;
     if (deobfuscate) {
       LiftOptions options;

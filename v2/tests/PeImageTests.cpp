@@ -71,6 +71,32 @@ bool testRawSectorMapping() {
   return ok;
 }
 
+bool testHeadersOverlappingSectionData() {
+  constexpr auto section = kOptionalHeaderOffset + 0xf0;
+  auto image = makePe({0xc3});
+  writeU32(image, kOptionalHeaderOffset + 60, kSectionRawOffset + 0x28);
+  auto parsed = PeImage::parse(image);
+  if (!expect(static_cast<bool>(parsed),
+              "SizeOfHeaders may extend into the first section's raw data")) {
+    return false;
+  }
+  auto code = parsed.value().readCodeVa(Va{kEntryVa}, 1);
+  auto header = parsed.value().readVa(Va{kImageBase + kSectionRawOffset}, 1);
+  bool ok = expect(code && code.value().front() == 0xc3 && header &&
+                       header.value().front() == 0xc3,
+                   "overlapping bytes are readable through both mappings");
+
+  writeU32(image, section + 20, section);
+  auto rejected = PeImage::parse(std::move(image));
+  ok &= expect(!rejected, "section data over the section table is rejected");
+  if (!rejected) {
+    ok &= expectDiagnostic(rejected.error(), DiagnosticStage::PeLoader,
+                           DiagnosticCode::PeSectionRawRangeOutOfFile, Va{kEntryVa},
+                           "section data over the section table");
+  }
+  return ok;
+}
+
 bool testRejectedImagesAndVirtualOnlyMapping() {
   bool ok = true;
 
@@ -555,6 +581,7 @@ int main() {
   bool ok = true;
   ok &= testValidMapping();
   ok &= testRawSectorMapping();
+  ok &= testHeadersOverlappingSectionData();
   ok &= testRejectedImagesAndVirtualOnlyMapping();
   ok &= testLoaderBoundImports();
   ok &= testMalformedImports();

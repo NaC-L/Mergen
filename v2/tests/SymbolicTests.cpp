@@ -3,6 +3,7 @@
 #include "mergen/v2/IrEmitter.hpp"
 
 #include "support/PeFixtureBuilder.hpp"
+#include "support/TestJit.hpp"
 #include "support/TestSupport.hpp"
 #include "../src/ir/MbaSimplification.hpp"
 
@@ -561,7 +562,7 @@ std::optional<Compiled> compile(const std::string& ir, std::string& error) {
     error = "IR parse failed: " + parse_error.getMessage().str();
     return std::nullopt;
   }
-  auto jit = llvm::orc::LLJITBuilder().create();
+  auto jit = mergen::v2::test::createTestJit();
   if (!jit) {
     error = "JIT creation failed: " + llvm::toString(jit.takeError());
     return std::nullopt;
@@ -2641,10 +2642,44 @@ define internal i64 @nonuniform_masks(i64 %a) {
   %r = sub i64 %even, %odd
   ret i64 %r
 }
+define internal i64 @swapped_lanes(i64 %a, i64 %b) {
+  %ae = and i64 %a, 6148914691236517205
+  %bo = and i64 %b, -6148914691236517206
+  %be = and i64 6148914691236517205, %b
+  %ao = and i64 -6148914691236517206, %a
+  %first = or i64 %ae, %bo
+  %second = or i64 %be, %ao
+  %r = add i64 %first, %second
+  ret i64 %r
+}
+define internal i64 @missing_lane(i64 %a) {
+  %even = and i64 %a, 6148914691236517205
+  %odd = and i64 %a, -6148914691236517208
+  %r = add i64 %even, %odd
+  ret i64 %r
+}
+define internal i64 @split_fields(i64 %a, i64 %b) {
+  %low = and i64 %a, 85
+  %mid = and i64 10, %a
+  %high = and i64 %a, -96
+  %u = add i64 %low, %b
+  %v = add i64 %u, %mid
+  %r = add i64 %v, %high
+  ret i64 %r
+}
+define internal i64 @remove_field(i64 %a, i64 %b) {
+  %part = and i64 %a, 76
+  %whole = and i64 223, %a
+  %u = sub i64 %b, %part
+  %r = add i64 %u, %whole
+  ret i64 %r
+}
 define i32 @lifted(ptr %state, ptr %memory) {
   %bp = getelementptr i64, ptr %state, i64 1
   %cp = getelementptr i64, ptr %state, i64 2
   %dp = getelementptr i64, ptr %state, i64 3
+  %ep = getelementptr i64, ptr %state, i64 4
+  %fp = getelementptr i64, ptr %state, i64 5
   %a = load i64, ptr %state
   %b = load i64, ptr %bp
   %c = call i64 @wrong_coefficient(i64 %a, i64 %b)
@@ -2652,10 +2687,36 @@ define i32 @lifted(ptr %state, ptr %memory) {
   %eq = call i1 @square_with_solution(i64 %a, i64 %b)
   %q = zext i1 %eq to i64
   %m = call i64 @nonuniform_masks(i64 %a)
+  %sum = call i64 @swapped_lanes(i64 %a, i64 %b)
+  %partial = call i64 @missing_lane(i64 %a)
+  %gp = getelementptr i64, ptr %state, i64 6
+  %hp = getelementptr i64, ptr %state, i64 7
+  %ip = getelementptr i64, ptr %state, i64 8
+  %jp = getelementptr i64, ptr %state, i64 9
+  %kp = getelementptr i64, ptr %state, i64 10
+  %split = call i64 @split_fields(i64 %a, i64 %b)
+  %removed = call i64 @remove_field(i64 %a, i64 %b)
+  %low = and i64 %a, 85
+  %overlap = and i64 %a, 11
+  %u = add i64 %b, %low
+  %carry = add i64 %u, %overlap
+  %whole = and i64 %a, 223
+  %outside = and i64 %a, 108
+  %v = add i64 %b, %whole
+  %borrow = sub i64 %v, %outside
+  %other = and i64 %b, 10
+  %distinct = add i64 %u, %other
   store i64 %c, ptr %state
   store i64 %p, ptr %bp
   store i64 %q, ptr %cp
   store i64 %m, ptr %dp
+  store i64 %sum, ptr %ep
+  store i64 %partial, ptr %fp
+  store i64 %split, ptr %gp
+  store i64 %removed, ptr %hp
+  store i64 %carry, ptr %ip
+  store i64 %borrow, ptr %jp
+  store i64 %distinct, ptr %kp
   ret i32 1
 }
 )";
@@ -2679,6 +2740,24 @@ define i32 @lifted(ptr %state, ptr %memory) {
                        !llvm::isa<llvm::ConstantInt>(returned("square_with_solution")) &&
                        !llvm::isa<llvm::ConstantInt>(returned("nonuniform_masks")),
                    "near misses are not replaced by the claimed identities");
+  const auto* swapped = module->getFunction("swapped_lanes");
+  ok &= expect(mbaBinary(returned("swapped_lanes"), llvm::Instruction::Add,
+                         swapped->getArg(0), swapped->getArg(1)),
+               "swapping complementary lanes preserves the sum");
+  ok &= expect(returned("missing_lane") != module->getFunction("missing_lane")->getArg(0),
+               "masks missing bit 1 do not reconstruct the input");
+  const auto* split = module->getFunction("split_fields");
+  ok &= expect(mbaBinary(returned("split_fields"), llvm::Instruction::Add,
+                         split->getArg(0), split->getArg(1)),
+               "three disjoint fields reunite across an unrelated addend");
+  const auto* remove = module->getFunction("remove_field");
+  const auto* sum = llvm::dyn_cast<llvm::BinaryOperator>(returned("remove_field"));
+  const unsigned field_index = sum && sum->getOperand(0) == remove->getArg(1) ? 1 : 0;
+  const auto* remaining = sum ? sum->getOperand(field_index) : nullptr;
+  ok &= expect(sum && mbaBinary(sum, llvm::Instruction::Add, remove->getArg(1), remaining) &&
+                   mbaBinary(remaining, llvm::Instruction::And, remove->getArg(0),
+                             llvm::ConstantInt::get(remove->getArg(0)->getType(), 147)),
+               "subtracting a subset leaves one mask even when the negative term comes first");
 
   std::string optimized;
   auto variants = compileDispatcherVariants(raw, optimized);
@@ -2697,6 +2776,13 @@ define i32 @lifted(ptr %state, ptr %memory) {
     expected.gpr[1] = both * ((a | b) + (a & ~b));
     expected.gpr[2] = static_cast<std::uint32_t>(x * x - 7 * y * y) == 1;
     expected.gpr[3] = (a & 0x5555555555555555ULL) - (a & 0xaaaaaaaaaaaaaaaaULL);
+    expected.gpr[4] = a + b;
+    expected.gpr[5] = a & ~std::uint64_t{2};
+    expected.gpr[6] = a + b;
+    expected.gpr[7] = b + (a & 147);
+    expected.gpr[8] = b + (a & 85) + (a & 11);
+    expected.gpr[9] = b + (a & 223) - (a & 108);
+    expected.gpr[10] = b + (a & 85) + (b & 10);
     for (unsigned index = 0; index < variants->size(); ++index) {
       auto actual = initial;
       if ((*variants)[index].function(&actual, nullptr) != 1 ||
@@ -2708,8 +2794,8 @@ define i32 @lifted(ptr %state, ptr %memory) {
     }
     return true;
   };
-  constexpr std::array<std::uint64_t, 10> boundaries{{
-      0, 1, 2, 7, 8, 0x7fffffff, 0x80000000, 0xffffffff, 0x8000000000000000ULL, ~0ULL}};
+  constexpr std::array<std::uint64_t, 11> boundaries{{
+      0, 1, 2, 7, 8, 32, 0x7fffffff, 0x80000000, 0xffffffff, 0x8000000000000000ULL, ~0ULL}};
   for (const auto a : boundaries) {
     for (const auto b : boundaries) {
       if (!run(a, b)) {
@@ -3257,6 +3343,156 @@ bool expectRecoveredDispatcherStructure(const std::string& ir) {
   }
   return expect(algorithm_loop,
                 "genuine runtime algorithm loop retains callback and counter update") && ok;
+}
+
+// A value encoded and decoded once per round. A bit of a rolling key picks how
+// it is encoded, which slot holds it, and the next key. `wrong` breaks one
+// decoder.
+std::string rollingKeyRounds(unsigned rounds, bool wrong) {
+  std::string ir = "declare i32 @llvm.fshl.i32(i32, i32, i32)\n"
+                   "define i32 @lifted(ptr %state, ptr %memory) {\n"
+                   "entry:\n"
+                   "  %bp = getelementptr i64, ptr %state, i64 1\n"
+                   "  %a64 = load i64, ptr %state\n"
+                   "  %b64 = load i64, ptr %bp\n"
+                   "  %v0 = trunc i64 %a64 to i32\n"
+                   "  %k0 = trunc i64 %b64 to i32\n"
+                   "  br label %r0\n";
+  for (unsigned round = 0; round < rounds; ++round) {
+    const std::string n = std::to_string(round);
+    const std::string next = std::to_string(round + 1);
+    const std::string bit = std::to_string((round * 7 + 3) % 32);
+    const std::string undo = std::to_string(wrong && round == rounds / 2 ? 12 : 11);
+    ir += "r" + n + ":\n"
+          "  %masked" + n + " = and i32 %k" + n + ", " +
+              std::to_string(1U << ((round * 7 + 3) % 32)) + "\n"
+          "  %zero" + n + " = icmp eq i32 %masked" + n + ", 0\n"
+          "  br i1 %zero" + n + ", label %xor" + n + ", label %sub" + n + "\n"
+          "xor" + n + ":\n"
+          "  %ex" + n + " = xor i32 %v" + n + ", %k" + n + "\n"
+          "  %kx0" + n + " = call i32 @llvm.fshl.i32(i32 %k" + n + ", i32 %k" + n + ", i32 5)\n"
+          "  %kx" + n + " = add i32 %kx0" + n + ", 1251513834\n"
+          "  br label %encoded" + n + "\n"
+          "sub" + n + ":\n"
+          "  %es0" + n + " = sub i32 %v" + n + ", %k" + n + "\n"
+          "  %es" + n + " = call i32 @llvm.fshl.i32(i32 %es0" + n + ", i32 %es0" + n +
+              ", i32 11)\n"
+          "  %ks" + n + " = xor i32 %k" + n + ", 403137983\n"
+          "  br label %encoded" + n + "\n"
+          "encoded" + n + ":\n"
+          "  %slot0" + n + " = phi i32 [ %ex" + n + ", %xor" + n + " ], [ %k" + n + ", %sub" + n +
+              " ]\n"
+          "  %slot8" + n + " = phi i32 [ 77, %xor" + n + " ], [ %es" + n + ", %sub" + n + " ]\n"
+          "  %index" + n + " = phi i32 [ 0, %xor" + n + " ], [ 8, %sub" + n + " ]\n"
+          "  %k" + next + " = phi i32 [ %kx" + n + ", %xor" + n + " ], [ %ks" + n + ", %sub" + n +
+              " ]\n"
+          "  %low" + n + " = icmp eq i32 %index" + n + ", 0\n"
+          "  %read" + n + " = select i1 %low" + n + ", i32 %slot0" + n + ", i32 %slot8" + n + "\n"
+          "  %shifted" + n + " = lshr i32 %k" + n + ", " + bit + "\n"
+          "  %rotated" + n + " = trunc i32 %shifted" + n + " to i1\n"
+          "  %dx" + n + " = xor i32 %read" + n + ", %k" + n + "\n"
+          "  %ds0" + n + " = call i32 @llvm.fshl.i32(i32 %read" + n + ", i32 %read" + n +
+              ", i32 " + std::to_string(32 - std::stoi(undo)) + ")\n"
+          "  %ds" + n + " = add i32 %ds0" + n + ", %k" + n + "\n"
+          "  %v" + next + " = select i1 %rotated" + n + ", i32 %ds" + n + ", i32 %dx" + n + "\n"
+          "  br label %r" + next + "\n";
+  }
+  const std::string last = std::to_string(rounds);
+  return ir + "r" + last + ":\n"
+              "  %r = add i32 %v" + last + ", 1\n"
+              "  %wide = zext i32 %r to i64\n"
+              "  store i64 %wide, ptr %state\n"
+              "  ret i32 1\n}\n";
+}
+
+bool testStaticProvenEqualValues() {
+  constexpr const char* static_mode =
+      "!mergen.options = !{!0}\n"
+      "!0 = !{i8 1, i8 0, i16 -1, i1 true, i1 true, i1 true, i1 true, i1 false, i1 false}\n";
+  // 2a + c, XORed with a constant and decoded with arithmetic. Off by one bit in
+  // the mask, bit 1 of the result depends on `a` in another way.
+  const auto masked = [](const std::string& mask) {
+    return "define i32 @lifted(ptr %state, ptr %memory) {\n"
+           "  %a = load i64, ptr %state\n"
+           "  %a2 = shl i64 %a, 1\n"
+           "  %s = add i64 %a2, -1557362173\n"
+           "  %x = xor i64 %s, -121619667\n"
+           "  %x2 = shl i64 %x, 1\n"
+           "  %m = and i64 %x2, " + mask + "\n"
+           "  %d = sub i64 %x, %m\n"
+           "  %r = add i64 %d, 1435742506\n"
+           "  store i64 %r, ptr %state\n"
+           "  ret i32 1\n}\n";
+  };
+  // The low half of a & b, XORed with a doubled key in two ways. Only the bits
+  // below 32 cancel, and a & b is there with 32 and with 64 bits.
+  const std::string low_half = [] {
+    return "declare i32 @llvm.fshl.i32(i32, i32, i32)\n"
+           "define i32 @lifted(ptr %state, ptr %memory) {\n"
+           "  %bp = getelementptr i64, ptr %state, i64 1\n"
+           "  %a = load i64, ptr %state\n"
+           "  %b = load i64, ptr %bp\n"
+           "  %x = and i64 %a, %b\n"
+           "  %low = and i64 %x, 4294967295\n"
+           "  %narrow = trunc i64 %x to i32\n"
+           "  %turned = call i32 @llvm.fshl.i32(i32 %narrow, i32 %narrow, i32 5)\n"
+           "  %k = zext i32 %turned to i64\n"
+           "  %kk = mul i64 %k, 4294967297\n"
+           "  %both = and i64 %k, %x\n"
+           "  %sum = add i64 %low, %kk\n"
+           "  %twice = shl i64 %both, 1\n"
+           "  %mixed = sub i64 %sum, %twice\n"
+           "  %y = xor i64 %mixed, %kk\n"
+           "  %r = and i64 %y, 4294967295\n"
+           "  store i64 %r, ptr %state\n"
+           "  store i64 %low, ptr %bp\n"
+           "  ret i32 1\n}\n";
+  }();
+  struct Case {
+    const char* name;
+    std::string ir;
+    bool proven;
+    unsigned size; // What is left when everything cancels.
+  };
+  const std::array cases{
+      Case{"rolling key", rollingKeyRounds(12, false), true, 6},
+      Case{"rolling key with a wrong decoder", rollingKeyRounds(12, true), false, 6},
+      Case{"masked XOR", masked("-243239336"), true, 4},
+      Case{"masked XOR with a wrong mask", masked("-243239340"), false, 4},
+      Case{"low half", low_half, true, 8}};
+  bool ok = true;
+  for (const Case& test : cases) {
+    auto optimized = mergen::v2::IrEmitter{}.optimize(test.ir + static_mode, Va{kEntryVa});
+    if (!expect(static_cast<bool>(optimized), std::string(test.name) + " optimizes")) {
+      return false;
+    }
+    ok &= expect((optimized.value().instruction_count <= test.size) == test.proven,
+                 std::string(test.name) + " leaves " +
+                     std::to_string(optimized.value().instruction_count) + " instructions");
+    std::string error;
+    auto before = compile(test.ir, error);
+    auto after = compile(optimized.value().ir, error);
+    if (!expect(before && after, std::string(test.name) + " compiles: " + error)) {
+      return false;
+    }
+    std::uint64_t seed = 0x9e3779b97f4a7c15ULL;
+    for (unsigned index = 0; index < 2048; ++index) {
+      GuestCpuStateV1 expected{};
+      for (unsigned gpr = 0; gpr < 2; ++gpr) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        expected.gpr[gpr] = index % 4 == 0 ? seed % 9 : seed;
+      }
+      GuestCpuStateV1 actual = expected;
+      if (!expect(before->function(&expected, nullptr) == after->function(&actual, nullptr) &&
+                      std::memcmp(&actual, &expected, sizeof(actual)) == 0,
+                  std::string(test.name) + " keeps its result")) {
+        return false;
+      }
+    }
+  }
+  return ok;
 }
 
 bool testFiniteDispatcherThreading() {
@@ -10697,6 +10933,7 @@ int main() {
   ok &= testMbaSharedValuesAndMetadata();
   ok &= testMbaArchitecturalFlags();
   ok &= testMbaCallbackObservations();
+  ok &= testStaticProvenEqualValues();
   ok &= testFiniteDispatcherThreading();
   ok &= testDispatcherLaterBlockSimultaneousPhis();
   ok &= testDispatcherPhiOnlyLatchNormalization();

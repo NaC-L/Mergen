@@ -160,6 +160,21 @@ bool parseLiveOutputs(std::string_view text, mergen::v2::LiveOutputs& live) {
   }
 }
 
+// Comma-separated section names for --private-section.
+bool parseSectionNames(std::string_view text, std::vector<std::string>& names) {
+  while (true) {
+    const std::size_t comma = text.find(',');
+    if (text.empty() || comma == 0) {
+      return false;
+    }
+    names.emplace_back(text.substr(0, comma));
+    if (comma == std::string_view::npos) {
+      return true;
+    }
+    text.remove_prefix(comma + 1);
+  }
+}
+
 std::optional<std::vector<std::uint8_t>> readBinaryFile(const fs::path& path,
                                                         std::string& error) {
   std::ifstream input(path, std::ios::binary | std::ios::ate);
@@ -387,6 +402,15 @@ void writeJsonBlocks(std::ostream& output, const std::vector<std::string>& block
   output << ']';
 }
 
+void writeSectionNames(std::ostream& output, const std::vector<std::string>& names) {
+  output << '[';
+  for (std::size_t index = 0; index < names.size(); ++index) {
+    output << (index == 0 ? "" : ", ");
+    writeJsonString(output, names[index]);
+  }
+  output << ']';
+}
+
 std::string renderRecoveryReport(const mergen::v2::RecoveryReport& report) {
   std::ostringstream output;
   output << "{\n  \"schema_version\": 1,\n  \"scope\": \"emitted_paths\",\n  \"entry\": ";
@@ -398,6 +422,12 @@ std::string renderRecoveryReport(const mergen::v2::RecoveryReport& report) {
   output << ", \"host_calls\": " << (report.options.host_calls ? "true" : "false")
          << ", \"recover_dispatch\": " << (report.options.recover_dispatch ? "true" : "false")
          << ", \"prefer_loops\": " << (report.options.prefer_loops ? "true" : "false")
+         << ", \"stack_outside_image\": "
+         << (report.options.stack_outside_image ? "true" : "false")
+         << ", \"private_sections\": ";
+  writeSectionNames(output, report.options.private_sections);
+  output << ", \"private_memory_removed\": "
+         << (report.private_memory_removed ? "true" : "false")
          << ", \"dispatch_targets\": [";
   bool first_target = true;
   for (const auto& [source, destinations] : report.options.dispatch_targets) {
@@ -485,6 +515,7 @@ std::string rollBack(std::array<PendingArtifact, 4>& artifacts) {
 // its arrays; emitted_paths/not_run mark what a lift does not establish.
 std::string renderLiftResponse(const mergen::v2::RecoveryReport& recovery,
                                const mergen::v2::LiftLimits& limits,
+                               std::uint64_t optimized_instructions,
                                std::chrono::microseconds lift_time,
                                const fs::path& artifact_root) {
   const mergen::v2::LiftOptions& options = recovery.options;
@@ -503,6 +534,11 @@ std::string renderLiftResponse(const mergen::v2::RecoveryReport& recovery,
   output << ",\"host_calls\":" << (options.host_calls ? "true" : "false")
          << ",\"recover_dispatch\":" << (options.recover_dispatch ? "true" : "false")
          << ",\"prefer_loops\":" << (options.prefer_loops ? "true" : "false")
+         << ",\"stack_outside_image\":" << (options.stack_outside_image ? "true" : "false")
+         << ",\"private_sections\":";
+  writeSectionNames(output, options.private_sections);
+  output << ",\"private_memory_removed\":"
+         << (recovery.private_memory_removed ? "true" : "false")
          << ",\"dispatch_profile_pairs\":" << profile_pairs << ",\"live_out\":[";
   bool first_field = true;
   const auto liveField = [&output, &first_field](bool live, std::string_view name) {
@@ -532,6 +568,7 @@ std::string renderLiftResponse(const mergen::v2::RecoveryReport& recovery,
   output << "]},\"limits\":{\"max_instructions\":\"" << limits.max_instructions
          << "\",\"max_bytes\":\"" << limits.max_bytes
          << "\"},\"mapped_instructions\":" << recovery.instructions.size()
+         << ",\"optimized_instructions\":" << optimized_instructions
          << ",\"reported_exit_codes\":[";
   for (std::size_t index = 0; index < exit_codes.size(); ++index) {
     output << (index == 0 ? "" : ",") << exit_codes[index];
@@ -701,6 +738,7 @@ int main(int argc, char** argv) {
     constexpr std::string_view bytes_prefix = "--max-bytes=";
     constexpr std::string_view profile_prefix = "--dispatch-profile=";
     constexpr std::string_view output_prefix = "--output-dir=";
+    constexpr std::string_view private_prefix = "--private-section=";
     if (argument == json_switch) {
       if (json_seen) {
         return report.fail("cli", "cli.invalid_arguments", 0, "--json given more than once");
@@ -726,6 +764,13 @@ int main(int argc, char** argv) {
       options.recover_dispatch = true;
     } else if (argument == "--prefer-loops") {
       options.prefer_loops = true;
+    } else if (argument == "--stack-outside-image") {
+      options.stack_outside_image = true;
+    } else if (argument.starts_with(private_prefix)) {
+      if (!parseSectionNames(argument.substr(private_prefix.size()), options.private_sections)) {
+        return report.fail("cli", "cli.invalid_arguments", 0,
+                           "--private-section requires comma-separated section names");
+      }
     } else if (argument.starts_with(profile_prefix)) {
       dispatch_profile = argument.substr(profile_prefix.size());
     } else if (argument.starts_with(instructions_prefix) ||
@@ -753,7 +798,8 @@ int main(int argc, char** argv) {
     return report.fail(
         "cli", "cli.invalid_arguments", 0,
         "usage: mergen_v2 [--json] [--output-dir=<path>] [--static] [--flat] "
-        "[--host-calls] [--recover-dispatch] [--prefer-loops] [--dispatch-profile=<path>] "
+        "[--host-calls] [--recover-dispatch] [--prefer-loops] [--stack-outside-image] "
+        "[--private-section=<names>] [--dispatch-profile=<path>] "
         "[--live-out=<fields>] [--max-instructions=<count>] [--max-bytes=<count>] "
         "<pe-file> <entry-va>");
   }
@@ -805,7 +851,7 @@ int main(int argc, char** argv) {
     std::string response;
     if (report.json) {
       response = renderLiftResponse(
-          recovery, limits, lift_time,
+          recovery, limits, result.value().optimized_instructions, lift_time,
           directory.empty() ? fs::current_path() : fs::absolute(directory));
     }
     if (output_dir) {

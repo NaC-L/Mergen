@@ -235,8 +235,11 @@ Result<PeImage> PeImage::parse(std::vector<std::uint8_t> bytes) {
           "section '" + section.name + "' has an invalid virtual range"));
     }
 
+    // SizeOfHeaders may extend into the first section's raw data; the file bytes
+    // are then mapped twice. Only the header structures themselves are off limits.
     if (section.raw_size != 0 &&
-        (section.raw_offset < headers_size || !declared_raw_in_file)) {
+        (section.raw_offset < section_table_offset + section_table_size ||
+         !declared_raw_in_file)) {
       return Result<PeImage>::failure(peError(
           DiagnosticCode::PeSectionRawRangeOutOfFile, section_va,
           "section '" + section.name + "' has an invalid raw-data range"));

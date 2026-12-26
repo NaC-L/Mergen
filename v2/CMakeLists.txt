@@ -22,6 +22,7 @@ add_library(mergen_v2_core STATIC
     src/LiftService.cpp
     src/decode/Decoder.cpp
     src/ir/LlvmEmitter.cpp
+    src/ir/EqualValues.cpp
     src/ir/FiniteStateThreading.cpp
     src/ir/MbaSimplification.cpp
     src/pe/PeImage.cpp
@@ -52,11 +53,14 @@ target_link_libraries(mergen_v2_run_example PRIVATE ${mergen_v2_run_example_llvm
 
 enable_testing()
 
+# Labels: `ctest -L fast` is the edit loop and takes seconds; `full` marks the
+# suites that take longer. A run without -L covers both.
 function(add_mergen_v2_test name source)
     set(target "mergen_v2_${name}_tests")
     add_executable(${target} ${source})
     target_link_libraries(${target} PRIVATE mergen_v2_core)
     add_test(NAME ${name} COMMAND ${target})
+    set_tests_properties(${name} PROPERTIES LABELS fast)
 endfunction()
 
 add_mergen_v2_test(pe tests/PeImageTests.cpp)
@@ -80,6 +84,10 @@ add_mergen_v2_test(stack_precision tests/StackPrecisionTests.cpp)
 target_include_directories(mergen_v2_stack_precision_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
 target_compile_definitions(mergen_v2_stack_precision_tests PRIVATE ${LLVM_DEFINITIONS})
 target_link_libraries(mergen_v2_stack_precision_tests PRIVATE ${mergen_v2_jit_libraries})
+add_mergen_v2_test(private_section tests/PrivateSectionTests.cpp)
+target_include_directories(mergen_v2_private_section_tests SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+target_compile_definitions(mergen_v2_private_section_tests PRIVATE ${LLVM_DEFINITIONS})
+target_link_libraries(mergen_v2_private_section_tests PRIVATE ${mergen_v2_jit_libraries})
 
 # Small guest programs for known weak spots. Open defects are pinned with their
 # current outcome; run the executable with --strict to list them as failures.
@@ -88,6 +96,7 @@ target_include_directories(mergen_v2_weak_spots_tests SYSTEM PRIVATE ${LLVM_INCL
 target_compile_definitions(mergen_v2_weak_spots_tests PRIVATE ${LLVM_DEFINITIONS})
 target_link_libraries(mergen_v2_weak_spots_tests PRIVATE ${mergen_v2_jit_libraries})
 set_tests_properties(weak_spots PROPERTIES TIMEOUT 300)
+set_tests_properties(semantics symbolic weak_spots PROPERTIES LABELS full)
 
 # On-demand comparison with the host CPU on random programs; see
 # tests/native_fuzz.py. Guest code runs at fixed addresses from 0x140000000, so
@@ -119,7 +128,7 @@ if(WIN32 AND IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/testcases/vmp")
         ${LLVM_DEFINITIONS}
         MERGEN_V2_VMP_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testcases/vmp")
     target_link_libraries(mergen_v2_vmp_tests PRIVATE ${mergen_v2_jit_libraries})
-    set_tests_properties(vmp PROPERTIES TIMEOUT 120)
+    set_tests_properties(vmp PROPERTIES TIMEOUT 120 LABELS full)
 endif()
 
 # Lift protected samples without executing their native or generated code.
@@ -129,6 +138,7 @@ if(IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/testcases/themida")
     target_compile_definitions(mergen_v2_themida_tests PRIVATE
         ${LLVM_DEFINITIONS}
         MERGEN_V2_THEMIDA_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/testcases/themida")
+    set_tests_properties(themida PROPERTIES LABELS full)
 endif()
 
 add_executable(mergen_v2_cli_tests tests/CliTests.cpp)
@@ -141,6 +151,7 @@ file(MAKE_DIRECTORY "${mergen_v2_cli_working_directory}")
 add_test(NAME cli
     COMMAND mergen_v2_cli_tests "$<TARGET_FILE:mergen_v2>")
 set_tests_properties(cli PROPERTIES
+    LABELS fast
     WORKING_DIRECTORY "${mergen_v2_cli_working_directory}")
 
 # Launches the real CLI, checks its --json/--output-dir contract, and executes
@@ -156,7 +167,7 @@ target_compile_definitions(mergen_v2_cli_baseline_tests PRIVATE ${LLVM_DEFINITIO
 add_dependencies(mergen_v2_cli_baseline_tests mergen_v2)
 add_test(NAME cli_baseline
     COMMAND mergen_v2_cli_baseline_tests "$<TARGET_FILE:mergen_v2>")
-set_tests_properties(cli_baseline PROPERTIES TIMEOUT 300)
+set_tests_properties(cli_baseline PROPERTIES TIMEOUT 300 LABELS fast)
 # Build and JIT-compare the C/C++ rewrite_smoke corpus when clang-cl is
 # available. NASM-only samples are not included in this test.
 # cpp_mba_* samples exercise linear/nested MBA and opaque predicates at /Od.
@@ -213,7 +224,8 @@ if(WIN32)
             list(APPEND rewrite_smoke_outputs "${executable}" "${map_file}")
             if(sample MATCHES "^cpp_mba_|^obf_opaque_mba_while$|^vm_.*_bytecode_bounded$")
                 add_test(NAME "deobfuscation_native_${sample}" COMMAND "${executable}")
-                set_tests_properties("deobfuscation_native_${sample}" PROPERTIES TIMEOUT 20)
+                set_tests_properties("deobfuscation_native_${sample}" PROPERTIES
+                    TIMEOUT 20 LABELS full)
             endif()
         endforeach()
 
@@ -234,6 +246,7 @@ if(WIN32)
             COMMAND mergen_v2_rewrite_smoke_tests
                 "${rewrite_smoke_source_dir}" "${rewrite_smoke_binary_dir}" --prefer-loops)
         set_tests_properties(deobfuscation prefer_loops PROPERTIES TIMEOUT 600)
+        set_tests_properties(rewrite_smoke deobfuscation prefer_loops PROPERTIES LABELS full)
 
         # Third-party algorithm adaptations use the same per-source PE/map
         # layout at both optimization levels, with native known-vector checks.
@@ -262,11 +275,17 @@ if(WIN32)
                     DEPENDS "${source}"
                     VERBATIM)
                 list(APPEND real_world_outputs "${executable}" "${map_file}")
+                # One lift test per sample, so ctest -j can spread the slow ones.
                 add_test(NAME "real_world_${optimization}_${sample}" COMMAND "${executable}")
+                add_test(NAME "real_world_${optimization}_${sample}_lift"
+                    COMMAND mergen_v2_rewrite_smoke_tests
+                        "${real_world_source_dir}" "${real_world_binary_dir}"
+                        "--sample=${sample}")
+                set_tests_properties(
+                    "real_world_${optimization}_${sample}"
+                    "real_world_${optimization}_${sample}_lift"
+                    PROPERTIES LABELS full)
             endforeach()
-            add_test(NAME "real_world_${optimization}"
-                COMMAND mergen_v2_rewrite_smoke_tests
-                    "${real_world_source_dir}" "${real_world_binary_dir}")
         endforeach()
         add_custom_target(mergen_v2_real_world_samples ALL DEPENDS ${real_world_outputs})
         add_dependencies(mergen_v2_rewrite_smoke_tests mergen_v2_real_world_samples)
@@ -318,14 +337,14 @@ if(WIN32)
                     list(APPEND obfuscation_outputs "${executable}" "${map_file}")
                     add_test(NAME "obfuscation_${mode}_${sample}" COMMAND "${executable}")
                     set_tests_properties("obfuscation_${mode}_${sample}" PROPERTIES
-                        TIMEOUT 30 WORKING_DIRECTORY "${sample_dir}")
+                        TIMEOUT 30 LABELS full WORKING_DIRECTORY "${sample_dir}")
                 endforeach()
                 add_test(NAME "obfuscation_${mode}"
                     COMMAND mergen_v2_rewrite_smoke_tests
                         "${obfuscation_source_dir}" "${obfuscation_binary_dir}"
                         "${CMAKE_CURRENT_BINARY_DIR}/obfuscation_plain")
                 set_tests_properties("obfuscation_${mode}" PROPERTIES
-                    TIMEOUT 300 WORKING_DIRECTORY "${obfuscation_binary_dir}")
+                    TIMEOUT 300 LABELS full WORKING_DIRECTORY "${obfuscation_binary_dir}")
             endforeach()
             add_custom_target(mergen_v2_obfuscation_samples ALL DEPENDS ${obfuscation_outputs})
             add_dependencies(mergen_v2_rewrite_smoke_tests mergen_v2_obfuscation_samples)
@@ -342,6 +361,7 @@ if(WIN32)
         add_test(NAME cpp_imports
             COMMAND mergen_v2_cpp_imports_tests "${rewrite_smoke_binary_dir}")
         set_tests_properties(cpp_imports PROPERTIES
+            LABELS fast
             WORKING_DIRECTORY "${cpp_imports_working_directory}")
     endif()
 endif()

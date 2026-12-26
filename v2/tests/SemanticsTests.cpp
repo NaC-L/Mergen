@@ -7,6 +7,7 @@
 #include "mergen/v2/LiftService.hpp"
 
 #include "support/PeFixtureBuilder.hpp"
+#include "support/TestJit.hpp"
 #include "support/TestSupport.hpp"
 
 #include <llvm/AsmParser/Parser.h>
@@ -412,7 +413,7 @@ public:
       return std::nullopt;
     }
 
-    auto jit = llvm::orc::LLJITBuilder().create();
+    auto jit = mergen::v2::test::createTestJit();
     if (!jit) {
       error = "JIT creation failed: " + llvm::toString(jit.takeError());
       return std::nullopt;

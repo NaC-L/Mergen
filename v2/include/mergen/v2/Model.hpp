@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <variant>
+#include <string>
 #include <vector>
 
 namespace mergen::v2 {
@@ -79,6 +80,15 @@ struct LiftOptions {
   // image bytes that specialization resolved (ADR 0013).
   // Guarded mode already keeps loops, so this changes nothing there.
   bool prefer_loops = false;
+  // The caller asserts that memory addressed from the entry RSP never overlaps
+  // the PE image (ADR 0013). Stores to one then keep known values in the other;
+  // Static mode forwards those values without a runtime check.
+  bool stack_outside_image = false;
+  // Static flat lifts only: names of writable PE sections that belong to the
+  // lifted code alone, such as a protector's VM data (ADR 0013). They hold
+  // their file bytes at entry, and nothing reads them, or the stack below the
+  // entry RSP, once the lifted code exits. Implies stack_outside_image.
+  std::vector<std::string> private_sections;
   // Native-observed destinations, guarded against actual guest targets.
   // An empty profile preserves ordinary lifting and unknown-target handoff.
   std::map<Va, std::vector<Va>> dispatch_targets;

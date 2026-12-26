@@ -39,6 +39,9 @@ struct RecoveryEvent {
 struct RecoveryReport {
   Va entry;
   LiftOptions options;
+  // With LiftOptions::private_sections: writes to private memory were dropped.
+  // False when some access could not be told apart from private memory.
+  bool private_memory_removed = false;
   std::vector<GuestAddressMapping> instructions;
   std::vector<RecoveryEvent> events;
 };

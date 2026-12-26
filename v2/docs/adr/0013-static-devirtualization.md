@@ -33,6 +33,45 @@ prove the accessed ranges disjoint. Possible aliases invalidate them. Constant
 conditional stores take only their selected effect; unknown conditions
 invalidate only the possibly written range using facts that dominate the merge.
 
+`LiftOptions::stack_outside_image` (CLI `--stack-outside-image`, off by default)
+adds one caller assertion: memory addressed from the entry RSP never overlaps
+the PE image. Tracked values in one then survive stores to the other. Without
+it, a store to an absolute image address, such as a VM context in a data
+section, forgets every saved stack value, because the entry RSP is unknown.
+The assertion covers only absolute ranges inside `SizeOfImage` and bases derived
+from the entry RSP by constant offsets and alignment. Stores through any other
+pointer still invalidate both, and an RSP reloaded after a runtime join does not
+qualify. The lift is unsound if the guest runs on a stack inside the image. The
+option does not change which image bytes are trusted. It also applies in Guarded
+mode, where the existing mismatch guards still check every forwarded value.
+
+`LiftOptions::private_sections` (CLI `--private-section=<name>[,<name>...]`,
+empty by default) names writable sections that belong to the lifted code alone,
+such as a protector's VM data. It needs Static mode and flat memory without host
+calls; anything else, or a name without a writable section, fails with
+`lift.invalid_options`. It implies `stack_outside_image`. The caller asserts
+that, for each call:
+
+- The sections hold their file bytes at entry, except loader-initialized ranges.
+- Nothing reads the sections, or the stack below the entry RSP, after the lifted
+  code exits. This includes exits other than a return, so an unfinished lift
+  cannot be resumed in the original code.
+- The code reaches its own stack only through addresses computed from RSP.
+
+Reads of those sections, including atomic ones, then use the file bytes without
+a mismatch guard until a store on that path may have changed them. A store whose
+address is only known to lie within a small range forgets that range; any other
+unknown store brings the guards back for the rest of the path.
+
+The optimizer then moves the private memory that is written into allocas, and
+LLVM deletes whatever only maintained it. This is all or nothing: if one access
+may or may not touch private memory, no write is dropped. `private_memory_removed`
+in the CLI response and recovery report says whether it happened. A slot chosen
+at runtime among at most eight known ones becomes a choice between fixed slots,
+so that it does not keep the whole copy in memory. The section name is
+explicit because protectors keep their data and code in separate sections, so
+nothing in the image tells VM data from the program's own globals.
+
 ADR 0017 runtime headers discard old conditional constraints and arbitrary
 pre-loop store/image history, keeping `image_memory_unknown=true`. Static mode
 alone continues to trust eligible readable, non-writable, file-backed image
@@ -67,6 +106,36 @@ IAT reads are never folded from ordinal/name lookup file bytes, regardless of se
 
 Static mode first tries join-free path-sensitive lifting for completed direct graphs with the full limits, unrolling concrete loops such as VM dispatch over read-only image bytecode. Graphs containing a direct CALL also permit the bounded runtime-join retries (ADR 0017), preserving exact shadow-return contexts around inner runtime loops instead of merging shared-callee RET dispatch. No-CALL graphs still request only join-free specialization. Any path failure falls back to the already-complete, guard-free direct graph. Guarded mode keeps the direct fast path.
 
+When join-free lifting leaves an indirect jump unresolved, or exhausts its
+limits and runtime joins then fail or leave one, Static mode without
+`recover_dispatch` or a dispatch profile makes one last attempt that merges
+branch arms; for join-free lifting this needs runtime joins to be allowed. Its result is
+used only if it resolves every jump or the runtime joins produced nothing.
+Obfuscators branch on leftover register values and rejoin a few
+instructions later, which doubles the paths each time. For an undecided
+conditional branch, a bounded decode-ahead finds the first address that all of
+its paths reach; it only chooses where to join. Values equal on every arrival
+are kept, equal expressions are recomputed, differing constants become a select
+on the branch condition, and other values become phis. A memory range not known
+on every arrival becomes unknown and never reads as original image bytes. A
+later branch on the same condition recovers the selected values. A store to one
+of at most 16 known addresses forgets only those.
+
+Addresses, jump targets and predicates in this attempt often mention unknown
+register values that cancel out. They are evaluated as exact linear forms modulo
+2^width over unknowns: OR and XOR are rewritten through AND, complements and XOR
+chains have one normal form, and equal ANDs share a name. A value counts as
+known only when every unknown cancels, for each combination of merged choices
+(at most 256 combinations, 16 results, 8,192 nodes and 64 terms). This proves
+identities and never samples. A proven address is replaced by its constant.
+
+This attempt also handles spin locks. A compare-exchange on an unmodified image
+location, whose comparand equals the initial bytes there, continues as
+successful; any other old value exits with `SpeculationMismatch` before the
+instruction. That exit is precise because a failed exchange changes no memory.
+A contended lock therefore returns to the host instead of spinning. Apart from
+this comparison, image bytes still never supply an atomic old value.
+
 `LiftOptions::prefer_loops` (CLI `--prefer-loops`, off by default) also lifts
 and optimizes that direct graph after a successful path lift. The direct graph
 is returned when it has no unresolved exit (a handoff other than the ordinary
@@ -79,6 +148,11 @@ expansion can make the devirtualized form the larger one. Bytecode built only
 from stored immediates is not covered by the image rule. The option costs a
 second lift and optimization, and has no effect in Guarded mode or when no
 direct graph was completed.
+
+With flat memory, Static mode's optimizer turns atomic operations into plain
+accesses, because the caller already guarantees exclusive memory; `raw_ir` keeps
+them. It also repeats dead-store elimination, up to eight rounds, because one
+round stops after a fixed amount of work that long traces exceed.
 
 Both modes produce `raw_ir`, `optimized_ir`, and a typed `RecoveryReport`. The
 optimized text is verified after an LLVM O2 per-module pipeline and is written
@@ -102,6 +176,49 @@ replaces value uses without merging memory reads or changing independent
 guest-flag computations. Finite-state dispatcher recovery and scalar cleanup
 follow; the resulting module is verified.
 
+In Static mode a second simplifier runs before that one, with the linear forms
+that the merged attempt uses for addresses. It gives every integer value a form
+and replaces the value by a constant, by an earlier value with the same form, or
+by a new expression with fewer operations than would disappear. Rotations
+distribute over XOR and combine, masks and zero extensions that do not matter
+are dropped, and only the low bits of a rotation amount count. Phis and selects
+are looked through when all sides agree under the branch conditions that lead to
+them, so a branch that only chose between equal results becomes dead. Poison
+flags are dropped first, and a value that can still be poison never replaces
+another one. Both simplifiers repeat while the function gets smaller, at most 64
+rounds. Values proven equal are always equal; a form over 48 terms is given up.
+A sum whose halves share no bit, like `w * (2^32 + 1)` for a 32-bit `w`, counts
+as their XOR when that lets something cancel.
+
+A VM can pick a slot, the key of its contents, and how they are encoded with one
+branch, so no single choice cancels. The simplifier therefore also runs the
+function on up to 1,024 made-up inputs and notes which constant or earlier value
+each value always equaled. That only picks what to prove; nothing is replaced
+because inputs agreed. There are two proofs:
+
+- Two values made of the same few leaves by sums, bitwise operations, left
+  shifts and casts are compared one bit at a time from the lowest, for every
+  carry that can reach it.
+- Otherwise the claim is followed backwards through the function. A phi becomes
+  what the edge taken supplies, the branch taken there becomes a fact, and an
+  undecided choice or bit is tried both ways. The claim holds when both sides
+  get the same form, or the facts contradict each other, on every path. Answers
+  are remembered per block with only the facts they needed, so the work grows
+  with the length of the function and not with its number of paths.
+
+Two forms that are spelled differently still count as the same when their
+difference is a sum of bitwise combinations of at most four unknowns that is
+zero with each unknown all zeros or all ones. That decides every other input
+too. It is checked separately for each range of bits that masks and zero
+extensions leave.
+
+A claim that reaches a loop is given up, as is one that needs too much work, and
+a function has a limit for all its proofs together. Switches with up to four
+cases become branches first, so that they provide conditions.
+
+Finite-state dispatchers are not threaded once private memory is removed:
+threading copies blocks for each state, which hides that the copies agree.
+
 The `deobfuscation` CTest checks every `rewrite_smoke` sample against native
 execution in one `--static --flat --live-out=rax` lift; `cpp_virtual_dispatch`
 adds `--recover-dispatch` because its call target is runtime data. The four MBA
@@ -116,4 +233,4 @@ not establish devirtualization of arbitrary runtime bytecode or arbitrary MBA.
 
 Static output is only sound when the caller meets the assumptions above. It is not a safe default for an arbitrary loaded PE. Static mode does not resolve targets it cannot bound, add instruction semantics, or raise resource limits. Resource-exhausted indirect-graph path lifting may emit complete runtime loop joins under ADR 0017; lost indirect bounds retain precise host handoffs, not full devirtualization. Guarded mode remains the default and preserves callback/fault/mismatch semantics.
 
-KnownBits and LLVM instruction simplification may fold branch predicates and known integer expressions before path forks or finite-target routing. Predicates they leave undecided are folded only by the ADR 0008 bounded-input evaluation; no solver is invoked and no candidate is guessed.
+KnownBits and LLVM instruction simplification may fold branch predicates and known integer expressions before path forks or finite-target routing. Predicates they leave undecided are folded only by the ADR 0008 bounded-input evaluation; no solver is invoked and no candidate is guessed. The sampled inputs above only suggest what the optimizer then proves.

@@ -60,6 +60,9 @@ struct Atom {
 
 Atom bitwiseAtom(unsigned opcode, llvm::Value* left, llvm::Value* right,
                  llvm::Value* original = nullptr) {
+  if (opcode == llvm::Instruction::And && llvm::isa<llvm::ConstantInt>(left)) {
+    std::swap(left, right);
+  }
   return {opcode, left, right, original};
 }
 
@@ -256,7 +259,7 @@ unsigned demandedComplementWidth(llvm::Value* shared, unsigned width) {
 }
 
 bool cancelComplementOffset(LinearForm& form) {
-  if (!form.changed || form.constant.isZero()) {
+  if (form.constant.isZero()) {
     return true;
   }
   for (unsigned index = 0; index < form.terms.size(); ++index) {
@@ -281,6 +284,53 @@ bool cancelComplementOffset(LinearForm& form) {
     return form.insert(bitwiseAtom(llvm::Instruction::Xor, base, inverse), -term.coefficient);
   }
   return true;
+}
+
+// After collecting a sum the fields need not be adjacent. With a common
+// scale, disjoint fields add without carrying and a subset subtracts without
+// borrowing. In either case the surviving bits are the XOR of the masks.
+void mergeMaskedFields(LinearForm& form, Budget& budget) {
+  for (auto& field : form.terms) {
+    if (field.coefficient.isZero() || field.atom.opcode != llvm::Instruction::And) {
+      continue;
+    }
+    auto* mask = llvm::dyn_cast<llvm::ConstantInt>(field.atom.right);
+    if (!mask) {
+      continue;
+    }
+    for (auto& other : form.terms) {
+      if (!budget.step()) {
+        return;
+      }
+      if (&field == &other || other.coefficient.isZero() ||
+          other.atom.opcode != llvm::Instruction::And || field.atom.left != other.atom.left) {
+        continue;
+      }
+      const auto* other_mask = llvm::dyn_cast<llvm::ConstantInt>(other.atom.right);
+      if (!other_mask) {
+        continue;
+      }
+      const auto& a = mask->getValue();
+      const auto& b = other_mask->getValue();
+      if (!(field.coefficient == other.coefficient && !a.intersects(b)) &&
+          !(field.coefficient == -other.coefficient && b.isSubsetOf(a))) {
+        continue;
+      }
+      form.changed = true;
+      other.coefficient.clearAllBits();
+      const auto bits = a ^ b;
+      if (bits.isZero()) {
+        field.coefficient.clearAllBits();
+        break;
+      }
+      if (bits.isAllOnes()) {
+        field.atom = atom(field.atom.left);
+        break;
+      }
+      mask = llvm::ConstantInt::get(mask->getContext(), bits);
+      field.atom = bitwiseAtom(llvm::Instruction::And, field.atom.left, mask);
+    }
+  }
 }
 
 bool normalize(LinearForm& form, Budget& budget) {
@@ -355,13 +405,18 @@ bool normalize(LinearForm& form, Budget& budget) {
       }
     }
     if (!matched) {
-      return cancelComplementOffset(form);
+      mergeMaskedFields(form, budget);
+      return true;
     }
   }
   return false;
 }
 
-llvm::Value* emit(const LinearForm& form, llvm::IRBuilder<>& builder) {
+llvm::Value* emit(LinearForm& form, llvm::IRBuilder<>& builder) {
+  // Both signature synthesis and arithmetic normalization can leave an offset.
+  if (!cancelComplementOffset(form)) {
+    return nullptr;
+  }
   auto* type = llvm::IntegerType::get(builder.getContext(), form.width);
   llvm::Value* result = nullptr;
   for (const auto& term : form.terms) {
@@ -421,14 +476,12 @@ struct BitwiseSignature {
         return truth;
       }
     }
-    if (auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
-      // A nonuniform word mask would require a different signature per bit.
-      if (!constant->isZero() && !constant->isMinusOne()) {
-        return std::nullopt;
+    const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value);
+    if (constant) {
+      if (constant->isZero() || constant->isMinusOne()) {
+        return constant->isZero() ? Truth{0} : Truth{0xff};
       }
-      return constant->isZero() ? Truth{0} : Truth{0xff};
-    }
-    if (!llvm::isa<llvm::Instruction, llvm::Argument>(value)) {
+    } else if (!llvm::isa<llvm::Instruction, llvm::Argument>(value)) {
       return std::nullopt;
     }
     const Atom expression = atom(value);
@@ -447,15 +500,24 @@ struct BitwiseSignature {
                                    [](const llvm::Use& use) { return undefined(use.get()); })) {
       return std::nullopt;
     }
-    const auto found = std::find(leaves.begin(), leaves.end(), value);
-    const auto index = static_cast<unsigned>(found - leaves.begin());
-    if (found == leaves.end()) {
-      if (leaves.size() == signature_leaves) {
-        return std::nullopt;
+    for (unsigned i = 0; i < leaves.size(); ++i) {
+      if (leaves[i] == value) {
+        return variable(i);
       }
-      leaves.push_back(value);
+      // A nonuniform mask is a symbolic input: an identity valid for either
+      // bit holds at every position. Its exact complement uses the same input.
+      if (constant) {
+        const auto* mask = llvm::dyn_cast<llvm::ConstantInt>(leaves[i]);
+        if (mask && mask->getValue() == ~constant->getValue()) {
+          return static_cast<Truth>(~variable(i));
+        }
+      }
     }
-    return variable(index);
+    if (leaves.size() == signature_leaves) {
+      return std::nullopt;
+    }
+    leaves.push_back(value);
+    return variable(leaves.size() - 1);
   }
 
   static Truth apply(unsigned opcode, Truth left, Truth right) {
@@ -514,6 +576,10 @@ std::optional<LinearForm> simplifySignature(llvm::BinaryOperator& root,
         signature[row] += term.coefficient;
       }
     }
+  }
+  // A single bitwise operation on two distinct inputs is already minimal.
+  if (proof.leaves.size() == 2 && proof.cache.size() == 1 && proof.cache.front().first == &root) {
+    return std::nullopt;
   }
   // The all-one word is -1. Subtracting the row-zero coefficient from
   // every row moves the uniform bitwise contribution into the offset.
@@ -981,7 +1047,7 @@ bool simplifyMbaExpressions(llvm::Function& function) {
           llvm::IRBuilder<> builder(&root);
           builder.SetCurrentDebugLocation(root.getDebugLoc());
           if (sum || bitwise) {
-            if (const auto simpler = simplifySignature(binary, form, work)) {
+            if (auto simpler = simplifySignature(binary, form, work)) {
               replacement = emit(*simpler, builder);
             } else if (sum) {
               if (const auto product = simplifyProducts(form, work)) {

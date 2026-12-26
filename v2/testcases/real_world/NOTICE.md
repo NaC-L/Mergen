@@ -10,10 +10,10 @@ These fixtures are not production cryptography or supported upstream APIs.
 
 CMake builds every `.c` file at `/Od` and `/O2` when Windows and `clang-cl` are
 available, preserving a separate executable, object, and linker map for each
-source/configuration. `real_world_od` and `real_world_o2` reuse
+source/configuration. The `real_world_<od|o2>_<source-stem>_lift` CTests reuse
 `tests/RewriteSmokeTests.cpp` to compare native and lifted results for inputs
-1, 2, 5, 10, and 31. The per-source
-`real_world_<od|o2>_<source-stem>` CTests run the standalone vector checks.
+1, 2, 5, 10, and 31. The matching CTests without `_lift` run the standalone
+vector checks.
 Neither a vector check nor agreement on these inputs proves correctness for all
 inputs or complete devirtualization of unrelated programs.
 

@@ -82,6 +82,10 @@ a last resort when no node-local proof succeeds. Empty/inconsistent, poisoned,
 or over-budget analysis remains unknown; RET's existing unconstrained evaluator
 is unchanged.
 
+LLVM's KnownBits stops six operations deep. A predicate it leaves undecided is
+analyzed again over its whole integer expression, limited to 1,024 nodes and
+depth 256; anything unsupported or over budget contributes unknown bits.
+
 A conditional-branch predicate left undecided by LLVM simplification/KnownBits
 is evaluated concretely under every combination of its bounded inputs
 (AND-masked values, at most 16 combinations and 64 nonconstant nodes). Integer

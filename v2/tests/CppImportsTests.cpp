@@ -3,6 +3,7 @@
 #include "mergen/v2/Decoder.hpp"
 #include "mergen/v2/LiftService.hpp"
 #include "mergen/v2/PeImage.hpp"
+#include "support/TestJit.hpp"
 #include "support/TestSupport.hpp"
 
 #include <llvm/AsmParser/Parser.h>
@@ -281,7 +282,7 @@ std::optional<Compiled> compile(const std::string& ir, std::string& error) {
     error = "IR parse failed: " + parse_error.getMessage().str();
     return std::nullopt;
   }
-  auto jit = llvm::orc::LLJITBuilder().create();
+  auto jit = mergen::v2::test::createTestJit();
   if (!jit) {
     error = "JIT creation failed: " + llvm::toString(jit.takeError());
     return std::nullopt;

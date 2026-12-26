@@ -16,6 +16,7 @@
 
 #include "support/LiftedExecution.hpp"
 #include "support/PeFixtureBuilder.hpp"
+#include "support/TestJit.hpp"
 #include "support/TestSupport.hpp"
 
 #include <llvm/ADT/StringRef.h>
@@ -343,6 +344,7 @@ std::optional<Lifted> expectLifted(const CliRun& run, const fs::path& directory,
   ok &= expect(response->getInteger("lift_us").value_or(-1) >= 0,
                context + ": lift_us is a non-negative integer");
   ok &= expect(response->getInteger("mapped_instructions").value_or(-1) >= 0 &&
+                   response->getInteger("optimized_instructions").value_or(0) > 0 &&
                    response->getArray("reported_exit_codes") != nullptr &&
                    response->getObject("options") != nullptr &&
                    response->getObject("limits") != nullptr,
@@ -380,9 +382,12 @@ bool expectDefaultOptions(const llvm::json::Object& response, const std::string&
                    options.getBoolean("host_calls") == std::optional<bool>(false) &&
                    options.getBoolean("recover_dispatch") == std::optional<bool>(false) &&
                    options.getBoolean("prefer_loops") == std::optional<bool>(false) &&
+                   options.getBoolean("stack_outside_image") == std::optional<bool>(false) &&
+                   texts(options, "private_sections").empty() &&
+                   options.getBoolean("private_memory_removed") == std::optional<bool>(false) &&
                    options.getInteger("dispatch_profile_pairs") ==
                        std::optional<std::int64_t>(0) &&
-                   options.size() == 7,
+                   options.size() == 10,
                context + ": reports default options: " + compact(options));
   ok &= expect(texts(options, "live_out") == kAllLiveFields,
                context + ": default live_out lists every field in ABI order: " +
@@ -471,7 +476,8 @@ bool testCombinedOptions(Harness& harness) {
   const fs::path leaf = directory / "all options";
   const auto combined = expectLifted(
       harness.run({"--static", "--flat", "--host-calls", "--recover-dispatch",
-                   "--prefer-loops", "--live-out=rip,rax", "--max-instructions=64",
+                   "--prefer-loops", "--stack-outside-image", "--live-out=rip,rax",
+                   "--max-instructions=64",
                    "--max-bytes=18446744073709551615", "--output-dir=" + utf8(leaf), "--json",
                    utf8(directory / "input.pe"), kEntry}),
       leaf, "combined options");
@@ -483,6 +489,7 @@ bool testCombinedOptions(Harness& harness) {
                      options.getBoolean("host_calls") == std::optional<bool>(true) &&
                      options.getBoolean("recover_dispatch") == std::optional<bool>(true) &&
                      options.getBoolean("prefer_loops") == std::optional<bool>(true) &&
+                     options.getBoolean("stack_outside_image") == std::optional<bool>(true) &&
                      options.getInteger("dispatch_profile_pairs") ==
                          std::optional<std::int64_t>(0),
                  "combined options are reported as effective: " + compact(options));
@@ -582,6 +589,12 @@ bool testStructuredErrors(Harness& harness) {
       {"empty --output-dir",
        {"--json", "--output-dir=", "input.pe", kEntry},
        "cli", "cli.invalid_output_dir", "0x0"},
+      {"empty private section name",
+       {"--json", "--private-section=.vm,", "input.pe", kEntry},
+       "cli", "cli.invalid_arguments", "0x0"},
+      {"unknown private section",
+       {"--json", "--static", "--flat", "--private-section=.vm", "input.pe", kEntry},
+       "lift", "lift.invalid_options", kEntry},
       {"invalid entry", {"--json", "input.pe", "0x"}, "cli", "cli.invalid_entry_va", "0x0"},
       {"missing input", {"--json", "missing.pe", kEntry}, "io", "io.read_failed", kEntry},
       {"bad PE", {"--json", "bad.pe", kEntry}, "pe", "pe.invalid_dos_signature", ""},
@@ -1101,7 +1114,7 @@ int runV1Ir(int argc, char** argv) {
   }
   builder.CreateRet(builder.CreateCall(lifted, arguments));
 
-  auto jit = llvm::orc::LLJITBuilder().create();
+  auto jit = mergen::v2::test::createTestJit();
   if (!jit) {
     std::cerr << "JIT creation: " << llvm::toString(jit.takeError()) << '\n';
     return 3;

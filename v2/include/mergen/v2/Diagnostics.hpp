@@ -58,6 +58,7 @@ enum class DiagnosticCode {
   LiftAddressOverflow,
   LiftInstructionLimitExceeded,
   LiftByteLimitExceeded,
+  LiftInvalidOptions,
 
   IrEmptyFunction,
   IrEntryMismatch,
@@ -166,6 +167,8 @@ constexpr std::string_view codeName(DiagnosticCode code) {
     return "lift.instruction_limit_exceeded";
   case DiagnosticCode::LiftByteLimitExceeded:
     return "lift.byte_limit_exceeded";
+  case DiagnosticCode::LiftInvalidOptions:
+    return "lift.invalid_options";
   case DiagnosticCode::IrEmptyFunction:
     return "ir.empty_function";
   case DiagnosticCode::IrEntryMismatch:

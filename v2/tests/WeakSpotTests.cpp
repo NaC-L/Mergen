@@ -524,6 +524,89 @@ std::vector<Case> cases() {
   // x*x == 7*y*y - 1 has no solution modulo 2^32, so eax is always 1.
   simplify("opaque_7y2_minus_1", "89c80fafc04489c20fafd2448d14d5000000004129d241ffca4439d0"
                                  "b8010000007505b802000000c3", 0);
+
+  // == Values that Static mode proves equal ==
+
+  // rax = ror(rol(rcx ^ rdx, 56), 56) ^ rdx = rcx
+  simplify("rotated_key_cancels", "4889c84831d048c1c03848c1c8384831d0c3", 0);
+  // if (cl & 8) x = rol(x ^ k, 56); else x += k; then the same test undoes it.
+  simplify("same_condition_undoes_encoding",
+           "4889c8f6c10874094831d048c1c038eb034801d0"
+           "f6c108740948c1c0084831d0eb034829d0c3",
+           0);
+  // Lookalikes: rotating back by 55, and testing bit 2 the second time.
+  run("rotated_key_remains", Config::Static, makePe(hex("4889c84831d048c1c03848c1c8374831d0c3")),
+      {{1, 0}, {0x8000000000000000, 0}, {1, 2}}, returns({2, 1, 4}));
+  run("different_condition_keeps_encoding", Config::Static,
+      makePe(hex("4889c8f6c10874094831d048c1c038eb034801d0"
+                 "f6c104740948c1c0084831d0eb034829d0c3")),
+      {{0, 1}, {12, 1}, {8, 0}, {4, 1}}, returns({0, 12, 0x800000000000000, 0x501}));
+  // u = c - (edx & 31); (u ^ (c + 1)) + ~(2u & 20) = edx & 31
+  simplify("bounded_value_through_masks", "4889d083e01f48c7c1f4bd0cb24829c14889c84835f5bd0cb24801c9"
+                                          "83e11448f7d14801c8c3", 1);
+  // u = ~d - ecx; (~u & m) - (u & d) = ecx, as m and d split the 33 bits of the sum.
+  simplify("complementary_masks_cover_sum", "89c848c7c1efd654b54829c148baefd654b5010000004889d04821c8"
+                                            "4831d04881e11029ab4a4829c8c3", 1);
+  // Lookalike: m lacks bit 0.
+  run("masks_miss_a_bit", Config::Static,
+      makePe(hex("89c848c7c1efd654b54829c148baeed654b5010000004889d04821c8"
+                 "4831d04881e11029ab4a4829c8c3")),
+      {{0}, {1}, {2}}, returns({0, 0, 2}));
+  // w = rol(edx, 5) + 4d39d78h. Returns rcx ^ ffffffffh if cl & 8, else
+  // rcx ^ ((w << 32) - w + ffffffffh) ^ ((w << 32) + w). The halves share no
+  // bit, so w cancels and both are equal.
+  simplify("disjoint_halves_cancel",
+           "89d0c1c00505789dd3044989c049c1e0204d89c14929c141baffffffff4d01d14901c0"
+           "4931c9f6c10874094531c04989c94d31d14c89c84c31c0c3", 1);
+  // Lookalike: w << 31 overlaps w.
+  run("overlapping_halves", Config::Static,
+      makePe(hex("89d0c1c00505789dd3044989c049c1e01f4d89c14929c141baffffffff4d01d14901c0"
+                 "4931c9f6c10874094531c04989c94d31d14c89c84c31c0c3")),
+      {{0, 0x8000000}, {5, 0x18000003}, {8, 1}},
+      returns({0x1ffffffff, 0x3fffffffa, 0xfffffff7}));
+  // rcx is encoded twice, with keys rdx and ~rdx, each time by XOR or by adding
+  // as bit 0 of rdx and bit 1 of rcx say. Bit 2 of rdx picks a copy with its key
+  // and its bit, which then decode it.
+  const std::string encode_twice =
+      "4989d149f7d1488d04114989c84931d0f6c201490f45c0"
+      "4e8d14094989c84d31c8f6c1024d0f45d0"
+      "4189d34183e3014189c841d1e84183e001f6c204490f45c2450f45d84889d1";
+  const std::string decode = "490f45c94989c04931c84829c84585db490f45c0c3";
+  simplify("joint_choice_undoes_encoding", encode_twice + decode, 0);
+  // x = rcx, encoded and decoded like that; y = (x - (x & 1)) ^ (x & 1); returns
+  // y + (y & 1). Bit 0 of that XOR needs bit 0 of x, which is the same XOR.
+  run("low_bit_of_own_xor", Config::Static,
+      makePe(hex("4889ce" + encode_twice + decode.substr(0, decode.size() - 2) +
+                 "4989c04883e6014929f04931f04c89c04883e0014c01c0c3")),
+      {{0, 1}, {5, 3}, {7, 2}, {4, 4}}, returns({0, 6, 8, 4}));
+  // r8d = (ecx >> 3) & 1; rax = rcx, encoded with rdx by XOR if r8d is 0 and by
+  // adding if it is 1; decoded by testing r8d == 0 and then r8d == 1.
+  const std::string encode_by_number = "4189c841c1e8034183e0014889c84989c94931d1488d04114585c0490f44c1"
+                                       "4989c14931d14989c24929d24585c0490f44c14183f801";
+  simplify("number_picks_decoder", encode_by_number + "490f44c2c3", 0);
+  // Lookalike: the second test is r8d == 2, which never holds.
+  run("number_picks_no_decoder", Config::Static,
+      makePe(hex("4189c841c1e8034183e0014889c84989c94931d1488d04114585c0490f44c1"
+                 "4989c14931d14989c24929d24585c0490f44c14183f802490f44c2c3")),
+      {{1, 2}, {8, 2}, {9, 1}}, returns({1, 0xa, 0xa}));
+  // Lookalike: bit 3 picks the key.
+  run("separate_choice_keeps_encoding", Config::Static, makePe(hex(encode_twice + "f6c208" + decode)),
+      {{5, 4}, {5, 12}, {5, 8}, {5, 1}}, returns({0xfffffffffffffffc, 5, 0x16, 5}));
+  // r8d = rol(ecx, 5) + 12345678h, r9 = r8 * (2^32 + 1), eax = edx & 31. If
+  // cl & 8, rax = rol(rax ^ r9, 56) and al = (rax >> 56) ^ r8b; otherwise r9 is
+  // added and r8 subtracted. Returns al, which is edx & 31 again.
+  const std::string narrow_encode =
+      "4189c841c1c0054181c0785634124d89c149c1e1204d09c189d083e01f"
+      "f6c10874094c31c848c1c038eb034c01c8f6c108";
+  simplify("narrow_value_undoes_encoding", narrow_encode + "740948c1e8384c31c0eb034c29c00fb6c0c3", 1);
+  // Lookalike: shifts back by 55.
+  run("narrow_value_keeps_encoding", Config::Static,
+      makePe(hex(narrow_encode + "740948c1e8374c31c0eb034c29c00fb6c0c3")),
+      {{0, 1}, {8, 0}, {8, 3}}, returns({1, 0x88, 0x8e}));
+  // for (eax = 1; --rcx; eax = 0): the exit test says nothing about the
+  // iteration that set eax.
+  run("loop_flag_from_earlier_iteration", Config::Static,
+      makePe(hex("b80100000048ffc9740431c0ebf7c3")), {{1}, {2}, {5}}, returns({1, 0, 0}));
   return all;
 }
 

@@ -12,7 +12,7 @@ Under the default contract every non-stack access calls a `GuestMemoryV1` callba
 
 - Guest virtual addresses are valid host addresses in the calling process for every access the lifted code performs, including the PE image at its preferred base when the code reads it.
 - No access faults. Lifted code performs no range or wrap check and never exits with `MemoryFault`. A bad address is undefined behavior in the host.
-- Atomic read-modify-write operands (XCHG, XADD, CMPXCHG, including LOCK CMPXCHG, and BTS/BTR/BTC on memory) are naturally aligned. They lower to LLVM `atomicrmw`/strong `cmpxchg` with `seq_cst` ordering and natural alignment, which x86 emits as `LOCK`-prefixed instructions. Other explicit LOCK forms remain rejected (ADR 0015).
+- Atomic read-modify-write operands (XCHG, XADD, CMPXCHG, including LOCK CMPXCHG, and BTS/BTR/BTC on memory) are naturally aligned. They lower to LLVM `atomicrmw`/strong `cmpxchg` with `seq_cst` ordering and natural alignment, which x86 emits as `LOCK`-prefixed instructions. In Static mode the optimized IR uses plain accesses instead (ADR 0013). Other explicit LOCK forms remain rejected (ADR 0015).
 - The `GuestCpuStateV1` record is not guest-addressable.
 
 In flat mode, scalar, vector, and atomic accesses dereference `inttoptr` guest addresses directly. The `GuestMemoryV1` memory callbacks, `trusted_image`, and private-stack fields are unused and may be null or zero. Host services (CPUID, RDTSC, XGETBV) still use `GuestMemoryV1`. Guarded-mode speculation guards on loads still compare the directly loaded value and exit with `SpeculationMismatch`; `--static` skips them as in ADR 0013.

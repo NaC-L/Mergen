@@ -153,6 +153,39 @@ bool writesOwnCode(const std::vector<DecodedInstruction>& instructions) {
          });
 }
 
+PrivateMemory privateMemory(const PeImage& image, const LiftOptions& options) {
+  const std::uint64_t base = image.imageBase().value;
+  PrivateMemory memory;
+  for (const PeSection& section : image.sections()) {
+    if (std::find(options.private_sections.begin(), options.private_sections.end(),
+                  section.name) != options.private_sections.end()) {
+      const std::uint64_t begin = base + section.virtual_address;
+      memory.emplace_back(
+          begin, begin + (section.virtual_size != 0 ? section.virtual_size : section.raw_size));
+    }
+  }
+  return memory;
+}
+
+// The reason private_sections cannot be used, or empty.
+std::string invalidPrivateSections(const PeImage& image, const LiftOptions& options) {
+  if (options.mode != LiftMode::Static || options.memory != MemoryModel::Flat ||
+      options.host_calls) {
+    return "private sections need static mode and flat memory without host calls";
+  }
+  constexpr std::uint32_t kSectionWritable = 0x80000000u;
+  for (const std::string& name : options.private_sections) {
+    if (std::none_of(image.sections().begin(), image.sections().end(),
+                     [&](const PeSection& section) {
+                       return section.name == name &&
+                              (section.characteristics & kSectionWritable) != 0;
+                     })) {
+      return "no writable section is named '" + name + "'";
+    }
+  }
+  return {};
+}
+
 Result<LiftResult> liftImage(const PeImage& image, Va entry, const LiftLimits& limits,
                              const LiftOptions& options, const IrEmitter& emitter,
                              const OptimizePreview& abandon = {}) {
@@ -162,6 +195,7 @@ Result<LiftResult> liftImage(const PeImage& image, Va entry, const LiftLimits& l
     }
     LiftResult result;
     result.raw_ir = std::move(emitted.value().text);
+    emitted.value().private_memory = privateMemory(image, options);
     auto optimized = emitter.optimize(std::move(emitted).value(), entry, abandon);
     if (!optimized) {
       return Result<LiftResult>::failure(std::move(optimized).error());
@@ -170,8 +204,10 @@ Result<LiftResult> liftImage(const PeImage& image, Va entry, const LiftLimits& l
     result.optimized_ir = std::move(optimized_ir.ir);
     result.optimized_instructions = optimized_ir.instruction_count;
     result.recovery = std::move(optimized_ir.recovery);
-    // Chosen here, not by the emitter, so the module metadata omits it.
+    // Not part of the module metadata, so set here for the report.
     result.recovery.options.prefer_loops = options.prefer_loops;
+    result.recovery.options.stack_outside_image = options.stack_outside_image;
+    result.recovery.options.private_sections = options.private_sections;
     result.status = LiftStatus::Complete;
     result.termination = LiftTermination::Return;
     return Result<LiftResult>::success(std::move(result));
@@ -406,6 +442,15 @@ Result<LiftResult> LiftService::lift(LiftRequest request) const {
   const auto image = PeImage::parse(std::move(request.image));
   if (!image) {
     return Result<LiftResult>::failure(image.error());
+  }
+  if (!request.options.private_sections.empty()) {
+    if (std::string reason = invalidPrivateSections(image.value(), request.options);
+        !reason.empty()) {
+      return Result<LiftResult>::failure(
+          makeError(DiagnosticStage::LiftService, DiagnosticCode::LiftInvalidOptions,
+                    request.entry, std::move(reason)));
+    }
+    request.options.stack_outside_image = true;
   }
   const LiftOptions& options = request.options;
   if (options.mode != LiftMode::Guarded || options.recover_dispatch ||

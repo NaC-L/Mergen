@@ -54,9 +54,10 @@ with the stage, code and address of the stderr line. It never names artifacts,
 even when an earlier result is still on disk. A publication reports
 `"status":"lifted"`, `"scope":"emitted_paths"`,
 `"semantic_validation":"not_run"`, the entry, the effective `options` and
-`limits`, `mapped_instructions`, `reported_exit_codes`, `lift_us`, and the
-absolute paths of the four `artifacts` (`raw_ir`, `optimized_ir`,
-`diagnostics`, `recovery`). These fields have deliberate limits:
+`limits`, `mapped_instructions`, `optimized_instructions`,
+`reported_exit_codes`, `lift_us`, and the absolute paths of the four
+`artifacts` (`raw_ir`, `optimized_ir`, `diagnostics`, `recovery`). These fields
+have deliberate limits:
 
 - `lifted` restates the completeness claim above and nothing more. No
   generated code was executed or compared with native behavior.
@@ -64,6 +65,8 @@ absolute paths of the four `artifacts` (`raw_ir`, `optimized_ir`,
   count.
 - `mapped_instructions` counts guest instructions in the recovery report, not
   instruction visits.
+- `optimized_instructions` is LLVM's own instruction count of `optimized_ir`.
+  Compare sizes with it rather than by counting lines of the text.
 - `reported_exit_codes` is the sorted set of `LiftExitCode` values that
   recovery events record: 1 for an ordinary pending `RET`, 10 or 11 for a
   handoff. A handoff is a successful lift, not an error, and the set does not

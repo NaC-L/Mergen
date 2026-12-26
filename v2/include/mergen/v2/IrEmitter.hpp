@@ -23,6 +23,9 @@ namespace mergen::v2 {
 
 class PeImage;
 
+// Guest addresses behind LiftOptions::private_sections, as [begin, end).
+using PrivateMemory = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+
 // An emitted module with the context that owns its types, plus its printed
 // form. Handing the module itself to IrEmitter::optimize avoids parsing `text`.
 struct EmittedIr {
@@ -34,6 +37,11 @@ struct EmittedIr {
   std::string text;
   // Some guest reads were replaced by, or guarded against, image bytes.
   bool used_image_bytes = false;
+  // An indirect jump had no known target, or code that uses indirect jumps
+  // reached a RET that does not return to the caller.
+  bool unresolved_exit = false;
+  // Set by the caller of emit or emitPaths; no sections means none are private.
+  PrivateMemory private_memory;
   // The module must be destroyed before its context.
   std::unique_ptr<llvm::LLVMContext> context;
   std::unique_ptr<llvm::Module> module;
