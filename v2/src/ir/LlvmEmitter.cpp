@@ -758,6 +758,14 @@ public:
         continue;
       }
       const LinearForm base = origins_[form.terms[first].first].left;
+      std::map<unsigned, LinearForm> low_bases; // By number of bits.
+      const auto agrees = [&](unsigned id, unsigned bits) {
+        const auto [found, inserted] = low_bases.try_emplace(bits);
+        if (inserted) {
+          found->second = lowBits(base, bits);
+        }
+        return same(maskedOperand(id), found->second);
+      };
       std::vector<std::pair<unsigned, llvm::APInt>> group;
       for (const auto& term : form.terms) {
         if (!masked(term.first)) {
@@ -766,7 +774,7 @@ public:
         // bitAnd() dropped what a narrower mask makes irrelevant.
         const Origin& source = origins_[term.first];
         const unsigned bits = source.right.constant.getActiveBits();
-        if (same(source.left, base) || same(lowBits(source.left, bits), lowBits(base, bits))) {
+        if (same(source.left, base) || agrees(term.first, bits)) {
           group.push_back(term);
         }
       }
@@ -1579,6 +1587,16 @@ private:
     return form;
   }
 
+  // The bits of its operand that an AND with a constant mask can use.
+  const LinearForm& maskedOperand(unsigned id) {
+    const auto [found, inserted] = masked_operands_.try_emplace(id);
+    if (inserted) {
+      const Origin& source = origins_[id];
+      found->second = lowBits(source.left, source.right.constant.getActiveBits());
+    }
+    return found->second;
+  }
+
   LinearForm rotateTerm(const LinearForm& term, unsigned amount) {
     const unsigned width = term.width();
     LinearForm base = term;
@@ -1608,6 +1626,7 @@ private:
   std::map<std::pair<LinearForm, unsigned>, unsigned> extensions_;
   std::map<std::pair<LinearForm, unsigned>, LinearForm> extended_;
   std::map<std::pair<LinearForm, unsigned>, LinearForm> truncated_;
+  std::unordered_map<unsigned, LinearForm> masked_operands_; // By unknown.
   std::vector<unsigned> origin_bits_; // By unknown.
   std::vector<llvm::KnownBits> known_; // By unknown.
   std::set<std::pair<LinearForm, unsigned>> splitting_; // XORs bitAnd() is splitting.
