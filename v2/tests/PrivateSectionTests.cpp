@@ -464,6 +464,21 @@ join:
        "  br i1 %agrees, label %rest, label %impossible\n"
        "impossible:\n  store i64 917, ptr %p\n  br label %rest\n"
        "rest:\n", 4},
+      {"contradictory switch", "  store i64 %plain2, ptr %q\n",
+       "  store i64 %plain2, ptr %q\n  %state.byte = zext i1 %mode.first to i8\n"
+       "  switch i8 %state.byte, label %impossible [\n    i8 0, label %rest\n"
+       "    i8 1, label %rest\n    i8 -1, label %impossible\n  ]\n"
+       "impossible:\n  store i64 917, ptr %p\n  br label %rest\n"
+       "rest:\n", 4},
+      {"one bit tested in two forms", "  store i64 %plain2, ptr %q\n",
+       "  store i64 %plain2, ptr %q\n  %bit.wide = and i64 %flags, 8\n"
+       "  %bit.set = icmp ne i64 %bit.wide, 0\n"
+       "  br i1 %bit.set, label %chosen, label %rest\n"
+       "chosen:\n  %flags.low = trunc i64 %flags to i8\n  %flags.moved = lshr i8 %flags.low, 3\n"
+       "  %bit.low = and i8 %flags.moved, 1\n  %bit.clear = icmp eq i8 %bit.low, 0\n"
+       "  br i1 %bit.clear, label %impossible, label %rest\n"
+       "impossible:\n  store i64 917, ptr %p\n  br label %rest\n"
+       "rest:\n", 4},
       {"store behind a possible branch", "  store i64 %plain2, ptr %q\n",
        "  store i64 %plain2, ptr %q\n  br i1 %mode.second, label %rest, label %possible\n"
        "possible:\n  store i64 %plain1, ptr %p\n  br label %rest\n"
@@ -475,6 +490,16 @@ join:
        "  br i1 %raw.bit, label %odd, label %even\n"
        "odd:\n  store i64 3, ptr %scratch\n  br label %even\n"
        "even:\n  %c1 = load i64, ptr %p\n", 4},
+      {"encoded bytes that choose between equal sums", "  %c1 = load i64, ptr %p\n",
+       "  %raw = load i32, ptr %p\n  %raw.bit = trunc i32 %raw to i1\n"
+       "  br i1 %raw.bit, label %odd, label %even\n"
+       "odd:\n  %odd.low = trunc i64 %y to i32\n  %odd.wide = zext i32 %odd.low to i64\n"
+       "  %odd.sum = add nuw i64 %odd.wide, 5\n  br label %met\n"
+       "even:\n  %even.low = trunc i64 %y to i32\n  %even.wide = zext i32 %even.low to i64\n"
+       "  %even.sum = add i64 %even.wide, 5\n  br label %met\n"
+       "met:\n  %sum = phi i64 [ %odd.sum, %odd ], [ %even.sum, %even ]\n"
+       "  %sum.out = getelementptr i64, ptr %state, i64 5\n  store i64 %sum, ptr %sum.out\n"
+       "  %c1 = load i64, ptr %p\n", 5},
       {"encoded bytes that decide a visible write", "  %c1 = load i64, ptr %p\n",
        "  %raw = load i32, ptr %p\n  %raw.bit = trunc i32 %raw to i1\n"
        "  br i1 %raw.bit, label %odd, label %even\n"
@@ -553,7 +578,7 @@ join:
     if (!optimized) {
       return false;
     }
-    for (std::uint64_t flags = 0; flags < 8; ++flags) {
+    for (std::uint64_t flags = 0; flags < 16; ++flags) {
       for (const std::uint64_t x : {0ULL, 0x8000000000047261ULL, 0xffffffffffffffffULL}) {
         GuestCpuStateV1 state{};
         state.gpr[1] = x;

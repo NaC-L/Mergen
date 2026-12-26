@@ -49,7 +49,7 @@ constexpr Path always = 1;
 class Paths {
 public:
   Path atom() {
-    if (atoms_ == 512) {
+    if (atoms_ == 4096) {
       failed = true;
       return never;
     }
@@ -76,12 +76,14 @@ public:
 
 private:
   using Node = std::tuple<unsigned, Path, Path>;
+  static constexpr std::size_t max_nodes = 1'000'000;
+  static constexpr std::size_t max_applications = 4'000'000;
 
   Path node(unsigned atom, Path no, Path yes) {
     if (no == yes) {
       return no;
     }
-    if (nodes_.size() == 32768) {
+    if (nodes_.size() == max_nodes) {
       failed = true;
       return never;
     }
@@ -106,7 +108,7 @@ private:
     if (const auto found = applications_.find(key); found != applications_.end()) {
       return found->second;
     }
-    if (failed || applications_.size() == 131072) {
+    if (failed || applications_.size() == max_applications) {
       failed = true;
       return never;
     }
@@ -116,7 +118,7 @@ private:
     const unsigned atom = std::max(a, b);
     const Path no = combine(a == atom ? lo : left, b == atom ? low : right, disjunction);
     const Path yes = combine(a == atom ? hi : left, b == atom ? high : right, disjunction);
-    if (applications_.size() >= 131072) {
+    if (applications_.size() >= max_applications) {
       failed = true;
       return never;
     }
@@ -357,6 +359,7 @@ private:
     Value* plain;
     Value* data; // Null when the decoded arms read different data.
     bool zero_test;
+    Path proven; // Where the expression is known to yield that.
   };
 
   template <typename T> void add(Choices<T>& choices, T value, Path path) {
@@ -380,6 +383,8 @@ private:
   }
   const Choices<Value*>& values(Value* value, unsigned depth = 0);
   Path condition(Value* value, unsigned depth = 0);
+  Value* representative(Value* value);
+  Path bitSet(Value* value, unsigned bit);
   Path equal(Value* left, Value* right);
   Path compare(ICmpInst& cmp, Value* left, Value* right);
   Choices<std::uint64_t> offsets(Value* pointer, unsigned depth = 0);
@@ -389,8 +394,9 @@ private:
   bool foldInverse(StoreInst& store, const Choices<Value*>& arms,
                    const Choices<std::uint64_t>& offsets, Choices<Origin>& memory, Path reach);
   Choices<Inverse> inverses(Value* value);
-  void observeInverse(Instruction& instruction, Path reach);
+  void observeInverse(Instruction& instruction);
   Path matchInverse(const Inverse& inverse, const Encoding& encoding, unsigned result_bits);
+  Path usedOn(const Use& use, bool by_inverses, unsigned depth = 0);
   void copyPlainValues();
   Value* plainPointer(Value* pointer);
   Value* plainValue(Value* value);
@@ -405,7 +411,7 @@ private:
     return a < b + m && b < a + n;
   }
   bool budget(unsigned depth = 0) {
-    if (depth > 128 || work_ == 262144) {
+    if (depth > 128 || work_ == 2'000'000) {
       paths_.failed = true;
     } else {
       ++work_;
@@ -424,7 +430,9 @@ private:
   DenseMap<Value*, Choices<Value*>> alternatives_;
   DenseMap<Value*, Path> conditions_;
   DenseMap<Value*, unsigned> numbers_;
+  std::map<std::tuple<unsigned, Type*, Value*, Value*>, Value*> operations_;
   DenseMap<std::pair<unsigned, unsigned>, Path> equalities_;
+  DenseMap<std::pair<Value*, unsigned>, Path> bits_;
   DenseMap<BasicBlock*, Choices<Origin>> memories_;
   DenseMap<BasicBlock*, Path> reached_;
   DenseMap<StoreInst*, Choices<Encoding>> encodings_;
@@ -495,14 +503,65 @@ const Choices<Value*>& SlotProof::values(Value* value, unsigned depth) {
   return alternatives_.try_emplace(value, std::move(result)).first->second;
 }
 
+// One of the operations that compute the same from the same operands. Blocks
+// that do not dominate each other can each have their own.
+Value* SlotProof::representative(Value* value) {
+  auto* const op = dyn_cast<Instruction>(value);
+  if (op == nullptr || !isa<BinaryOperator, CastInst>(op)) {
+    return value;
+  }
+  Value* const second = op->getNumOperands() > 1 ? op->getOperand(1) : nullptr;
+  return operations_
+      .try_emplace({op->getOpcode(), op->getType(), op->getOperand(0), second}, value)
+      .first->second;
+}
+
+// Whether a bit is set. The same bit is often tested masked, narrowed or shifted.
+Path SlotProof::bitSet(Value* value, unsigned bit) {
+  bool inverted = false;
+  while (auto* const op = dyn_cast<Instruction>(value)) {
+    if (isa<TruncInst, ZExtInst>(op)) {
+      if (!op->getOperand(0)->getType()->isIntegerTy() ||
+          bit >= op->getOperand(0)->getType()->getIntegerBitWidth()) {
+        break;
+      }
+    } else {
+      const auto* const constant =
+          isa<BinaryOperator>(op) ? dyn_cast<ConstantInt>(op->getOperand(1)) : nullptr;
+      if (constant == nullptr) {
+        break;
+      }
+      const APInt& operand = constant->getValue();
+      const unsigned bits = operand.getBitWidth();
+      if (op->getOpcode() == Instruction::Xor) {
+        inverted ^= operand[bit];
+      } else if (op->getOpcode() == Instruction::LShr && operand.ult(bits - bit)) {
+        bit += static_cast<unsigned>(operand.getZExtValue());
+      } else if (op->getOpcode() == Instruction::Shl && operand.ule(bit)) {
+        bit -= static_cast<unsigned>(operand.getZExtValue());
+      } else if (!(op->getOpcode() == Instruction::And && operand[bit]) &&
+                 !(op->getOpcode() == Instruction::Or && !operand[bit])) {
+        break;
+      }
+    }
+    value = op->getOperand(0);
+  }
+  const auto [found, inserted] = bits_.try_emplace({representative(value), bit}, never);
+  if (inserted) {
+    found->second = paths_.atom();
+  }
+  return inverted ? paths_.negate(found->second) : found->second;
+}
+
 Path SlotProof::equal(Value* left, Value* right) {
+  left = representative(left);
+  right = representative(right);
   if (left == right) {
     return always;
   }
   if (isa<ConstantInt>(left)) {
     std::swap(left, right);
   }
-  bool invert = false;
   if (const auto* constant = dyn_cast<ConstantInt>(right)) {
     if (isa<ConstantInt>(left)) {
       return never;
@@ -517,10 +576,10 @@ Path SlotProof::equal(Value* left, Value* right) {
     }
     // When exactly one bit is unknown, its two possible values are complements
     // of the same predicate, not independent choices.
-    const APInt unknown = ~(known.Zero | known.One);
-    if (unknown.isPowerOf2() && constant->getValue() != known.One) {
-      invert = true;
-      right = ConstantInt::get(left->getContext(), known.One);
+    if (const APInt unknown = ~(known.Zero | known.One); unknown.isPowerOf2()) {
+      const unsigned bit = unknown.logBase2();
+      const Path set = bitSet(left, bit);
+      return constant->getValue()[bit] ? set : paths_.negate(set);
     }
   }
   unsigned a = numbers_.try_emplace(left, numbers_.size()).first->second;
@@ -532,7 +591,7 @@ Path SlotProof::equal(Value* left, Value* right) {
   if (inserted) {
     found->second = paths_.atom();
   }
-  return invert ? paths_.negate(found->second) : found->second;
+  return found->second;
 }
 
 Path SlotProof::compare(ICmpInst& cmp, Value* left, Value* right) {
@@ -557,6 +616,15 @@ Path SlotProof::compare(ICmpInst& cmp, Value* left, Value* right) {
     }
     if (range.intersectWith(accepted).isEmptySet()) {
       return never;
+    }
+    // With one unknown bit, the test accepts one of the two possible values.
+    if (const APInt unknown = ~(known.Zero | known.One); unknown.isPowerOf2()) {
+      const APInt other = known.One | unknown;
+      const bool low = accepted.contains(known.One);
+      if (low == accepted.contains(other)) {
+        return low ? always : never;
+      }
+      return equal(left, ConstantInt::get(left->getContext(), low ? known.One : other));
     }
   }
   return equal(&cmp, ConstantInt::getTrue(cmp.getContext()));
@@ -896,7 +964,7 @@ Choices<Inverse> SlotProof::inverses(Value* value) {
   return {};
 }
 
-void SlotProof::observeInverse(Instruction& instruction, Path reach) {
+void SlotProof::observeInverse(Instruction& instruction) {
   if (!instruction.getType()->isIntegerTy() || instruction.getType()->getIntegerBitWidth() > 64) {
     return;
   }
@@ -907,16 +975,26 @@ void SlotProof::observeInverse(Instruction& instruction, Path reach) {
                                           ? ArrayRef<Choice<Value*>>(values(&instruction))
                                           : ArrayRef<Choice<Value*>>(direct);
   const unsigned bits = (zero_test ? zero_test->data : &instruction)->getType()->getIntegerBitWidth();
+  Path used = never;
+  for (const Use& use : instruction.uses()) {
+    used = paths_.either(used, usedOn(use, false));
+  }
+  if (used == never) {
+    return;
+  }
   Value* plain = nullptr;
   Value* data = nullptr;
   bool same_plain = true;
   bool same_data = true;
   for (const auto& arm : arms) {
-    const Path needed = paths_.both(reach, arm.path);
+    const Path needed = paths_.both(used, arm.path);
     if (needed == never) {
       continue;
     }
     const auto ways = zero_test ? Choices<Inverse>{{*zero_test, always}} : inverses(arm.value);
+    if (ways.empty()) {
+      return;
+    }
     Path covered = never;
     const auto match = [&](const Inverse& inverse, const Encoding& encoding, Path active) {
       const Path path = paths_.both(active, matchInverse(inverse, encoding, bits));
@@ -967,7 +1045,7 @@ void SlotProof::observeInverse(Instruction& instruction, Path reach) {
   if (plain != nullptr && (same_plain || same_data) && !paths_.failed) {
     observations_.push_back(
         {&instruction, same_plain ? plain : nullptr, same_data ? data : nullptr,
-         zero_test.has_value()});
+         zero_test.has_value(), used});
   }
 }
 
@@ -1160,6 +1238,38 @@ Value* SlotProof::plainValue(Value* value) {
   return same;
 }
 
+// The paths on which an operand can matter. LLVM reads early and selects later,
+// so what an operation computes can be for some of its paths only. Inverse
+// writes matter to the encoded array alone.
+Path SlotProof::usedOn(const Use& use, bool by_inverses, unsigned depth) {
+  auto* const user = cast<Instruction>(use.getUser());
+  const Path reached = reached_.lookup(user->getParent());
+  if (auto* const store = dyn_cast<StoreInst>(user); store && !by_inverses) {
+    const auto known = plain_stores_.find(store);
+    return known != plain_stores_.end() && known->second == nullptr ? never : reached;
+  }
+  Path taken = reached;
+  if (auto* const phi = dyn_cast<PHINode>(user)) {
+    taken = edge(phi->getIncomingBlock(use), phi->getParent());
+  } else if (auto* const select = dyn_cast<SelectInst>(user)) {
+    if (use.getOperandNo() != 0) {
+      const Path yes = condition(select->getCondition());
+      taken = paths_.both(reached, use.getOperandNo() == 1 ? yes : paths_.negate(yes));
+    }
+  } else if (!isa<CastInst, BinaryOperator>(user) || !isSafeToSpeculativelyExecute(user)) {
+    return reached;
+  }
+  if (depth == 4) {
+    return taken;
+  }
+  // The result itself can be for some paths only.
+  Path used = never;
+  for (const Use& next : user->uses()) {
+    used = paths_.either(used, usedOn(next, by_inverses, depth + 1));
+  }
+  return paths_.both(taken, used);
+}
+
 void SlotProof::copyPlainValues() {
   // What was encoded or decoded can be a read itself, which has moved already.
   const auto moved = [&](Value* value) {
@@ -1194,23 +1304,15 @@ void SlotProof::copyPlainValues() {
     // A read may feed a plain use in one arm and an inverse in another.
     const Path encrypted = reads_.find(load)->second.encrypted;
     for (Use& use : make_early_inc_range(load->uses())) {
-      auto* const user = cast<Instruction>(use.getUser());
-      Path used = reached_.lookup(user->getParent());
-      if (auto* const phi = dyn_cast<PHINode>(user)) {
-        used = edge(phi->getIncomingBlock(use), phi->getParent());
-      } else if (auto* const select = dyn_cast<SelectInst>(user);
-                 select && use.getOperandNo() != 0) {
-        const Path yes = condition(select->getCondition());
-        used = paths_.both(used, use.getOperandNo() == 1 ? yes : paths_.negate(yes));
-      }
-      if (paths_.both(encrypted, used) == never && !paths_.failed) {
+      if (usedOn(use, false) != never && paths_.both(encrypted, usedOn(use, true)) == never &&
+          !paths_.failed) {
         use.set(plainValue(load));
       }
     }
   }
   // In reverse, so that what decodes to another decoded value follows it.
   for (auto it = observations_.rbegin(); it != observations_.rend(); ++it) {
-    const auto& [expression, plain, data, zero_test] = *it;
+    const auto& [expression, plain, data, zero_test, proven] = *it;
     Value* value = plain ? moved(plain) : plainValue(data);
     if (zero_test || value->getType() != expression->getType()) {
       IRBuilder<> builder(isa<PHINode>(expression)
@@ -1220,7 +1322,11 @@ void SlotProof::copyPlainValues() {
                                              ConstantInt::get(value->getType(), 0))
                         : builder.CreateTrunc(value, expression->getType());
     }
-    expression->replaceAllUsesWith(value);
+    for (Use& use : make_early_inc_range(expression->uses())) {
+      if (usedOn(use, false) != never && paths_.without(usedOn(use, true), proven) == never) {
+        use.set(value);
+      }
+    }
   }
 }
 
@@ -1432,12 +1538,8 @@ bool SlotProof::run(bool first) {
     }
     reached_[block] = reach;
     for (Instruction& instruction : *block) {
-      if (accesses_.contains(&instruction)) {
-        if (!analyze(instruction, memory, reach)) {
-          return false;
-        }
-      } else {
-        observeInverse(instruction, reach);
+      if (accesses_.contains(&instruction) && !analyze(instruction, memory, reach)) {
+        return false;
       }
     }
     if (auto* const branch = dyn_cast<BranchInst>(block->getTerminator())) {
@@ -1455,6 +1557,23 @@ bool SlotProof::run(bool first) {
       return false;
     }
     memories_.try_emplace(block, std::move(memory));
+  }
+  std::vector<BasicBlock*> executed;
+  for (BasicBlock* block : order) {
+    if (reached_.lookup(block) != never) {
+      executed.push_back(block);
+    }
+  }
+  // Where a result is used depends on later branches, so this comes last.
+  for (BasicBlock* block : executed) {
+    for (Instruction& instruction : *block) {
+      if (!accesses_.contains(&instruction)) {
+        observeInverse(instruction);
+      }
+    }
+  }
+  if (paths_.failed) {
+    return false;
   }
   if (first && observations_.empty() && none_of(plain_stores_, [](const auto& item) {
         return item.second == nullptr;
@@ -1477,12 +1596,6 @@ bool SlotProof::run(bool first) {
   std::erase_if(observations_, [](const Observation& observation) {
     return observation.plain == nullptr && observation.data == nullptr;
   });
-  std::vector<BasicBlock*> executed;
-  for (BasicBlock* block : order) {
-    if (reached_.lookup(block) != never) {
-      executed.push_back(block);
-    }
-  }
   copyPlainValues();
   if (paths_.failed) {
     return false;
@@ -1492,9 +1605,62 @@ bool SlotProof::run(bool first) {
   return true;
 }
 
+// Whether two values are the same operations on the same operands.
+bool sameTree(const Value* left, const Value* right, unsigned depth = 0) {
+  constexpr unsigned max_depth = 6;
+  if (left == right) {
+    return true;
+  }
+  const auto* const a = dyn_cast<Instruction>(left);
+  const auto* const b = dyn_cast<Instruction>(right);
+  if (depth == max_depth || a == nullptr || b == nullptr ||
+      !isa<BinaryOperator, CastInst, ICmpInst, SelectInst>(a) || !a->isSameOperationAs(b)) {
+    return false;
+  }
+  for (unsigned i = 0; i < a->getNumOperands(); ++i) {
+    if (!sameTree(a->getOperand(i), b->getOperand(i), depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Computes what all arms of a phi compute once, where they meet. SimplifyCFG
+// only sinks instructions that line up at the ends of all arms.
+void mergeEqualArms(Function& function) {
+  const DominatorTree dom(function);
+  const ReversePostOrderTraversal<Function*> order(&function);
+  for (BasicBlock* const block : order) {
+    for (PHINode& phi : make_early_inc_range(block->phis())) {
+      Value* const first = phi.getIncomingValue(0);
+      if (!all_of(phi.incoming_values(),
+                  [&](const Use& arm) { return sameTree(first, arm); })) {
+        continue;
+      }
+      Instruction* const place = &*block->getFirstInsertionPt();
+      // Where the arms share an operand, it is available here too.
+      const auto rebuild = [&](const auto& self, Value* value) -> Value* {
+        auto* const original = dyn_cast<Instruction>(value);
+        if (original == nullptr || dom.properlyDominates(original->getParent(), block)) {
+          return value;
+        }
+        Instruction* const same = original->clone();
+        same->dropPoisonGeneratingFlags(); // The arms can have different ones.
+        for (Use& operand : same->operands()) {
+          operand.set(self(self, operand));
+        }
+        same->insertBefore(place);
+        return same;
+      };
+      phi.replaceAllUsesWith(rebuild(rebuild, first));
+      phi.eraseFromParent();
+    }
+  }
+}
+
 // Turns the plain copy into values and merges branch arms that compute the same,
 // so that a result no longer depends on the branch that led to it.
-void simplify(Function& function) {
+void simplify(Function& function, bool only_branches = false) {
   LoopAnalysisManager loops;
   FunctionAnalysisManager functions;
   CGSCCAnalysisManager components;
@@ -1506,14 +1672,23 @@ void simplify(Function& function) {
   builder.registerLoopAnalyses(loops);
   builder.crossRegisterProxies(loops, functions, components, modules);
   FunctionPassManager passes;
-  passes.addPass(SROAPass(SROAOptions::PreserveCFG));
-  passes.addPass(EarlyCSEPass(true));
-  passes.addPass(InstCombinePass());
-  passes.addPass(GVNPass());
-  passes.addPass(SimplifyCFGPass(SimplifyCFGOptions().hoistCommonInsts(true).sinkCommonInsts(true)));
-  passes.addPass(InstCombinePass());
+  if (!only_branches) {
+    passes.addPass(SROAPass(SROAOptions::PreserveCFG));
+    passes.addPass(EarlyCSEPass(true));
+    passes.addPass(InstCombinePass());
+    // PRE would move shared computations into the arms of irrelevant branches.
+    passes.addPass(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+    passes.run(function, functions);
+    mergeEqualArms(function);
+    functions.invalidate(function, PreservedAnalyses::none());
+    passes = FunctionPassManager();
+    passes.addPass(
+        SimplifyCFGPass(SimplifyCFGOptions().hoistCommonInsts(true).sinkCommonInsts(true)));
+    passes.addPass(InstCombinePass());
+  }
   passes.addPass(LowerSwitchPass()); // SlotProof only follows branches.
   passes.run(function, functions);
+  removeUnreachableBlocks(function); // Lowering leaves those of impossible cases.
 }
 
 // Changes `function` only when nothing in it needs the encoded array afterwards.
@@ -1524,6 +1699,7 @@ bool foldSlots(Function& function, AllocaInst& allocation) {
   // the encoded bytes that decided it.
   constexpr unsigned max_rounds = 4;
   WeakVH encoded(copies[&allocation]);
+  simplify(*attempt, true);
   bool folded = false;
   for (unsigned round = 0; encoded && !folded && round < max_rounds; ++round) {
     if (!SlotProof(*attempt, *cast<AllocaInst>(encoded)).run(round == 0)) {
@@ -1553,8 +1729,8 @@ bool foldSlots(Function& function, AllocaInst& allocation) {
 } // namespace
 
 bool foldPrivateSlots(llvm::Function& function) {
-  if (function.isDeclaration() || function.size() > 2048 ||
-      function.getInstructionCount() > 16384 ||
+  if (function.isDeclaration() || function.size() > 8192 ||
+      function.getInstructionCount() > 65536 ||
       function.getParent()->getDataLayout().getIndexSizeInBits(0) != 64) {
     return false;
   }
