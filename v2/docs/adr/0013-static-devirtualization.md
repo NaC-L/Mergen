@@ -111,6 +111,9 @@ limits and runtime joins then fail or leave one, Static mode without
 `recover_dispatch` or a dispatch profile makes one last attempt that merges
 branch arms; for join-free lifting this needs runtime joins to be allowed. Its result is
 used only if it resolves every jump or the runtime joins produced nothing.
+When join-free lifting exhausts its limits, this attempt runs before the runtime
+joins instead of after them, and they run only if it leaves a jump unresolved or
+fails: on virtualized code they usually exhaust the same limits first.
 Obfuscators branch on leftover register values and rejoin a few
 instructions later, which doubles the paths each time. For an undecided
 conditional branch, a bounded decode-ahead finds the first address that all of

@@ -11754,17 +11754,20 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
                             !automatic_retry_, stop_when_certain);
   };
   // ADR 0013: paths multiplied at branches that no strategy could decide, or a
-  // jump target was lost. Merging is the last resort of Static mode, and its
-  // result has to resolve every jump unless there is nothing else.
+  // jump target was lost. In Static mode a merged result has to resolve every
+  // jump unless there is nothing else.
   const bool may_merge = options.mode == LiftMode::Static && !options.recover_dispatch &&
                          options.dispatch_targets.empty();
+  std::optional<Result<EmittedIr>> merged;
   const auto merged_or = [&](Result<EmittedIr> result) {
     if (!may_merge || (result && !result.value().unresolved_exit)) {
       return result;
     }
-    auto merged = attempt(LoopJoins::MergedArms);
-    return merged && (!result || !merged.value().unresolved_exit) ? std::move(merged)
-                                                                  : std::move(result);
+    if (!merged) {
+      merged = attempt(LoopJoins::MergedArms);
+    }
+    return *merged && (!result || !merged->value().unresolved_exit) ? std::move(*merged)
+                                                                    : std::move(result);
   };
   if (!allow_runtime_joins || !automatic_retry_) {
     auto separate = attempt(LoopJoins::Disabled);
@@ -11773,6 +11776,14 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
     }
     if (!exhausted(separate)) {
       return separate ? merged_or(std::move(separate)) : std::move(separate);
+    }
+    // Where separate paths exhaust the limits, the other strategies usually do
+    // too, and each costs as much again. Merging is the one that converges.
+    if (may_merge) {
+      merged = attempt(LoopJoins::MergedArms);
+      if (*merged && !merged->value().unresolved_exit) {
+        return std::move(*merged);
+      }
     }
   }
   // Preserve complete specialization and then complete cycle-local joins.
