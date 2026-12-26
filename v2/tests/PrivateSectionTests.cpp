@@ -287,6 +287,78 @@ bool testExecution() {
   return ok;
 }
 
+// x + key == key only holds for x == 0, and only with the key that encoded x.
+bool testEncodedZero() {
+  bool ok = true;
+  for (const bool same_key : {true, false}) {
+    std::string input = R"IR(
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+
+define i32 @lifted(ptr %state, ptr %memory) {
+  %slots = alloca [24 x i8], align 8
+  %slot = getelementptr i8, ptr %slots, i64 8
+  %x.input = getelementptr i64, ptr %state, i64 1
+  %key.input = getelementptr i64, ptr %state, i64 2
+  %flags.input = getelementptr i64, ptr %state, i64 3
+  %x = load i64, ptr %x.input
+  %key.full = load i64, ptr %key.input
+  %flags = load i64, ptr %flags.input
+  %mode = trunc i64 %flags to i1
+  %key.narrow = trunc i64 %key.full to i29
+  %key = zext i29 %key.narrow to i64
+  %other = add i64 %key, 1
+  %added = add i64 %x, %key
+  %mixed = xor i64 %x, %key
+  %turned = call i64 @llvm.fshl.i64(i64 %mixed, i64 %mixed, i64 11)
+  %encoded = select i1 %mode, i64 %turned, i64 %added
+  store i64 %encoded, ptr %slot
+  br i1 %mode, label %done, label %add
+add:
+  %read = load i64, ptr %slot
+  %zero = icmp eq i64 %read, %key
+  %plain = sub i64 %read, %key
+  %zero.wide = zext i1 %zero to i64
+  store i64 %zero.wide, ptr %state
+  store i64 %plain, ptr %flags.input
+  br label %done
+done:
+  ret i32 1
+}
+)IR";
+    if (!same_key) {
+      const std::string_view test = "icmp eq i64 %read, %key";
+      input.replace(input.find(test), test.size(), "icmp eq i64 %read, %other");
+    }
+    llvm::LLVMContext context;
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseAssemblyString(input, diagnostic, context);
+    if (!expect(module != nullptr, diagnostic.getMessage().str())) {
+      return false;
+    }
+    ok &= expect(foldPrivateSlots(*module->getFunction("lifted")) == same_key,
+                 "an encoded zero is only tested with its own key");
+    if (!expect(!llvm::verifyModule(*module, &llvm::errs()), "encoded zero")) {
+      return false;
+    }
+    std::string output;
+    llvm::raw_string_ostream stream(output);
+    module->print(stream, nullptr);
+    const auto optimized = compile(output);
+    if (!optimized) {
+      return false;
+    }
+    for (const std::uint64_t x : {0ULL, 1ULL, 0x8000000000000000ULL}) {
+      GuestCpuStateV1 state{};
+      state.gpr[1] = x;
+      state.gpr[2] = 0x123456789abcdefULL;
+      ok &= expect(optimized->function(&state, nullptr) == 1 &&
+                       state.gpr[0] == (x == (same_key ? 0U : 1U)) && state.gpr[3] == x,
+                   "encoded zero keeps its results");
+    }
+  }
+  return ok;
+}
+
 bool testSlotFolding() {
   const std::string fixture = R"IR(
 declare i64 @llvm.fshl.i64(i64, i64, i64)
@@ -396,6 +468,28 @@ join:
        "  store i64 %plain2, ptr %q\n  br i1 %mode.second, label %rest, label %possible\n"
        "possible:\n  store i64 %plain1, ptr %p\n  br label %rest\n"
        "rest:\n", 5},
+      {"encoded bytes as a key of dead encodings", "  %c1 = load i64, ptr %p\n",
+       "  %raw = load i32, ptr %p\n  %raw.wide = zext i32 %raw to i64\n"
+       "  %scratch = getelementptr i8, ptr %slots, i64 72\n"
+       "  store i64 %raw.wide, ptr %scratch\n  %raw.bit = trunc i32 %raw to i1\n"
+       "  br i1 %raw.bit, label %odd, label %even\n"
+       "odd:\n  store i64 3, ptr %scratch\n  br label %even\n"
+       "even:\n  %c1 = load i64, ptr %p\n", 4},
+      {"encoded bytes that decide a visible write", "  %c1 = load i64, ptr %p\n",
+       "  %raw = load i32, ptr %p\n  %raw.bit = trunc i32 %raw to i1\n"
+       "  br i1 %raw.bit, label %odd, label %even\n"
+       "odd:\n  store i64 3, ptr %b.input\n  br label %even\n"
+       "even:\n  %c1 = load i64, ptr %p\n"},
+      {"inverse of merged reads", "  %c1 = load i64, ptr %p\n",
+       "  br i1 %mode.b, label %read.one, label %read.two\n"
+       "read.one:\n  %c1.one = load i64, ptr %p\n  br label %read\n"
+       "read.two:\n  %c1.two = load i64, ptr %p\n  br label %read\n"
+       "read:\n  %c1 = phi i64 [ %c1.one, %read.one ], [ %c1.two, %read.two ]\n", 4},
+      {"merged reads of different slots", "  %c1 = load i64, ptr %p\n",
+       "  br i1 %mode.b, label %read.one, label %read.two\n"
+       "read.one:\n  %c1.one = load i64, ptr %p\n  br label %read\n"
+       "read.two:\n  %c1.two = load i64, ptr %q\n  br label %read\n"
+       "read:\n  %c1 = phi i64 [ %c1.one, %read.one ], [ %c1.two, %read.two ]\n"},
       {"read before inverse", "  %c1 = load i64, ptr %p\n",
        "  %c1 = load i64, ptr %p\n  store i64 %c1, ptr %b.input\n"},
       {"mismatched key", "  %k1 = mul i64 %k1.wide, 524299",
@@ -422,7 +516,7 @@ join:
        "  %mode.first = phi i1 [ %mode.a, %left ], [ %mode.b, %right ]\n"
        "  %mode.second = phi i1 [ %mode.a, %left ], [ %mode.a, %right ]"},
   };
-  bool ok = true;
+  bool ok = testEncodedZero();
   for (const auto& test : cases) {
     std::string input = fixture;
     const bool should_fold = test.stores != 0;

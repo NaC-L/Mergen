@@ -72,10 +72,12 @@ so that it does not keep the whole copy in memory. The section name is
 explicit because protectors keep their data and code in separate sections, so
 nothing in the image tells VM data from the program's own globals.
 
-If a private slot holds a reversibly encoded value, the optimizer can store
-the original value and drop the inverse write instead. It does this only when
-the control-flow edges prove that the load and inverse use the same slot, key
-and encoding, with no intervening write or other read of the encoded bytes.
+If a private slot holds a reversibly encoded value, the optimizer can keep the
+original value in a second copy of the memory. A read uses that copy only when
+the control-flow edges prove that it sees no encoded bytes, or that the load and
+its inverse use the same slot, key and encoding with no intervening write. Any
+other read keeps the encoded bytes, which a VM may mix into its next key. The
+encoded memory is removed when no result depends on it; otherwise nothing changes.
 It then also removes the branches that this proof showed to be contradictory,
 because their writes would keep every slot they might name.
 

@@ -2,6 +2,7 @@
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
@@ -16,8 +17,16 @@
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/ValueHandle.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/KnownBits.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
+#include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/GVN.h>
+#include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
+#include <llvm/Transforms/Utils/LowerSwitch.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -198,32 +207,103 @@ std::optional<Encoding> encode(Value* expression, unsigned plain_operand) {
 }
 
 struct Inverse {
-  LoadInst* load;
+  Value* data; // A load, a choice between loads, or an encoded value.
   Key key;
   bool rotates;
   unsigned left;
 };
 
-std::optional<Inverse> decode(Value* expression) {
+bool isMergedRead(const Value* value) {
+  return isa<PHINode, SelectInst>(value) &&
+         any_of(cast<Instruction>(value)->operands(),
+                [](const Use& arm) { return isa<LoadInst>(arm); });
+}
+
+// The values that encryptions store. LLVM can forward one past its slot.
+using Encoded = SmallPtrSet<const Value*, 32>;
+
+// Whether a value can be encoded data. A key can be a choice too, so callers
+// try the likelier kinds first.
+bool isData(const Value* value, unsigned kind, const Encoded& encoded) {
+  return kind == 0 ? isa<LoadInst>(value) : kind == 1 ? isMergedRead(value) : encoded.contains(value);
+}
+
+bool isData(const Value* value, const Encoded& encoded) {
+  return isa<LoadInst>(value) || isMergedRead(value) || encoded.contains(value);
+}
+
+std::optional<Inverse> decode(Value* expression, const Encoded& encoded) {
   auto* const op = dyn_cast<BinaryOperator>(expression);
   if (op == nullptr) {
     return std::nullopt;
   }
-  for (unsigned i : {0u, 1u}) {
-    Value* const data = op->getOperand(i);
-    Value* const key = op->getOperand(1 - i);
-    if (op->getOpcode() == Instruction::Xor) {
-      const auto rotate = rotation(data);
-      if (rotate) {
-        if (auto* const load = dyn_cast<LoadInst>(rotate->input)) {
-          return Inverse{load, keyShape(key, false), true, rotate->left};
+  for (const unsigned kind : {0u, 1u, 2u}) {
+    for (unsigned i : {0u, 1u}) {
+      Value* const data = op->getOperand(i);
+      Value* const key = op->getOperand(1 - i);
+      if (op->getOpcode() == Instruction::Xor) {
+        const auto rotate = rotation(data);
+        if (rotate && isData(rotate->input, kind, encoded)) {
+          return Inverse{rotate->input, keyShape(key, false), true, rotate->left};
         }
+      } else if (((op->getOpcode() == Instruction::Sub && i == 0) ||
+                  op->getOpcode() == Instruction::Add) &&
+                 isData(data, kind, encoded)) {
+        return Inverse{data, keyShape(key, op->getOpcode() == Instruction::Add), false, 0};
       }
-    } else if ((op->getOpcode() == Instruction::Sub && i == 0) ||
-               op->getOpcode() == Instruction::Add) {
-      if (auto* const load = dyn_cast<LoadInst>(data)) {
-        return Inverse{load, keyShape(key, op->getOpcode() == Instruction::Add), false, 0};
+    }
+  }
+  return std::nullopt;
+}
+
+// x + key == key only tests whether x is zero.
+std::optional<Inverse> decodeZeroTest(Instruction& expression, const Encoded& encoded) {
+  auto* const cmp = dyn_cast<ICmpInst>(&expression);
+  if (cmp == nullptr || !cmp->isEquality() || !cmp->getOperand(0)->getType()->isIntegerTy()) {
+    return std::nullopt;
+  }
+  for (const unsigned kind : {0u, 1u, 2u}) {
+    for (unsigned i : {0u, 1u}) {
+      if (isData(cmp->getOperand(i), kind, encoded)) {
+        return Inverse{cmp->getOperand(i), keyShape(cmp->getOperand(1 - i), false), false, 0};
       }
+    }
+  }
+  return std::nullopt;
+}
+
+// An operation that decodes only the low bits of data, given by its operand i or
+// by an arm of that. They depend on no higher bits of the data or the key.
+std::optional<Inverse> decodeLowBits(const BinaryOperator& op, unsigned i, Value* low,
+                                     const Encoded& encoded) {
+  Value* const key = op.getOperand(1 - i);
+  auto* const trunc = dyn_cast<TruncInst>(low);
+  if (trunc == nullptr || !trunc->getSrcTy()->isIntegerTy()) {
+    return std::nullopt;
+  }
+  const unsigned bits = trunc->getSrcTy()->getIntegerBitWidth();
+  if (bits > 64) {
+    return std::nullopt;
+  }
+  auto* const input = trunc->getOperand(0);
+  if (op.getOpcode() != Instruction::Xor) {
+    const bool adds = op.getOpcode() == Instruction::Add;
+    return (adds || (op.getOpcode() == Instruction::Sub && i == 0)) && isData(input, encoded)
+               ? std::optional(Inverse{input, keyShape(key, adds), false, 0})
+               : std::nullopt;
+  }
+  if (const auto rotate = rotation(input)) {
+    if (isData(rotate->input, encoded)) {
+      return Inverse{rotate->input, keyShape(key, false), true, rotate->left};
+    }
+  } else if (auto* const shift = dyn_cast<BinaryOperator>(input);
+             shift && shift->getOpcode() == Instruction::LShr) {
+    Value* const data = shift->getOperand(0);
+    const auto* const amount = dyn_cast<ConstantInt>(shift->getOperand(1));
+    if (isData(data, encoded) && amount &&
+        amount->getZExtValue() <= bits - trunc->getDestTy()->getIntegerBitWidth()) {
+      return Inverse{data, keyShape(key, false), true,
+                     (bits - static_cast<unsigned>(amount->getZExtValue())) % bits};
     }
   }
   return std::nullopt;
@@ -231,50 +311,35 @@ std::optional<Inverse> decode(Value* expression) {
 
 // InstCombine can move truncation across an inverse, and replace a truncated
 // right rotation by a logical shift when none of the wrapped bits are read.
-std::optional<Inverse> decodeProjection(Instruction& expression) {
+std::optional<Inverse> decodeProjection(Instruction& expression, const Encoded& encoded) {
   if (auto* const trunc = dyn_cast<TruncInst>(&expression)) {
     if (trunc->getSrcTy()->isIntegerTy() && trunc->getSrcTy()->getIntegerBitWidth() <= 64) {
-      return decode(trunc->getOperand(0));
+      return decode(trunc->getOperand(0), encoded);
     }
   }
   auto* const op = dyn_cast<BinaryOperator>(&expression);
-  if (op == nullptr || op->getOpcode() != Instruction::Xor) {
+  if (op == nullptr) {
     return std::nullopt;
   }
   for (unsigned i : {0u, 1u}) {
-    auto* const trunc = dyn_cast<TruncInst>(op->getOperand(i));
-    if (trunc == nullptr || !trunc->getSrcTy()->isIntegerTy()) {
-      continue;
-    }
-    const unsigned bits = trunc->getSrcTy()->getIntegerBitWidth();
-    if (bits > 64) {
-      continue;
-    }
-    auto* const input = trunc->getOperand(0);
-    if (const auto rotate = rotation(input)) {
-      if (auto* load = dyn_cast<LoadInst>(rotate->input)) {
-        return Inverse{load, keyShape(op->getOperand(1 - i), false), true, rotate->left};
-      }
-    } else if (auto* const shift = dyn_cast<BinaryOperator>(input);
-               shift && shift->getOpcode() == Instruction::LShr) {
-      auto* const load = dyn_cast<LoadInst>(shift->getOperand(0));
-      const auto* const amount = dyn_cast<ConstantInt>(shift->getOperand(1));
-      if (load && amount && amount->getZExtValue() <=
-                                bits - trunc->getDestTy()->getIntegerBitWidth()) {
-        return Inverse{load, keyShape(op->getOperand(1 - i), false), true,
-                       (bits - static_cast<unsigned>(amount->getZExtValue())) % bits};
-      }
+    if (const auto inverse = decodeLowBits(*op, i, op->getOperand(i), encoded)) {
+      return inverse;
     }
   }
   return std::nullopt;
 }
 
+// Proves which reads of a private array only undo an encoding, and gives the
+// array a second copy that holds the plain values. The original keeps every
+// access, so a read without a proof still sees what it always saw. Accesses that
+// no result depends on are erased, which can leave the original without any.
 class SlotProof {
 public:
   SlotProof(Function& function, AllocaInst& allocation)
       : function_(function), allocation_(allocation), layout_(function.getParent()->getDataLayout()) {}
 
-  bool run();
+  // Later rounds only have to erase what the first one left without a use.
+  bool run(bool first);
 
 private:
   struct Origin {
@@ -285,11 +350,13 @@ private:
   struct Read {
     Choices<Origin> origins;
     Path encrypted = never;
-    Path covered = never;
   };
-  struct Rewrite {
-    StoreInst* store;
-    Value* plain; // Null removes a proved inverse.
+  // An expression that decodes `data`, and the value it yields if only one can.
+  struct Observation {
+    Instruction* expression;
+    Value* plain;
+    Value* data; // Null when the decoded arms read different data.
+    bool zero_test;
   };
 
   template <typename T> void add(Choices<T>& choices, T value, Path path) {
@@ -321,9 +388,13 @@ private:
   bool analyze(Instruction& instruction, Choices<Origin>& memory, Path reach);
   bool foldInverse(StoreInst& store, const Choices<Value*>& arms,
                    const Choices<std::uint64_t>& offsets, Choices<Origin>& memory, Path reach);
+  Choices<Inverse> inverses(Value* value);
   void observeInverse(Instruction& instruction, Path reach);
   Path matchInverse(const Inverse& inverse, const Encoding& encoding, unsigned result_bits);
-  bool onlyRewrittenUses(Instruction* value, Path encrypted, unsigned depth = 0);
+  void copyPlainValues();
+  Value* plainPointer(Value* pointer);
+  Value* plainValue(Value* value);
+  void eraseUnobserved(ArrayRef<BasicBlock*> order);
   void removeImpossibleEdges();
   Value* encryption(StoreInst& store, const Choices<Value*>& arms);
   Path sameKey(const Key& left, const Key& right, unsigned bits);
@@ -358,13 +429,16 @@ private:
   DenseMap<BasicBlock*, Path> reached_;
   DenseMap<StoreInst*, Choices<Encoding>> encodings_;
   DenseMap<StoreInst*, Encoding> split_encodings_;
+  Encoded encoded_;
   DenseMap<LoadInst*, Read> reads_;
-  SmallPtrSet<StoreInst*, 32> removed_;
-  SmallPtrSet<Instruction*, 32> observed_;
-  DenseMap<Instruction*, Path> proved_users_;
-  std::vector<LoadInst*> loads_;
-  std::vector<Rewrite> rewrites_;
-  std::vector<std::pair<Instruction*, Value*>> observations_;
+  DenseMap<Instruction*, Choices<std::uint64_t>> addresses_;
+  // What encryptions encode. Null for an inverse, whose plain value is there.
+  DenseMap<StoreInst*, Value*> plain_stores_;
+  std::vector<Instruction*> ordered_; // The accesses that execution can get to.
+  std::vector<Observation> observations_;
+  AllocaInst* copy_ = nullptr;
+  DenseMap<Value*, Value*> plain_pointers_, plain_values_;
+  DenseMap<Instruction*, Instruction*> copied_; // From the plain copy's accesses.
 };
 
 const Choices<Value*>& SlotProof::values(Value* value, unsigned depth) {
@@ -493,8 +567,34 @@ Path SlotProof::condition(Value* value, unsigned depth) {
     return found->second;
   }
   Path yes = never;
+  // InstCombine joins two tests: (a & b) == -1 and (a | b) == 0 hold only when
+  // they hold for both a and b.
+  const auto joined = [&]() -> BinaryOperator* {
+    auto* const cmp = dyn_cast<ICmpInst>(value);
+    auto* const both = cmp ? dyn_cast<BinaryOperator>(cmp->getOperand(0)) : nullptr;
+    const auto* const constant = both ? dyn_cast<ConstantInt>(cmp->getOperand(1)) : nullptr;
+    return constant && cmp->isEquality() &&
+                   ((both->getOpcode() == Instruction::And && constant->isMinusOne()) ||
+                    (both->getOpcode() == Instruction::Or && constant->isZero()))
+               ? both
+               : nullptr;
+  }();
   if (budget(depth)) {
-    if (auto* const cmp = dyn_cast<ICmpInst>(value);
+    if (joined != nullptr) {
+      auto* const cmp = cast<ICmpInst>(value);
+      yes = always;
+      for (Value* const part : joined->operands()) {
+        const ArrayRef<Choice<Value*>> arms = values(part, depth + 1);
+        Path same = never;
+        for (const auto& arm : arms) {
+          same = paths_.either(same, paths_.both(arm.path, equal(arm.value, cmp->getOperand(1))));
+        }
+        yes = paths_.both(yes, same);
+      }
+      if (cmp->getPredicate() == ICmpInst::ICMP_NE) {
+        yes = paths_.negate(yes);
+      }
+    } else if (auto* const cmp = dyn_cast<ICmpInst>(value);
         cmp && cmp->getOperand(0)->getType()->isIntegerTy()) {
       // Copy the short partitions: evaluating the other side can grow the map.
       const auto left = values(cmp->getOperand(0), depth + 1);
@@ -747,7 +847,7 @@ Value* SlotProof::encryption(StoreInst& store, const Choices<Value*>& arms) {
 
 Path SlotProof::matchInverse(const Inverse& inverse, const Encoding& encoding,
                              unsigned result_bits) {
-  const unsigned bits = inverse.load->getType()->getIntegerBitWidth();
+  const unsigned bits = inverse.data->getType()->getIntegerBitWidth();
   // Subtraction cancels addition modulo the result width. For the other
   // mode, complementary rotates cancel before the two XORs cancel.
   if (inverse.rotates != encoding.rotates || (inverse.left + encoding.left) % bits != 0) {
@@ -756,73 +856,118 @@ Path SlotProof::matchInverse(const Inverse& inverse, const Encoding& encoding,
   return sameKey(encoding.key, inverse.key, result_bits);
 }
 
+// The ways a value decodes data, or nothing when it does not on some path.
+Choices<Inverse> SlotProof::inverses(Value* value) {
+  if (const auto inverse = decode(value, encoded_)) {
+    return {{*inverse, always}};
+  }
+  auto* const instruction = dyn_cast<Instruction>(value);
+  if (instruction == nullptr) {
+    return {};
+  }
+  if (const auto inverse = decodeProjection(*instruction, encoded_)) {
+    return {{*inverse, always}};
+  }
+  auto* const op = dyn_cast<BinaryOperator>(instruction);
+  if (op == nullptr) {
+    return {};
+  }
+  // The low bits can also be merged before the key is applied.
+  for (unsigned i : {0u, 1u}) {
+    if (!isa<PHINode, SelectInst>(op->getOperand(i)) ||
+        none_of(cast<Instruction>(op->getOperand(i))->operands(),
+                [](const Use& arm) { return isa<TruncInst>(arm); })) {
+      continue;
+    }
+    Choices<Inverse> result;
+    const ArrayRef<Choice<Value*>> arms = values(op->getOperand(i));
+    for (const auto& arm : arms) {
+      const auto inverse = decodeLowBits(*op, i, arm.value, encoded_);
+      if (!inverse) {
+        result.clear();
+        break;
+      }
+      result.push_back({*inverse, arm.path});
+    }
+    if (!result.empty()) {
+      return result;
+    }
+  }
+  return {};
+}
+
 void SlotProof::observeInverse(Instruction& instruction, Path reach) {
   if (!instruction.getType()->isIntegerTy() || instruction.getType()->getIntegerBitWidth() > 64) {
     return;
   }
+  const auto zero_test = decodeZeroTest(instruction, encoded_);
   const Choice<Value*> direct{&instruction, always};
   // Cached partitions are immutable, even if proving a key adds other entries.
   const ArrayRef<Choice<Value*>> arms = isa<SelectInst, PHINode>(instruction)
                                           ? ArrayRef<Choice<Value*>>(values(&instruction))
                                           : ArrayRef<Choice<Value*>>(direct);
-  const unsigned bits = instruction.getType()->getIntegerBitWidth();
+  const unsigned bits = (zero_test ? zero_test->data : &instruction)->getType()->getIntegerBitWidth();
   Value* plain = nullptr;
-  LoadInst* loaded = nullptr;
+  Value* data = nullptr;
   bool same_plain = true;
-  bool same_load = true;
-  Path total = never;
-  SmallVector<std::pair<Read*, Path>, 2> proved;
+  bool same_data = true;
   for (const auto& arm : arms) {
     const Path needed = paths_.both(reach, arm.path);
     if (needed == never) {
       continue;
     }
-    auto inverse = decode(arm.value);
-    if (!inverse) {
-      auto* const op = dyn_cast<Instruction>(arm.value);
-      inverse = op ? decodeProjection(*op) : std::nullopt;
-      if (!inverse) {
-        return;
-      }
-    }
-    const auto found = reads_.find(inverse->load);
-    if (found == reads_.end()) {
-      return;
-    }
-    Read& read = found->second;
-    same_load &= loaded == nullptr || loaded == inverse->load;
-    loaded = inverse->load;
+    const auto ways = zero_test ? Choices<Inverse>{{*zero_test, always}} : inverses(arm.value);
     Path covered = never;
-    for (const auto& origin : read.origins) {
-      for (const auto& encoding : encodings_.find(origin.value.store)->second) {
-        if (!budget()) {
-          return;
-        }
-        const Path active = paths_.both(needed, paths_.both(origin.path, encoding.path));
-        const Path path = paths_.both(active, matchInverse(*inverse, encoding.value, bits));
-        if (path == never) {
+    const auto match = [&](const Inverse& inverse, const Encoding& encoding, Path active) {
+      const Path path = paths_.both(active, matchInverse(inverse, encoding, bits));
+      if (path != never) {
+        same_plain &= plain == nullptr || plain == encoding.plain;
+        plain = encoding.plain;
+        covered = paths_.either(covered, path);
+      }
+    };
+    for (const auto& [inverse, taken] : ways) {
+      same_data &= data == nullptr || data == inverse.data;
+      data = inverse.data;
+      const ArrayRef<Choice<Value*>> sources = values(inverse.data);
+      for (const auto& source : sources) {
+        const Path read_there = paths_.both(paths_.both(needed, taken), source.path);
+        if (read_there == never) {
           continue;
         }
-        same_plain &= plain == nullptr || plain == encoding.value.plain;
-        plain = encoding.value.plain;
-        covered = paths_.either(covered, path);
+        const auto found = reads_.find(dyn_cast<LoadInst>(source.value));
+        if (found == reads_.end()) {
+          // An encoded value needs no slot, but has no place in the plain copy.
+          same_data = false;
+          for (unsigned i : {0u, 1u}) {
+            const auto encoding = encode(source.value, i);
+            if (encoding && !isa<UndefValue>(encoding->plain) && budget()) {
+              match(inverse, *encoding, read_there);
+            }
+          }
+          continue;
+        }
+        for (const auto& origin : found->second.origins) {
+          for (const auto& encoding : encodings_.find(origin.value.store)->second) {
+            if (!budget()) {
+              return;
+            }
+            match(inverse, encoding.value,
+                  paths_.both(read_there, paths_.both(origin.path, encoding.path)));
+          }
+        }
       }
     }
     if (paths_.without(needed, covered) != never) {
       return;
     }
-    total = paths_.either(total, covered);
-    proved.emplace_back(&read, covered);
   }
-  // When the origin varies, the same load will read the plain representation
-  // after this rewrite; there is no need to reconstruct its address choices.
-  Value* const replacement = same_plain ? plain : (same_load ? loaded : nullptr);
-  if (replacement && paths_.without(reach, total) == never && !paths_.failed) {
-    for (const auto& [read, path] : proved) {
-      read->covered = paths_.either(read->covered, path);
-    }
-    observations_.emplace_back(&instruction, replacement);
-    observed_.insert(&instruction);
+  // When the origin varies, the same read of the plain copy yields the value;
+  // there is no need to reconstruct its address choices.
+  if (plain != nullptr && (same_plain || same_data) && !paths_.failed) {
+    observations_.push_back(
+        {&instruction, same_plain ? plain : nullptr, same_data ? data : nullptr,
+         zero_test.has_value()});
   }
 }
 
@@ -830,23 +975,32 @@ bool SlotProof::foldInverse(StoreInst& store, const Choices<Value*>& arms,
                             const Choices<std::uint64_t>& address, Choices<Origin>& memory,
                             Path reach) {
   Path proved = never;
-  std::vector<std::pair<LoadInst*, Path>> consumed;
   for (const auto& arm : arms) {
     const Path active = paths_.both(arm.path, reach);
     if (active == never) {
       continue;
     }
-    const auto inverse = decode(arm.value);
-    if (!inverse || inverse->load->getType() != store.getValueOperand()->getType()) {
+    const auto inverse = decode(arm.value, encoded_);
+    if (!inverse || inverse->data->getType() != store.getValueOperand()->getType()) {
       return false;
     }
-    const auto read = reads_.find(inverse->load);
-    if (read == reads_.end()) {
-      return false;
+    Choices<Origin> origins;
+    const ArrayRef<Choice<Value*>> sources = values(inverse->data);
+    for (const auto& source : sources) {
+      const auto read = reads_.find(dyn_cast<LoadInst>(source.value));
+      if (read == reads_.end()) {
+        if (paths_.both(active, source.path) != never) {
+          return false;
+        }
+        continue;
+      }
+      for (const auto& seen : read->second.origins) {
+        add(origins, seen.value, paths_.both(source.path, seen.path));
+      }
     }
     Path covered = never;
     for (const auto& dest : address) {
-      for (const auto& seen : read->second.origins) {
+      for (const auto& seen : origins) {
         if (!budget()) {
           return false;
         }
@@ -867,7 +1021,7 @@ bool SlotProof::foldInverse(StoreInst& store, const Choices<Value*>& arms,
         }
         for (const auto& encoding : encodings_.find(seen.value.store)->second) {
           const Path same = matchInverse(*inverse, encoding.value,
-                                         inverse->load->getType()->getIntegerBitWidth());
+                                         inverse->data->getType()->getIntegerBitWidth());
           covered = paths_.either(covered, paths_.both(on_path, paths_.both(encoding.path, same)));
         }
       }
@@ -875,23 +1029,19 @@ bool SlotProof::foldInverse(StoreInst& store, const Choices<Value*>& arms,
     if (paths_.without(active, covered) != never) {
       return false;
     }
-    consumed.emplace_back(inverse->load, covered);
     proved = paths_.either(proved, covered);
   }
   if (proved == never || paths_.without(reach, proved) != never || paths_.failed) {
     return false;
   }
-  for (const auto& [load, path] : consumed) {
-    auto& read = reads_.find(load)->second;
-    read.covered = paths_.either(read.covered, path);
-  }
-  removed_.insert(&store);
-  rewrites_.push_back({&store, nullptr});
+  plain_stores_[&store] = nullptr;
   return true;
 }
 
 bool SlotProof::analyze(Instruction& instruction, Choices<Origin>& memory, Path reach) {
+  ordered_.push_back(&instruction);
   if (auto* const copy = dyn_cast<MemCpyInst>(&instruction)) {
+    addresses_[copy] = {{0, always}};
     return memory.empty() && cast<ConstantInt>(copy->getLength())->getValue().ule(size_);
   }
   Type* const type = getLoadStoreType(&instruction);
@@ -914,6 +1064,8 @@ bool SlotProof::analyze(Instruction& instruction, Choices<Origin>& memory, Path 
   if (paths_.without(reach, accessed) != never || paths_.failed) {
     return false;
   }
+  std::erase_if(address, [](const auto& dest) { return dest.path == never; });
+  addresses_[&instruction] = address;
   if (load != nullptr) {
     Read read;
     for (const auto& dest : address) {
@@ -931,14 +1083,14 @@ bool SlotProof::analyze(Instruction& instruction, Choices<Origin>& memory, Path 
         }
       }
     }
-    loads_.push_back(load);
     reads_[load] = std::move(read);
     return !paths_.failed;
   }
   const auto arms = values(store->getValueOperand());
   Value* const plain = encryption(*store, arms);
   if (plain) {
-    rewrites_.push_back({store, plain});
+    encoded_.insert(store->getValueOperand());
+    plain_stores_[store] = plain;
   } else {
     foldInverse(*store, arms, address, memory, reach);
   }
@@ -966,42 +1118,256 @@ bool SlotProof::analyze(Instruction& instruction, Choices<Origin>& memory, Path 
   return !paths_.failed;
 }
 
-bool SlotProof::onlyRewrittenUses(Instruction* value, Path encrypted, unsigned depth) {
-  if (!budget(depth)) {
-    return false;
+// The same place in the plain copy.
+Value* SlotProof::plainPointer(Value* pointer) {
+  if (const auto found = plain_pointers_.find(pointer); found != plain_pointers_.end()) {
+    return found->second;
   }
-  const Path proved = proved_users_.lookup(value);
-  const Path remaining = paths_.without(encrypted, proved);
-  if (remaining == never) {
-    return !paths_.failed;
+  auto* const original = cast<Instruction>(pointer);
+  Instruction* const same = original->clone();
+  same->insertBefore(original);
+  plain_pointers_[pointer] = same;
+  for (Use& operand : same->operands()) {
+    if (operand->getType()->isPointerTy() && !isa<Constant>(operand)) {
+      operand.set(plainPointer(operand));
+    }
   }
-  for (Use& use : value->uses()) {
-    auto* const next = dyn_cast<Instruction>(use.getUser());
-    if (next == nullptr) {
-      return false;
-    }
-    if (auto* const store = dyn_cast<StoreInst>(next); store && removed_.contains(store)) {
-      continue;
-    }
-    if (observed_.contains(next)) {
+  return same;
+}
+
+// What a read, or a choice between reads, yields from the plain copy.
+Value* SlotProof::plainValue(Value* value) {
+  if (const auto found = plain_values_.find(value); found != plain_values_.end()) {
+    return found->second;
+  }
+  auto* const original = dyn_cast<Instruction>(value);
+  auto* const load = dyn_cast<LoadInst>(value);
+  if (original == nullptr || (load ? !reads_.contains(load) : !isMergedRead(value)) ||
+      reached_.lookup(original->getParent()) == never) {
+    return value;
+  }
+  Instruction* const same = original->clone();
+  same->insertBefore(original);
+  plain_values_[value] = same;
+  if (load != nullptr) {
+    same->setOperand(LoadInst::getPointerOperandIndex(), plainPointer(load->getPointerOperand()));
+    copied_[same] = load;
+    return same;
+  }
+  for (unsigned i = isa<SelectInst>(same) ? 1 : 0; i < same->getNumOperands(); ++i) {
+    same->setOperand(i, plainValue(original->getOperand(i)));
+  }
+  return same;
+}
+
+void SlotProof::copyPlainValues() {
+  // What was encoded or decoded can be a read itself, which has moved already.
+  const auto moved = [&](Value* value) {
+    const auto read = reads_.find(dyn_cast<LoadInst>(value));
+    return read != reads_.end() && read->second.encrypted == never ? plainValue(value) : value;
+  };
+  copy_ = cast<AllocaInst>(allocation_.clone());
+  copy_->insertBefore(&allocation_);
+  plain_pointers_[&allocation_] = copy_;
+  for (Instruction* const access : ordered_) {
+    auto* const load = dyn_cast<LoadInst>(access);
+    if (load == nullptr) {
+      auto* const store = dyn_cast<StoreInst>(access);
+      const auto known = store ? plain_stores_.find(store) : plain_stores_.end();
+      if (known != plain_stores_.end() && known->second == nullptr) {
+        continue;
+      }
+      Instruction* const same = access->clone();
+      same->insertBefore(access);
+      copied_[same] = access;
+      if (store == nullptr) {
+        cast<MemCpyInst>(same)->setDest(copy_);
+        continue;
+      }
+      same->setOperand(StoreInst::getPointerOperandIndex(),
+                       plainPointer(store->getPointerOperand()));
+      if (known != plain_stores_.end()) {
+        same->setOperand(0, moved(known->second));
+      }
       continue;
     }
     // A read may feed a plain use in one arm and an inverse in another.
-    Path used = reached_.lookup(next->getParent());
-    if (auto* const phi = dyn_cast<PHINode>(next)) {
-      used = edge(phi->getIncomingBlock(use), phi->getParent());
-    } else if (auto* const select = dyn_cast<SelectInst>(next); select && use.getOperandNo() != 0) {
-      const Path yes = condition(select->getCondition());
-      used = paths_.both(used, use.getOperandNo() == 1 ? yes : paths_.negate(yes));
-    }
-    const Path part = paths_.both(remaining, used);
-    if (part != never && (next->mayHaveSideEffects() || next->isTerminator() ||
-                          !onlyRewrittenUses(next, part, depth + 1))) {
-      return false;
+    const Path encrypted = reads_.find(load)->second.encrypted;
+    for (Use& use : make_early_inc_range(load->uses())) {
+      auto* const user = cast<Instruction>(use.getUser());
+      Path used = reached_.lookup(user->getParent());
+      if (auto* const phi = dyn_cast<PHINode>(user)) {
+        used = edge(phi->getIncomingBlock(use), phi->getParent());
+      } else if (auto* const select = dyn_cast<SelectInst>(user);
+                 select && use.getOperandNo() != 0) {
+        const Path yes = condition(select->getCondition());
+        used = paths_.both(used, use.getOperandNo() == 1 ? yes : paths_.negate(yes));
+      }
+      if (paths_.both(encrypted, used) == never && !paths_.failed) {
+        use.set(plainValue(load));
+      }
     }
   }
-  proved_users_[value] = paths_.either(proved, remaining);
-  return !paths_.failed;
+  // In reverse, so that what decodes to another decoded value follows it.
+  for (auto it = observations_.rbegin(); it != observations_.rend(); ++it) {
+    const auto& [expression, plain, data, zero_test] = *it;
+    Value* value = plain ? moved(plain) : plainValue(data);
+    if (zero_test || value->getType() != expression->getType()) {
+      IRBuilder<> builder(isa<PHINode>(expression)
+                              ? &*expression->getParent()->getFirstInsertionPt()
+                              : expression);
+      value = zero_test ? builder.CreateICmp(cast<ICmpInst>(expression)->getPredicate(), value,
+                                             ConstantInt::get(value->getType(), 0))
+                        : builder.CreateTrunc(value, expression->getType());
+    }
+    expression->replaceAllUsesWith(value);
+  }
+}
+
+// Erases everything that no result depends on, by value, by the bytes it reads
+// or by the branches that lead to it. LLVM keeps writes to an array while any
+// read of it is left, even one that only feeds such writes.
+void SlotProof::eraseUnobserved(ArrayRef<BasicBlock*> order) {
+  const auto exit = static_cast<unsigned>(order.size());
+  DenseMap<const BasicBlock*, unsigned> index;
+  for (unsigned i = 0; i < exit; ++i) {
+    index[order[i]] = i;
+  }
+  // Every edge leads to a higher index, so one pass finds the post-dominators.
+  std::vector<unsigned> after(exit, exit);
+  std::vector<std::vector<unsigned>> deciders(exit);
+  for (unsigned i = exit; i-- != 0;) {
+    SmallVector<unsigned, 2> next;
+    for (const BasicBlock* const target : successors(order[i])) {
+      if (edge(order[i], target) != never && !is_contained(next, index.lookup(target))) {
+        next.push_back(index.lookup(target));
+      }
+    }
+    if (next.empty()) {
+      continue;
+    }
+    unsigned meet = next[0];
+    for (unsigned other : next) {
+      while (meet != other) {
+        unsigned& lower = meet < other ? meet : other;
+        lower = after[lower];
+      }
+    }
+    after[i] = meet;
+    if (next.size() > 1) {
+      for (unsigned block : next) {
+        for (; block != meet; block = after[block]) {
+          deciders[block].push_back(i);
+        }
+      }
+    }
+  }
+
+  SmallPtrSet<Instruction*, 32> needed;
+  SmallVector<Instruction*, 64> pending;
+  const auto need = [&](Value* value) {
+    auto* const instruction = dyn_cast<Instruction>(value);
+    if (instruction && index.contains(instruction->getParent()) &&
+        needed.insert(instruction).second) {
+      pending.push_back(instruction);
+    }
+  };
+  BitVector needed_blocks(exit);
+  const auto needBlock = [&](const BasicBlock* block) {
+    const unsigned i = index.lookup(block);
+    if (!needed_blocks.test(i)) {
+      needed_blocks.set(i);
+      for (const unsigned decider : deciders[i]) {
+        need(order[decider]->getTerminator());
+      }
+    }
+  };
+  // Which array an access belongs to, and the original access it stands for.
+  const auto arrayOf = [&](Instruction* access) -> std::pair<int, Instruction*> {
+    if (const auto found = copied_.find(access); found != copied_.end()) {
+      return {1, found->second};
+    }
+    return {accesses_.contains(access) ? 0 : -1, access};
+  };
+  const auto eachByte = [&](Instruction* original, auto&& visit) {
+    auto* const copy = dyn_cast<MemCpyInst>(original);
+    const auto bytes =
+        copy ? cast<ConstantInt>(copy->getLength())->getZExtValue() : width(original);
+    for (const auto& dest : addresses_.find(original)->second) {
+      for (std::uint64_t i = 0; i < bytes; ++i) {
+        visit(static_cast<unsigned>(dest.value + i));
+      }
+    }
+  };
+  std::vector<Instruction*> writes[2];
+  for (BasicBlock* const block : order) {
+    for (Instruction& instruction : *block) {
+      const int array = arrayOf(&instruction).first;
+      if (array >= 0 && !isa<LoadInst>(instruction)) {
+        writes[array].push_back(&instruction);
+      } else if (array < 0 && (instruction.mayHaveSideEffects() ||
+                               (instruction.isTerminator() && succ_empty(block)))) {
+        need(&instruction);
+      }
+    }
+  }
+  BitVector needed_bytes[2] = {BitVector(size_), BitVector(size_)};
+  while (!pending.empty()) {
+    Instruction* const instruction = pending.pop_back_val();
+    needBlock(instruction->getParent());
+    if (auto* const phi = dyn_cast<PHINode>(instruction)) {
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+        if (edge(phi->getIncomingBlock(i), phi->getParent()) != never) {
+          need(phi->getIncomingValue(i));
+          needBlock(phi->getIncomingBlock(i));
+        }
+      }
+      continue;
+    }
+    for (Value* const operand : instruction->operands()) {
+      need(operand);
+    }
+    const auto [array, original] = arrayOf(instruction);
+    if (array < 0 || !isa<LoadInst>(instruction)) {
+      continue;
+    }
+    bool grew = false;
+    eachByte(original, [&](unsigned byte) {
+      grew |= !needed_bytes[array].test(byte);
+      needed_bytes[array].set(byte);
+    });
+    if (grew) {
+      for (Instruction* const write : writes[array]) {
+        bool read = false;
+        eachByte(arrayOf(write).second,
+                 [&](unsigned byte) { read |= needed_bytes[array].test(byte); });
+        if (read) {
+          need(write);
+        }
+      }
+    }
+  }
+
+  // Nothing between a branch that is not needed and the block where its ways
+  // meet matters, so it can go either way.
+  for (BasicBlock* const block : order) {
+    for (Instruction& instruction : make_early_inc_range(*block)) {
+      if (needed.contains(&instruction)) {
+        continue;
+      }
+      if (auto* const branch = dyn_cast<BranchInst>(&instruction)) {
+        if (branch->isConditional() && edge(block, branch->getSuccessor(0)) != never &&
+            edge(block, branch->getSuccessor(1)) != never) {
+          branch->setCondition(ConstantInt::getTrue(branch->getContext()));
+        }
+      } else if (!instruction.isTerminator()) {
+        if (!instruction.use_empty()) {
+          instruction.replaceAllUsesWith(PoisonValue::get(instruction.getType()));
+        }
+        instruction.eraseFromParent();
+      }
+    }
+  }
 }
 
 // The proof skips blocks that only contradictory branch outcomes reach. Their
@@ -1026,7 +1392,7 @@ void SlotProof::removeImpossibleEdges() {
   removeUnreachableBlocks(function_);
 }
 
-bool SlotProof::run() {
+bool SlotProof::run(bool first) {
   size_ = layout_.getTypeAllocSize(allocation_.getAllocatedType()).getFixedValue();
   if (size_ == 0 || size_ > 4096 || !collectAccesses()) {
     return false;
@@ -1090,56 +1456,98 @@ bool SlotProof::run() {
     }
     memories_.try_emplace(block, std::move(memory));
   }
-  if (removed_.empty() && observations_.empty()) {
-    return false;
-  }
-  for (LoadInst* load : loads_) {
-    const auto& read = reads_.find(load)->second;
-    if (read.encrypted != never && (paths_.without(read.encrypted, read.covered) != never ||
-                                   !onlyRewrittenUses(load, read.encrypted))) {
-      return false;
-    }
-  }
-  if (paths_.failed) {
+  if (first && observations_.empty() && none_of(plain_stores_, [](const auto& item) {
+        return item.second == nullptr;
+      })) {
     return false;
   }
   // Replacing a phi of encodings must not bring an arm-local SSA value out of
   // its defining block. Validate every change before touching the IR.
   DominatorTree dom(function_);
-  for (const auto& rewrite : rewrites_) {
-    if (rewrite.plain && !dom.dominates(rewrite.plain, rewrite.store)) {
-      return false;
+  if (any_of(plain_stores_, [&](const auto& item) {
+        return item.second != nullptr && !dom.dominates(item.second, item.first);
+      })) {
+    return false;
+  }
+  for (auto& observation : observations_) {
+    if (observation.plain && !dom.dominates(observation.plain, observation.expression)) {
+      observation.plain = nullptr;
     }
   }
-  for (const auto& [expression, plain] : observations_) {
-    if (!dom.dominates(plain, expression)) {
-      return false;
+  std::erase_if(observations_, [](const Observation& observation) {
+    return observation.plain == nullptr && observation.data == nullptr;
+  });
+  std::vector<BasicBlock*> executed;
+  for (BasicBlock* block : order) {
+    if (reached_.lookup(block) != never) {
+      executed.push_back(block);
     }
   }
-  SmallVector<WeakTrackingVH, 32> dead;
-  for (const auto& rewrite : rewrites_) {
-    dead.emplace_back(rewrite.store->getValueOperand());
-    if (rewrite.plain) {
-      rewrite.store->setOperand(0, rewrite.plain);
-    } else {
-      dead.emplace_back(rewrite.store->getPointerOperand());
-      rewrite.store->eraseFromParent();
-    }
+  copyPlainValues();
+  if (paths_.failed) {
+    return false;
   }
-  // Reverse order lets an earlier replacement update the newly inserted
-  // users of that value as well.
-  for (auto it = observations_.rbegin(); it != observations_.rend(); ++it) {
-    const auto [expression, plain] = *it;
-    IRBuilder<> builder(isa<PHINode>(expression) ? expression->getParent()->getFirstNonPHI()
-                                                : expression);
-    expression->replaceAllUsesWith(plain->getType() == expression->getType()
-                                       ? plain
-                                       : builder.CreateTrunc(plain, expression->getType()));
-    dead.emplace_back(expression);
-  }
-  RecursivelyDeleteTriviallyDeadInstructionsPermissive(dead);
+  eraseUnobserved(executed);
   removeImpossibleEdges();
   return true;
+}
+
+// Turns the plain copy into values and merges branch arms that compute the same,
+// so that a result no longer depends on the branch that led to it.
+void simplify(Function& function) {
+  LoopAnalysisManager loops;
+  FunctionAnalysisManager functions;
+  CGSCCAnalysisManager components;
+  ModuleAnalysisManager modules;
+  PassBuilder builder;
+  builder.registerModuleAnalyses(modules);
+  builder.registerCGSCCAnalyses(components);
+  builder.registerFunctionAnalyses(functions);
+  builder.registerLoopAnalyses(loops);
+  builder.crossRegisterProxies(loops, functions, components, modules);
+  FunctionPassManager passes;
+  passes.addPass(SROAPass(SROAOptions::PreserveCFG));
+  passes.addPass(EarlyCSEPass(true));
+  passes.addPass(InstCombinePass());
+  passes.addPass(GVNPass());
+  passes.addPass(SimplifyCFGPass(SimplifyCFGOptions().hoistCommonInsts(true).sinkCommonInsts(true)));
+  passes.addPass(InstCombinePass());
+  passes.addPass(LowerSwitchPass()); // SlotProof only follows branches.
+  passes.run(function, functions);
+}
+
+// Changes `function` only when nothing in it needs the encoded array afterwards.
+bool foldSlots(Function& function, AllocaInst& allocation) {
+  ValueToValueMapTy copies;
+  Function* const attempt = CloneFunction(&function, copies);
+  // What one round proves can show that a branch did not matter, and with it
+  // the encoded bytes that decided it.
+  constexpr unsigned max_rounds = 4;
+  WeakVH encoded(copies[&allocation]);
+  bool folded = false;
+  for (unsigned round = 0; encoded && !folded && round < max_rounds; ++round) {
+    if (!SlotProof(*attempt, *cast<AllocaInst>(encoded)).run(round == 0)) {
+      break;
+    }
+    folded = !encoded;
+    if (!folded) {
+      simplify(*attempt); // Can split the array, which leaves its values encoded.
+    }
+  }
+  if (folded) {
+    for (BasicBlock& block : function) {
+      block.dropAllReferences();
+    }
+    while (!function.empty()) {
+      function.begin()->eraseFromParent();
+    }
+    function.splice(function.begin(), attempt);
+    for (auto [from, to] : zip_equal(attempt->args(), function.args())) {
+      from.replaceAllUsesWith(&to);
+    }
+  }
+  attempt->eraseFromParent();
+  return folded;
 }
 
 } // namespace
@@ -1150,18 +1558,26 @@ bool foldPrivateSlots(llvm::Function& function) {
       function.getParent()->getDataLayout().getIndexSizeInBits(0) != 64) {
     return false;
   }
-  bool changed = false;
   // The proof handles only static, nonescaping byte arrays, independently of
   // how they were named or where the original bytes came from.
-  for (Instruction& instruction : function.getEntryBlock()) {
-    auto* const allocation = dyn_cast<AllocaInst>(&instruction);
-    if (allocation && allocation->isStaticAlloca() && !allocation->isArrayAllocation() &&
-        allocation->getAddressSpace() == 0 && allocation->getAllocatedType()->isArrayTy() &&
-        cast<ArrayType>(allocation->getAllocatedType())->getElementType()->isIntegerTy(8)) {
-      changed |= SlotProof(function, *allocation).run();
+  const auto foldOne = [&] {
+    for (Instruction& instruction : function.getEntryBlock()) {
+      auto* const allocation = dyn_cast<AllocaInst>(&instruction);
+      if (allocation && allocation->isStaticAlloca() && !allocation->isArrayAllocation() &&
+          allocation->getAddressSpace() == 0 && allocation->getAllocatedType()->isArrayTy() &&
+          cast<ArrayType>(allocation->getAllocatedType())->getElementType()->isIntegerTy(8) &&
+          foldSlots(function, *allocation)) {
+        return true; // The function has a new body.
+      }
     }
+    return false;
+  };
+  constexpr unsigned max_arrays = 4;
+  unsigned folded = 0;
+  while (folded < max_arrays && foldOne()) {
+    ++folded;
   }
-  return changed;
+  return folded != 0;
 }
 
 } // namespace mergen::v2
