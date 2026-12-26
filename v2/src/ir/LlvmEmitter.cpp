@@ -12566,8 +12566,9 @@ private:
 
 // A private copy accessed at an index that depends on the path cannot become
 // SSA values. When each such index has only a few possible values, this rewrites
-// the access as a choice between fixed slots.
-bool expandPrivateIndexes(llvm::Function& function) {
+// the access as a choice between fixed slots. `only_check` just tells whether
+// there is such an access.
+bool expandPrivateIndexes(llvm::Function& function, bool only_check = false) {
   constexpr std::size_t max_slots = 8;
   constexpr std::size_t max_total = 4096;
   struct Dynamic {
@@ -12638,6 +12639,9 @@ bool expandPrivateIndexes(llvm::Function& function) {
     }
     if (!known || accesses.empty() || total > max_total) {
       continue;
+    }
+    if (only_check) {
+      return true;
     }
     for (const Dynamic& dynamic : accesses) {
       llvm::IRBuilder<> builder(dynamic.access);
@@ -14435,8 +14439,18 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
     scalar_cleanup(true);
   }
   if (remove_private_memory()) {
-    // Before O2, which merges pointers to different slots.
-    expandPrivateIndexes(*module.getFunction("lifted"));
+    llvm::Function& lifted = *module.getFunction("lifted");
+    if (expandPrivateIndexes(lifted, true)) {
+      // A choice between slots hides which writes fill one, so folding comes
+      // first. It only needs the promoted stack out of the way. Other arrays
+      // fold better after O2, which settles more of their indexes.
+      run_function_pass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+      run_function_pass(llvm::EarlyCSEPass(true));
+      run_function_pass(llvm::ADCEPass());
+      foldPrivateSlots(lifted);
+      // Before O2, which merges pointers to different slots.
+      expandPrivateIndexes(lifted);
+    }
     scalar_cleanup(true);
   }
   if (owns_memory) {

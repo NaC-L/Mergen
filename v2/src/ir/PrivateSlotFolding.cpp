@@ -49,7 +49,7 @@ constexpr Path always = 1;
 class Paths {
 public:
   Path atom() {
-    if (atoms_ == 4096) {
+    if (atoms_ == 16384) {
       failed = true;
       return never;
     }
@@ -76,8 +76,8 @@ public:
 
 private:
   using Node = std::tuple<unsigned, Path, Path>;
-  static constexpr std::size_t max_nodes = 1'000'000;
-  static constexpr std::size_t max_applications = 4'000'000;
+  static constexpr std::size_t max_nodes = 4'000'000;
+  static constexpr std::size_t max_applications = 16'000'000;
 
   Path node(unsigned atom, Path no, Path yes) {
     if (no == yes) {
@@ -181,6 +181,21 @@ Key keyShape(Value* value, bool negative) {
         break;
       }
     }
+  } else if (op && (op->getOpcode() == Instruction::Add ||
+                    (isa<PossiblyDisjointInst>(op) && cast<PossiblyDisjointInst>(op)->isDisjoint()))) {
+    // InstCombine writes some multiples as x + (x << n).
+    for (unsigned i : {0u, 1u}) {
+      const auto* const shift = dyn_cast<BinaryOperator>(op->getOperand(i));
+      const auto* const amount = shift && shift->getOpcode() == Instruction::Shl &&
+                                         shift->getOperand(0) == op->getOperand(1 - i)
+                                     ? dyn_cast<ConstantInt>(shift->getOperand(1))
+                                     : nullptr;
+      if (amount && amount->getValue().ult(bits)) {
+        scale += APInt::getOneBitSet(bits, static_cast<unsigned>(amount->getZExtValue()));
+        value = op->getOperand(1 - i);
+        break;
+      }
+    }
   }
   if (negative) {
     scale.negate();
@@ -189,6 +204,27 @@ Key keyShape(Value* value, bool negative) {
     value = extend->getOperand(0);
   }
   return {value, value->getType()->getIntegerBitWidth(), scale.getZExtValue()};
+}
+
+// A zero-extended value as the low bits of another one. The same low bits can be
+// written as a truncation, a mask, or both.
+std::pair<Value*, unsigned> lowBits(Value* value) {
+  unsigned bits = value->getType()->getIntegerBitWidth();
+  while (auto* const op = dyn_cast<Instruction>(value)) {
+    if (isa<TruncInst, ZExtInst>(op) && op->getOperand(0)->getType()->isIntegerTy()) {
+      bits = std::min(bits, op->getOperand(0)->getType()->getIntegerBitWidth());
+    } else {
+      const auto* const mask = op->getOpcode() == Instruction::And
+                                   ? dyn_cast<ConstantInt>(op->getOperand(1))
+                                   : nullptr;
+      if (mask == nullptr || !mask->getValue().isMask()) {
+        break;
+      }
+      bits = std::min(bits, mask->getValue().countr_one());
+    }
+    value = op->getOperand(0);
+  }
+  return {value, bits};
 }
 
 struct Encoding {
@@ -384,7 +420,7 @@ private:
   const Choices<Value*>& values(Value* value, unsigned depth = 0);
   Path condition(Value* value, unsigned depth = 0);
   Value* representative(Value* value);
-  Path bitSet(Value* value, unsigned bit);
+  Path bitSet(Value* value, unsigned bit, unsigned depth = 0);
   Path equal(Value* left, Value* right);
   Path compare(ICmpInst& cmp, Value* left, Value* right);
   Choices<std::uint64_t> offsets(Value* pointer, unsigned depth = 0);
@@ -433,6 +469,7 @@ private:
   std::map<std::tuple<unsigned, Type*, Value*, Value*>, Value*> operations_;
   DenseMap<std::pair<unsigned, unsigned>, Path> equalities_;
   DenseMap<std::pair<Value*, unsigned>, Path> bits_;
+  std::map<std::pair<BasicBlock*, std::vector<Path>>, Path> merged_bits_;
   DenseMap<BasicBlock*, Choices<Origin>> memories_;
   DenseMap<BasicBlock*, Path> reached_;
   DenseMap<StoreInst*, Choices<Encoding>> encodings_;
@@ -517,7 +554,7 @@ Value* SlotProof::representative(Value* value) {
 }
 
 // Whether a bit is set. The same bit is often tested masked, narrowed or shifted.
-Path SlotProof::bitSet(Value* value, unsigned bit) {
+Path SlotProof::bitSet(Value* value, unsigned bit, unsigned depth) {
   bool inverted = false;
   while (auto* const op = dyn_cast<Instruction>(value)) {
     if (isa<TruncInst, ZExtInst>(op)) {
@@ -546,11 +583,41 @@ Path SlotProof::bitSet(Value* value, unsigned bit) {
     }
     value = op->getOperand(0);
   }
-  const auto [found, inserted] = bits_.try_emplace({representative(value), bit}, never);
-  if (inserted) {
-    found->second = paths_.atom();
+  value = representative(value);
+  Path set = never;
+  if (const auto* const constant = dyn_cast<ConstantInt>(value)) {
+    set = constant->getValue()[bit] ? always : never;
+  } else if (isa<UndefValue>(value)) {
+    paths_.failed = true; // Each use may see another bit.
+  } else if (const auto found = bits_.find({value, bit}); found != bits_.end()) {
+    set = found->second;
+  } else {
+    constexpr unsigned max_depth = 64;
+    if (auto* const phi = dyn_cast<PHINode>(value); phi && depth < max_depth) {
+      // Merges of one value in different forms have no operand in common, but
+      // the bit is the same on every edge. Expanding the arms would cost more.
+      SmallVector<std::pair<BasicBlock*, Path>, 4> arms;
+      for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+        arms.emplace_back(phi->getIncomingBlock(i),
+                          bitSet(phi->getIncomingValue(i), bit, depth + 1));
+      }
+      llvm::sort(arms);
+      std::vector<Path> key;
+      for (const auto& arm : arms) {
+        key.push_back(arm.second);
+      }
+      const auto [known, inserted] =
+          merged_bits_.try_emplace({phi->getParent(), std::move(key)}, never);
+      if (inserted) {
+        known->second = paths_.atom();
+      }
+      set = known->second;
+    } else {
+      set = paths_.atom();
+    }
+    bits_[{value, bit}] = set;
   }
-  return inverted ? paths_.negate(found->second) : found->second;
+  return inverted ? paths_.negate(set) : set;
 }
 
 Path SlotProof::equal(Value* left, Value* right) {
@@ -750,11 +817,15 @@ Choices<std::uint64_t> SlotProof::offsets(Value* pointer, unsigned depth) {
 }
 
 Path SlotProof::sameKey(const Key& left, const Key& right, unsigned bits) {
-  if (std::min(left.zero_extended_from, bits) != std::min(right.zero_extended_from, bits) ||
-      APInt(bits, left.scale) != APInt(bits, right.scale)) {
+  if (APInt(bits, left.scale) != APInt(bits, right.scale)) {
     return never;
   }
-  if (left.base == right.base) {
+  const auto same = [&](Value* a, Value* b) {
+    const auto [first, first_bits] = lowBits(a);
+    const auto [second, second_bits] = lowBits(b);
+    return first == second && std::min(first_bits, bits) == std::min(second_bits, bits);
+  };
+  if (same(left.base, right.base)) {
     return always;
   }
   const auto l = values(left.base);
@@ -765,7 +836,7 @@ Path SlotProof::sameKey(const Key& left, const Key& right, unsigned bits) {
       if (!budget()) {
         return never;
       }
-      if (a.value == b.value) {
+      if (same(a.value, b.value)) {
         match = paths_.either(match, paths_.both(a.path, b.path));
       }
     }
@@ -1660,7 +1731,7 @@ void mergeEqualArms(Function& function) {
 
 // Turns the plain copy into values and merges branch arms that compute the same,
 // so that a result no longer depends on the branch that led to it.
-void simplify(Function& function, bool only_branches = false) {
+void simplify(Function& function, bool split_arrays) {
   LoopAnalysisManager loops;
   FunctionAnalysisManager functions;
   CGSCCAnalysisManager components;
@@ -1672,20 +1743,20 @@ void simplify(Function& function, bool only_branches = false) {
   builder.registerLoopAnalyses(loops);
   builder.crossRegisterProxies(loops, functions, components, modules);
   FunctionPassManager passes;
-  if (!only_branches) {
+  if (split_arrays) {
     passes.addPass(SROAPass(SROAOptions::PreserveCFG));
-    passes.addPass(EarlyCSEPass(true));
-    passes.addPass(InstCombinePass());
-    // PRE would move shared computations into the arms of irrelevant branches.
-    passes.addPass(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
-    passes.run(function, functions);
-    mergeEqualArms(function);
-    functions.invalidate(function, PreservedAnalyses::none());
-    passes = FunctionPassManager();
-    passes.addPass(
-        SimplifyCFGPass(SimplifyCFGOptions().hoistCommonInsts(true).sinkCommonInsts(true)));
-    passes.addPass(InstCombinePass());
   }
+  passes.addPass(EarlyCSEPass(true));
+  passes.addPass(InstCombinePass());
+  // PRE would move shared computations into the arms of irrelevant branches.
+  passes.addPass(GVNPass(GVNOptions().setPRE(false).setLoadPRE(false)));
+  passes.run(function, functions);
+  mergeEqualArms(function);
+  functions.invalidate(function, PreservedAnalyses::none());
+  passes = FunctionPassManager();
+  passes.addPass(
+      SimplifyCFGPass(SimplifyCFGOptions().hoistCommonInsts(true).sinkCommonInsts(true)));
+  passes.addPass(InstCombinePass());
   passes.addPass(LowerSwitchPass()); // SlotProof only follows branches.
   passes.run(function, functions);
   removeUnreachableBlocks(function); // Lowering leaves those of impossible cases.
@@ -1699,7 +1770,7 @@ bool foldSlots(Function& function, AllocaInst& allocation) {
   // the encoded bytes that decided it.
   constexpr unsigned max_rounds = 4;
   WeakVH encoded(copies[&allocation]);
-  simplify(*attempt, true);
+  simplify(*attempt, false);
   bool folded = false;
   for (unsigned round = 0; encoded && !folded && round < max_rounds; ++round) {
     if (!SlotProof(*attempt, *cast<AllocaInst>(encoded)).run(round == 0)) {
@@ -1707,7 +1778,7 @@ bool foldSlots(Function& function, AllocaInst& allocation) {
     }
     folded = !encoded;
     if (!folded) {
-      simplify(*attempt); // Can split the array, which leaves its values encoded.
+      simplify(*attempt, true); // Can split the array, which leaves its values encoded.
     }
   }
   if (folded) {
@@ -1730,7 +1801,7 @@ bool foldSlots(Function& function, AllocaInst& allocation) {
 
 bool foldPrivateSlots(llvm::Function& function) {
   if (function.isDeclaration() || function.size() > 8192 ||
-      function.getInstructionCount() > 65536 ||
+      function.getInstructionCount() > 131072 ||
       function.getParent()->getDataLayout().getIndexSizeInBits(0) != 64) {
     return false;
   }

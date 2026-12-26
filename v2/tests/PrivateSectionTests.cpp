@@ -296,7 +296,6 @@ declare i64 @llvm.fshl.i64(i64, i64, i64)
 
 define i32 @lifted(ptr %state, ptr %memory) {
   %slots = alloca [24 x i8], align 8
-  %slot = getelementptr i8, ptr %slots, i64 8
   %x.input = getelementptr i64, ptr %state, i64 1
   %key.input = getelementptr i64, ptr %state, i64 2
   %flags.input = getelementptr i64, ptr %state, i64 3
@@ -304,6 +303,12 @@ define i32 @lifted(ptr %state, ptr %memory) {
   %key.full = load i64, ptr %key.input
   %flags = load i64, ptr %flags.input
   %mode = trunc i64 %flags to i1
+  %flags.high = lshr i64 %flags, 1
+  %second = trunc i64 %flags.high to i1
+  %index = select i1 %second, i64 13, i64 3
+  %index.other = select i1 %second, i64 3, i64 13
+  %slot = getelementptr i8, ptr %slots, i64 %index
+  %slot.other = getelementptr i8, ptr %slots, i64 %index.other
   %key.narrow = trunc i64 %key.full to i29
   %key = zext i29 %key.narrow to i64
   %other = add i64 %key, 1
@@ -311,10 +316,11 @@ define i32 @lifted(ptr %state, ptr %memory) {
   %mixed = xor i64 %x, %key
   %turned = call i64 @llvm.fshl.i64(i64 %mixed, i64 %mixed, i64 11)
   %encoded = select i1 %mode, i64 %turned, i64 %added
-  store i64 %encoded, ptr %slot
+  store i64 %encoded, ptr %slot, align 1
+  store i64 7, ptr %slot.other, align 1
   br i1 %mode, label %done, label %add
 add:
-  %read = load i64, ptr %slot
+  %read = load i64, ptr %slot, align 1
   %zero = icmp eq i64 %read, %key
   %plain = sub i64 %read, %key
   %zero.wide = zext i1 %zero to i64
@@ -347,13 +353,16 @@ done:
     if (!optimized) {
       return false;
     }
-    for (const std::uint64_t x : {0ULL, 1ULL, 0x8000000000000000ULL}) {
-      GuestCpuStateV1 state{};
-      state.gpr[1] = x;
-      state.gpr[2] = 0x123456789abcdefULL;
-      ok &= expect(optimized->function(&state, nullptr) == 1 &&
-                       state.gpr[0] == (x == (same_key ? 0U : 1U)) && state.gpr[3] == x,
-                   "encoded zero keeps its results");
+    for (const std::uint64_t slot : {0ULL, 2ULL}) {
+      for (const std::uint64_t x : {0ULL, 1ULL, 0x8000000000000000ULL}) {
+        GuestCpuStateV1 state{};
+        state.gpr[1] = x;
+        state.gpr[2] = 0x123456789abcdefULL;
+        state.gpr[3] = slot;
+        ok &= expect(optimized->function(&state, nullptr) == 1 &&
+                         state.gpr[0] == (x == (same_key ? 0U : 1U)) && state.gpr[3] == x,
+                     "encoded zero keeps its results");
+      }
     }
   }
   return ok;
@@ -457,7 +466,7 @@ join:
        "  br i1 %mode.a, label %rot.arm, label %add.arm\n"
        "rot.arm:\n  store i64 %rot.a, ptr %a\n  br label %enc.join\n"
        "add.arm:\n  store i64 %add.a, ptr %a\n  br label %enc.join\n"
-       "enc.join:\n", 5},
+       "enc.join:\n", 4},
       {"store behind a contradictory branch", "  store i64 %plain2, ptr %q\n",
        "  store i64 %plain2, ptr %q\n  br i1 %choose, label %chosen, label %rest\n"
        "chosen:\n  %agrees = icmp eq i64 %first, 16\n"
@@ -477,6 +486,21 @@ join:
        "chosen:\n  %flags.low = trunc i64 %flags to i8\n  %flags.moved = lshr i8 %flags.low, 3\n"
        "  %bit.low = and i8 %flags.moved, 1\n  %bit.clear = icmp eq i8 %bit.low, 0\n"
        "  br i1 %bit.clear, label %impossible, label %rest\n"
+       "impossible:\n  store i64 917, ptr %p\n  br label %rest\n"
+       "rest:\n", 4},
+      {"one bit merged in two forms", "  store i64 %plain2, ptr %q\n",
+       "  store i64 %plain2, ptr %q\n  %x.wide = and i64 %x, 4294967295\n"
+       "  br i1 %choose, label %chosen, label %other\n"
+       "chosen:\n  %sum.wide = mul i64 %x.wide, 77\n  %sum.byte = trunc i64 %sum.wide to i8\n"
+       "  %sum.word = trunc i64 %sum.wide to i32\n  br label %met\n"
+       "other:\n  %mix.wide = mul i64 %y, 91\n  %mix.byte = trunc i64 %mix.wide to i8\n"
+       "  %mix.word = trunc i64 %mix.wide to i32\n  br label %met\n"
+       "met:\n  %met.byte = phi i8 [ %sum.byte, %chosen ], [ %mix.byte, %other ]\n"
+       "  %met.word = phi i32 [ %mix.word, %other ], [ %sum.word, %chosen ]\n"
+       "  %met.low = and i8 %met.byte, 1\n  %met.clear = icmp eq i8 %met.low, 0\n"
+       "  br i1 %met.clear, label %even, label %rest\n"
+       "even:\n  %word.low = and i32 %met.word, 1\n  %word.set = icmp ne i32 %word.low, 0\n"
+       "  br i1 %word.set, label %impossible, label %rest\n"
        "impossible:\n  store i64 917, ptr %p\n  br label %rest\n"
        "rest:\n", 4},
       {"store behind a possible branch", "  store i64 %plain2, ptr %q\n",
