@@ -1,11 +1,16 @@
 #include "mergen/v2/CpuStateAbi.hpp"
 #include "mergen/v2/LiftService.hpp"
+#include "../src/ir/PrivateSlotFolding.hpp"
 
 #include "support/LiftedExecution.hpp"
 #include "support/PeFixtureBuilder.hpp"
 #include "support/TestSupport.hpp"
 
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
 #include <array>
@@ -14,6 +19,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -281,6 +287,184 @@ bool testExecution() {
   return ok;
 }
 
+bool testSlotFolding() {
+  const std::string fixture = R"IR(
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+
+define i32 @lifted(ptr %state, ptr %memory) {
+entry:
+  %slots = alloca [80 x i8], align 8
+  %a = getelementptr i8, ptr %slots, i64 16
+  %b = getelementptr i8, ptr %slots, i64 56
+  %a.input = getelementptr i64, ptr %state, i64 1
+  %b.input = getelementptr i64, ptr %state, i64 2
+  %flags.input = getelementptr i64, ptr %state, i64 3
+  %x = load i64, ptr %a.input
+  %y = load i64, ptr %b.input
+  %flags = load i64, ptr %flags.input
+  %choose = trunc i64 %flags to i1
+  %mode.a.bits = lshr i64 %flags, 1
+  %mode.b.bits = lshr i64 %flags, 2
+  %mode.a = trunc i64 %mode.a.bits to i1
+  %mode.b = trunc i64 %mode.b.bits to i1
+  %key.a = trunc i64 %x to i17
+  %key.b = trunc i64 %y to i17
+  %wide.a = zext i17 %key.a to i64
+  %wide.b = zext i17 %key.b to i64
+  %scaled.a = mul i64 %wide.a, 524299
+  %scaled.b = mul i64 %wide.b, 524299
+  %add.a = add i64 %x, %scaled.a
+  %add.b = add i64 %y, %scaled.b
+  %xor.a = xor i64 %x, %scaled.a
+  %xor.b = xor i64 %y, %scaled.b
+  %rot.a = call i64 @llvm.fshl.i64(i64 %xor.a, i64 %xor.a, i64 23)
+  %rot.b = call i64 @llvm.fshl.i64(i64 %xor.b, i64 %xor.b, i64 23)
+  %enc.a = select i1 %mode.a, i64 %rot.a, i64 %add.a
+  %enc.b = select i1 %mode.b, i64 %rot.b, i64 %add.b
+  store i64 %enc.a, ptr %a
+  store i64 %enc.b, ptr %b
+  br i1 %choose, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %first = phi i64 [ 16, %left ], [ 56, %right ]
+  %second = phi i64 [ 56, %left ], [ 16, %right ]
+  %key.first = phi i17 [ %key.a, %left ], [ %key.b, %right ]
+  %key.second = phi i17 [ %key.b, %left ], [ %key.a, %right ]
+  %mode.first = phi i1 [ %mode.a, %left ], [ %mode.b, %right ]
+  %mode.second = phi i1 [ %mode.b, %left ], [ %mode.a, %right ]
+  %p = getelementptr i8, ptr %slots, i64 %first
+  %q = getelementptr i8, ptr %slots, i64 %second
+  %k1.wide = zext i17 %key.first to i64
+  %k2.wide = zext i17 %key.second to i64
+  %k1 = mul i64 %k1.wide, 524299
+  %k2 = mul i64 %k2.wide, 524299
+  %c1 = load i64, ptr %p
+  %sub1 = sub i64 %c1, %k1
+  %ror1 = call i64 @llvm.fshr.i64(i64 %c1, i64 %c1, i64 23)
+  %xor1 = xor i64 %k1, %ror1
+  %plain1 = select i1 %mode.first, i64 %xor1, i64 %sub1
+  store i64 %plain1, ptr %p
+  %c2 = load i64, ptr %q
+  %neg2 = mul i64 %k2.wide, -524299
+  %sub2 = add i64 %neg2, %c2
+  %ror2 = call i64 @llvm.fshl.i64(i64 %c2, i64 %c2, i64 41)
+  %xor2 = xor i64 %ror2, %k2
+  %plain2 = select i1 %mode.second, i64 %xor2, i64 %sub2
+  store i64 %plain2, ptr %q
+  %r2.projected = lshr i64 %c2, 23
+  %r2.trunc = trunc i64 %r2.projected to i19
+  %k2.projected = zext i17 %key.second to i19
+  %k2.projected.scaled = mul i19 %k2.projected, 11
+  %mode2.rot = xor i19 %r2.trunc, %k2.projected.scaled
+  %mode2.add = trunc i64 %sub2 to i19
+  %mode2.out = select i1 %mode.second, i19 %mode2.rot, i19 %mode2.add
+  %mode2.zext = zext i19 %mode2.out to i64
+  %projected.out = getelementptr i64, ptr %state, i64 4
+  store i64 %mode2.zext, ptr %projected.out
+  %out.a = load i64, ptr %a
+  %out.b = load i64, ptr %b
+  %result = sub i64 %out.a, %out.b
+  store i64 %result, ptr %state
+  ret i32 1
+}
+)IR";
+  struct Variation {
+    const char* name;
+    std::string_view find;
+    std::string_view replacement;
+    unsigned stores = 0;
+  };
+  const Variation cases[] = {
+      {"correlated slot, key and mode", "", "", 4},
+      {"encryption stores in separate branch arms",
+       "  store i64 %enc.a, ptr %a\n",
+       "  br i1 %mode.a, label %rot.arm, label %add.arm\n"
+       "rot.arm:\n  store i64 %rot.a, ptr %a\n  br label %enc.join\n"
+       "add.arm:\n  store i64 %add.a, ptr %a\n  br label %enc.join\n"
+       "enc.join:\n", 5},
+      {"read before inverse", "  %c1 = load i64, ptr %p\n",
+       "  %c1 = load i64, ptr %p\n  store i64 %c1, ptr %b.input\n"},
+      {"mismatched key", "  %k1 = mul i64 %k1.wide, 524299",
+       "  %k1 = mul i64 %k1.wide, 524301"},
+      {"mismatched mode", "%mode.first = phi i1 [ %mode.a, %left ], [ %mode.b, %right ]",
+       "%mode.first = phi i1 [ %mode.b, %left ], [ %mode.a, %right ]"},
+      {"potentially aliasing write", "  %sub1 = sub i64 %c1, %k1",
+       "  %alias = select i1 %mode.b, ptr %p, ptr %q\n"
+       "  store i64 917, ptr %alias\n  %sub1 = sub i64 %c1, %k1"},
+      {"mismatched rotation", "i64 %c2, i64 %c2, i64 41", "i64 %c2, i64 %c2, i64 40"},
+      {"undefined key", "%key.first = phi i17 [ %key.a, %left ], [ %key.b, %right ]",
+       "%key.first = phi i17 [ %key.a, %left ], [ undef, %right ]"},
+      {"undefined mode", "%mode.first = phi i1 [ %mode.a, %left ], [ %mode.b, %right ]",
+       "%mode.first = phi i1 [ %mode.a, %left ], [ undef, %right ]"},
+      {"duplicate entry",
+       "%second = phi i64 [ 56, %left ], [ 16, %right ]\n"
+       "  %key.first = phi i17 [ %key.a, %left ], [ %key.b, %right ]\n"
+       "  %key.second = phi i17 [ %key.b, %left ], [ %key.a, %right ]\n"
+       "  %mode.first = phi i1 [ %mode.a, %left ], [ %mode.b, %right ]\n"
+       "  %mode.second = phi i1 [ %mode.b, %left ], [ %mode.a, %right ]",
+       "%second = phi i64 [ 16, %left ], [ 16, %right ]\n"
+       "  %key.first = phi i17 [ %key.a, %left ], [ %key.b, %right ]\n"
+       "  %key.second = phi i17 [ %key.a, %left ], [ %key.a, %right ]\n"
+       "  %mode.first = phi i1 [ %mode.a, %left ], [ %mode.b, %right ]\n"
+       "  %mode.second = phi i1 [ %mode.a, %left ], [ %mode.a, %right ]"},
+  };
+  bool ok = true;
+  for (const auto& test : cases) {
+    std::string input = fixture;
+    const bool should_fold = test.stores != 0;
+    if (!test.find.empty()) {
+      input.replace(input.find(test.find), test.find.size(), test.replacement);
+    }
+    llvm::LLVMContext context;
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseAssemblyString(input, diagnostic, context);
+    if (!expect(module != nullptr, diagnostic.getMessage().str())) {
+      return false;
+    }
+    std::string original;
+    llvm::raw_string_ostream initial(original);
+    module->print(initial, nullptr);
+    auto& function = *module->getFunction("lifted");
+    const bool changed = foldPrivateSlots(function);
+    ok &= expect(changed == should_fold, test.name);
+    if (!expect(!llvm::verifyModule(*module, &llvm::errs()), test.name)) {
+      return false;
+    }
+    std::string output;
+    llvm::raw_string_ostream stream(output);
+    module->print(stream, nullptr);
+    if (!should_fold) {
+      ok &= expect(original == output, std::string(test.name) + ": left all IR unchanged");
+      continue;
+    }
+    const auto instructions = llvm::instructions(function);
+    const auto stores = std::count_if(instructions.begin(), instructions.end(),
+        [](const llvm::Instruction& i) { return llvm::isa<llvm::StoreInst>(i); });
+    ok &= expect(stores == test.stores, "only the plain slot writes and the two result writes remain");
+    const auto optimized = compile(output);
+    if (!optimized) {
+      return false;
+    }
+    for (std::uint64_t flags = 0; flags < 8; ++flags) {
+      for (const std::uint64_t x : {0ULL, 0x8000000000047261ULL, 0xffffffffffffffffULL}) {
+        GuestCpuStateV1 state{};
+        state.gpr[1] = x;
+        state.gpr[2] = 0xfedcba9876543210ULL;
+        state.gpr[3] = flags;
+        const std::uint64_t second = (flags & 1) != 0 ? state.gpr[2] : x;
+        ok &= expect(optimized->function(&state, nullptr) == 1 &&
+                         state.gpr[0] == x - state.gpr[2] &&
+                         state.gpr[4] == (second & 0x7ffff), test.name);
+      }
+    }
+  }
+  return ok;
+}
+
 bool testInvalidOptions() {
   struct Case {
     const char* name;
@@ -312,6 +496,7 @@ int main() {
   llvm::InitializeNativeTargetAsmPrinter();
   bool ok = true;
   ok &= testExecution();
+  ok &= testSlotFolding();
   ok &= testInvalidOptions();
   return ok ? 0 : 1;
 }

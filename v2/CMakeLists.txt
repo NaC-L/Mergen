@@ -25,6 +25,7 @@ add_library(mergen_v2_core STATIC
     src/ir/EqualValues.cpp
     src/ir/FiniteStateThreading.cpp
     src/ir/MbaSimplification.cpp
+    src/ir/PrivateSlotFolding.cpp
     src/pe/PeImage.cpp
 )
 

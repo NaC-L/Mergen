@@ -72,6 +72,11 @@ so that it does not keep the whole copy in memory. The section name is
 explicit because protectors keep their data and code in separate sections, so
 nothing in the image tells VM data from the program's own globals.
 
+If a private slot holds a reversibly encoded value, the optimizer can store
+the original value and drop the inverse write instead. It does this only when
+the control-flow edges prove that the load and inverse use the same slot, key
+and encoding, with no intervening write or other read of the encoded bytes.
+
 ADR 0017 runtime headers discard old conditional constraints and arbitrary
 pre-loop store/image history, keeping `image_memory_unknown=true`. Static mode
 alone continues to trust eligible readable, non-writable, file-backed image

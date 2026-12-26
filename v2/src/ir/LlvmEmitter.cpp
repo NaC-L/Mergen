@@ -7,6 +7,7 @@
 #include "EqualValues.hpp"
 #include "FiniteStateThreading.hpp"
 #include "MbaSimplification.hpp"
+#include "PrivateSlotFolding.hpp"
 
 #include <llvm/ADT/APInt.h>
 #include <llvm/ADT/DenseMap.h>
@@ -14472,6 +14473,13 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
     }
     const bool recovered = recover(true);
     if (recovery.private_memory_removed) {
+      llvm::Function& lifted = *module.getFunction("lifted");
+      if (foldPrivateSlots(lifted)) {
+        // A retained inverse result may now read a plain slot. Let O2 forward
+        // it and drop the writes that no longer have an observable reader.
+        run_pipeline();
+        forward_memory = true;
+      }
       forward_memory |= expandPrivateIndexes(*module.getFunction("lifted"));
     }
     if (!recovered && !forward_memory) {
