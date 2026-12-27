@@ -3465,6 +3465,31 @@ bool testStaticProvenEqualValues() {
             "  store i64 %wide, ptr %state\n  store i64 %carry, ptr %bp\n");
     return ir;
   }();
+  // Only the complement of the difference fits in few bits, while the lowest
+  // bit is the same for both.
+  const std::string lowest_bit =
+      "declare i32 @llvm.fshl.i32(i32, i32, i32)\n"
+      "define i32 @lifted(ptr %state, ptr %memory) {\n"
+      "entry:\n"
+      "  %bp = getelementptr i64, ptr %state, i64 1\n"
+      "  %a64 = load i64, ptr %state\n"
+      "  %b64 = load i64, ptr %bp\n"
+      "  %a = trunc i64 %a64 to i32\n"
+      "  %b = trunc i64 %b64 to i32\n"
+      "  %difference = sub i32 %a, %b\n"
+      "  %x = add i32 %difference, -1902069150\n"
+      "  %wide = and i32 %x, 6898255\n"
+      "  %narrow = and i32 %x, 168352\n"
+      "  %rest = sub i32 %wide, %narrow\n"
+      "  %y = add i32 %rest, -6898255\n"
+      "  %t = call i32 @llvm.fshl.i32(i32 %y, i32 %y, i32 7)\n"
+      "  %bit = and i32 %t, 128\n"
+      "  %y64 = zext i32 %y to i64\n"
+      "  %bit64 = zext i32 %bit to i64\n"
+      "  store i64 %y64, ptr %state\n"
+      "  store i64 %bit64, ptr %bp\n"
+      "  ret i32 1\n"
+      "}\n";
   // Two rounds of a key that starts as one of two constants and mixes in a few
   // low bits. Their carries never get to the bit that picks the next round.
   const auto small_operand = [](const std::string& mask) {
@@ -3515,7 +3540,8 @@ bool testStaticProvenEqualValues() {
       Case{"low half", low_half, true, 8},
       Case{"rolling key on a 65-bit sum", wide_sum, true, 14},
       Case{"key with a small operand", small_operand("31"), true, 2},
-      Case{"key with a wide operand", small_operand("65535"), false, 2}};
+      Case{"key with a wide operand", small_operand("65535"), false, 2},
+      Case{"lowest bit of a masked difference", lowest_bit, true, 18}};
   bool ok = true;
   for (const Case& test : cases) {
     auto optimized = mergen::v2::IrEmitter{}.optimize(test.ir + static_mode, Va{kEntryVa});

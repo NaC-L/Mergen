@@ -1247,7 +1247,15 @@ public:
       return LinearForm::known(left.constant & right.constant);
     }
     // ~x & y = y - (x & y) reduces every complement to one representative.
-    if (LinearForm inverse = lowBits(left.complement(), left_bits); isSimpler(inverse, left)) {
+    if (LinearForm inverse = lowBits(left.complement(), left_bits);
+        right.isConstant() && right.constant.isOne()) {
+      // Complementing twice would undo what (x + 1) & 1 became above. ~x - 1
+      // has the lowest bit of x itself.
+      --inverse.constant;
+      if (!inverse.constant[0] && isSimpler(inverse, left)) {
+        return bitAnd(std::move(inverse), std::move(right), split_xor);
+      }
+    } else if (isSimpler(inverse, left)) {
       LinearForm result = right;
       result.add(bitAnd(std::move(inverse), std::move(right), split_xor), minus_one);
       return result;
