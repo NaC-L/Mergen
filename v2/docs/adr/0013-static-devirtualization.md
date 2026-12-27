@@ -58,8 +58,18 @@ A Static jump or RET target that depends on one unknown bit is resolved by visit
 the instruction again on two paths, on which that bit and every register and stack
 value made from it are constants. VM branches work this way: a flag becomes a mask
 that blends two bytecode addresses. This needs a target that is constant for both
-values of the bit; otherwise the jump stays a handoff. Each such branch can double
-the work that follows, because the paths are not merged again.
+values of the bit; otherwise the jump stays a handoff.
+
+Each such branch can double the work that follows. After more than three of them,
+if runtime joins are allowed, Static mode first looks for the place where the two
+sides meet again: one side is followed to the end, and the other until four
+handlers in a row match. A handler is the code between two computed jumps. It
+matches when its address, its open calls and the image addresses it reads from
+registers before overwriting them are the same; these include its place in the
+bytecode. A second attempt then merges the sides at that place, like the arms of
+a conditional branch below. The place is only a hint: a wrong one can lose
+precision but not correctness. If that attempt leaves a jump unresolved or fails,
+the paths are lifted separately, as before.
 
 `LiftOptions::private_stack` (CLI `--private-stack`, off by default) covers a
 protector that keeps its VM state on the stack only. The caller asserts the last

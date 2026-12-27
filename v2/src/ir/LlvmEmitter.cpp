@@ -2328,6 +2328,75 @@ private:
   std::vector<llvm::Value*> select_conditions_;
 };
 
+// An instruction with one unknown bit that alone decides another value, and
+// what it is when that bit is clear and set.
+struct DecidingBit {
+  llvm::Instruction* source;
+  llvm::APInt clear;
+  llvm::APInt set;
+};
+
+// Protectors turn a flag into a mask and blend two bytecode addresses with
+// it. Returns that flag when each of its values makes `target` constant.
+// `known_bits` makes an empty analysis.
+template <typename MakeKnownBits>
+std::optional<DecidingBit> findDecidingBit(llvm::Value* target,
+                                           const MakeKnownBits& known_bits) {
+  constexpr std::size_t max_nodes = 4096;
+  constexpr unsigned max_tries = 64;
+  DeepKnownBits plain = known_bits();
+  unsigned tries = 0;
+  const auto deciding = [&](llvm::Value* value) -> std::optional<DecidingBit> {
+    auto* const source = llvm::dyn_cast<llvm::Instruction>(value);
+    if (source == nullptr || !source->getType()->isIntegerTy() ||
+        llvm::isa<llvm::PHINode>(source)) {
+      return std::nullopt;
+    }
+    const llvm::KnownBits known = plain.compute(source);
+    const llvm::APInt unknown = ~(known.Zero | known.One);
+    if (!unknown.isPowerOf2() || ++tries > max_tries) {
+      return std::nullopt;
+    }
+    const DecidingBit bit{source, known.One, known.One | unknown};
+    for (const llvm::APInt& outcome : {bit.clear, bit.set}) {
+      DeepKnownBits under = known_bits();
+      under.assume(source, outcome);
+      if (!under.compute(target).isConstant()) {
+        return std::nullopt;
+      }
+    }
+    return bit;
+  };
+  llvm::SetVector<llvm::Value*> nodes;
+  nodes.insert(target);
+  for (std::size_t index = 0;
+       index < nodes.size() && nodes.size() <= max_nodes && tries < max_tries; ++index) {
+    auto* const node = llvm::dyn_cast<llvm::Instruction>(nodes[index]);
+    if (node == nullptr || llvm::isa<llvm::PHINode>(node)) {
+      continue;
+    }
+    auto bit = deciding(node);
+    if (!bit) {
+      nodes.insert(node->op_begin(), node->op_end());
+      continue;
+    }
+    // More of the state is made from where the bit comes from.
+    tries = 0;
+    for (bool moved = true; moved;) {
+      moved = false;
+      for (llvm::Value* const operand : bit->source->operands()) {
+        if (auto earlier = deciding(operand)) {
+          bit = std::move(earlier);
+          moved = true;
+          break;
+        }
+      }
+    }
+    return bit;
+  }
+  return std::nullopt;
+}
+
 std::optional<bool> decidePredicate(
     const llvm::Value* predicate,
     const std::vector<std::pair<llvm::Value*, bool>>& constraints) {
@@ -4677,12 +4746,22 @@ public:
   using ConcreteRegisters =
       std::array<llvm::ConstantInt*, registerNames.size()>;
   [[nodiscard]] ConcreteRegisters concreteRegisters() const {
+    return concreteRegisters(current_);
+  }
+  [[nodiscard]] static ConcreteRegisters concreteRegisters(const Snapshot& state) {
     ConcreteRegisters result{};
     for (std::size_t index = 0; index < result.size(); ++index) {
-      result[index] = llvm::dyn_cast_or_null<llvm::ConstantInt>(current_.registers[index]);
+      result[index] = llvm::dyn_cast_or_null<llvm::ConstantInt>(state.registers[index]);
     }
     return result;
   }
+  // Registers a stretch of code reads before it overwrites them, as bit sets.
+  struct RegisterUse {
+    std::uint32_t inputs = 0;
+    std::uint32_t written = 0;
+  };
+  [[nodiscard]] RegisterUse registerUse() const { return use_; }
+  void setRegisterUse(RegisterUse use) { use_ = use; }
   using StackBindings = std::vector<std::pair<std::uint64_t, std::uint8_t>>;
   struct HeaderBindings {
     std::array<std::optional<std::uint64_t>, registerNames.size()> registers{};
@@ -4825,74 +4904,13 @@ public:
   // store to one of a few addresses forgets only those.
   void mergeArms() { merging_arms_ = true; }
 
-  // An instruction with one unknown bit that alone decides another value, and
-  // what it is when that bit is clear and set.
-  struct DecidingBit {
-    llvm::Instruction* source;
-    llvm::APInt clear;
-    llvm::APInt set;
-  };
-
-  // Protectors turn a flag into a mask and blend two bytecode addresses with
-  // it. Returns that flag when each of its values makes `target` constant.
+  // The flag that decides `target` on this path (ADR 0013).
   std::optional<DecidingBit> decidingBit(llvm::Value* target) {
-    constexpr std::size_t max_nodes = 4096;
-    constexpr unsigned max_tries = 64;
     if (options_.mode != LiftMode::Static || speculative_image_ == nullptr ||
         !canRetainStaticImage()) {
       return std::nullopt;
     }
-    DeepKnownBits plain = specializer();
-    unsigned tries = 0;
-    const auto deciding = [&](llvm::Value* value) -> std::optional<DecidingBit> {
-      auto* const source = llvm::dyn_cast<llvm::Instruction>(value);
-      if (source == nullptr || !source->getType()->isIntegerTy() ||
-          llvm::isa<llvm::PHINode>(source)) {
-        return std::nullopt;
-      }
-      const llvm::KnownBits known = plain.compute(source);
-      const llvm::APInt unknown = ~(known.Zero | known.One);
-      if (!unknown.isPowerOf2() || ++tries > max_tries) {
-        return std::nullopt;
-      }
-      const DecidingBit bit{source, known.One, known.One | unknown};
-      for (const llvm::APInt& outcome : {bit.clear, bit.set}) {
-        DeepKnownBits under = specializer();
-        under.assume(source, outcome);
-        if (!under.compute(target).isConstant()) {
-          return std::nullopt;
-        }
-      }
-      return bit;
-    };
-    llvm::SetVector<llvm::Value*> nodes;
-    nodes.insert(target);
-    for (std::size_t index = 0;
-         index < nodes.size() && nodes.size() <= max_nodes && tries < max_tries; ++index) {
-      auto* const node = llvm::dyn_cast<llvm::Instruction>(nodes[index]);
-      if (node == nullptr || llvm::isa<llvm::PHINode>(node)) {
-        continue;
-      }
-      auto bit = deciding(node);
-      if (!bit) {
-        nodes.insert(node->op_begin(), node->op_end());
-        continue;
-      }
-      // More of the state is made from where the bit comes from.
-      tries = 0;
-      for (bool moved = true; moved;) {
-        moved = false;
-        for (llvm::Value* const operand : bit->source->operands()) {
-          if (auto earlier = deciding(operand)) {
-            bit = std::move(earlier);
-            moved = true;
-            break;
-          }
-        }
-      }
-      return bit;
-    }
-    return std::nullopt;
+    return findDecidingBit(target, [this] { return specializer(); });
   }
 
   // Replaces everything in the current state that `source == value` decides.
@@ -4985,12 +5003,24 @@ public:
     --work;
     if (entry_rsp_ != nullptr && values.front()->getType()->isIntegerTy(64)) {
       const auto address = canonicalAddress(values.front());
-      if (address.first == entry_rsp_ &&
-          std::all_of(values.begin(), values.end(), [&](llvm::Value* value) {
+      if (std::all_of(values.begin(), values.end(), [&](llvm::Value* value) {
             return canonicalAddress(value) == address;
           })) {
-        builder_.SetInsertPoint(join);
-        return builder_.CreateAdd(entry_rsp_, builder_.getInt64(address.second));
+        if (address.first == entry_rsp_) {
+          builder_.SetInsertPoint(join);
+          return builder_.CreateAdd(entry_rsp_, builder_.getInt64(address.second));
+        }
+        // The base may belong to a path that does not reach this join, so an
+        // aligned one is made again from the entry RSP.
+        const auto aligned = alignedSource(address.first);
+        const auto source = aligned ? affineAddress(aligned->first) : std::nullopt;
+        if (source && source->root == entry_rsp_ && !source->negative) {
+          builder_.SetInsertPoint(join);
+          llvm::Value* const base = builder_.CreateAnd(
+              builder_.CreateAdd(entry_rsp_, builder_.getInt64(source->offset)),
+              builder_.getInt64(~(aligned->second - 1)));
+          return builder_.CreateAdd(base, builder_.getInt64(address.second));
+        }
       }
     }
     const auto* const first = llvm::dyn_cast<llvm::Instruction>(values.front());
@@ -5479,6 +5509,7 @@ private:
 
   llvm::Value* read64(Gpr reg) {
     const auto index = static_cast<std::size_t>(reg);
+    use_.inputs |= (1U << index) & ~use_.written;
     if (current_.registers[index] == nullptr) {
       current_.registers[index] = builder_.CreateAlignedLoad(
           builder_.getInt64Ty(), stateAddress(index * sizeof(std::uint64_t), registerNames[index]),
@@ -5530,6 +5561,9 @@ private:
   // bits of the containing 64-bit register.
   void write(const RegisterOperand& operand, llvm::Value* value) {
     const auto index = static_cast<std::size_t>(operand.reg);
+    if (operand.width == RegisterWidth::Bits64 || operand.width == RegisterWidth::Bits32) {
+      use_.written |= 1U << index;
+    }
     if (operand.width == RegisterWidth::Bits64) {
       current_.registers[index] = value;
     } else if (operand.width == RegisterWidth::Bits32) {
@@ -6967,6 +7001,7 @@ private:
   std::uint64_t* expansion_bytes_ = nullptr;
   bool track_memory_facts_ = false;
   bool merging_arms_ = false;
+  RegisterUse use_;
   bool always_faults_ = false;
   std::vector<std::pair<std::uint64_t, unsigned>> absolute_writes_;
   unsigned guest_kind_;
@@ -10209,10 +10244,34 @@ std::optional<Va> rejoinAddress(const PeImage& image, const Decoder& decoder,
   return Va{addresses[immediate[root]]};
 }
 
+// A point in the program of a VM: a handler with the image addresses it takes
+// in registers, among them its place in the bytecode. The handler's address
+// alone does not identify it, because every VM instruction reuses handlers.
+struct HandlerEntry {
+  Va address{};
+  std::vector<std::pair<std::uint8_t, std::uint64_t>> registers;
+  std::vector<Va> returns;
+  auto operator<=>(const HandlerEntry&) const = default;
+};
+
+// ADR 0013: where the two sides of a VM branch meet again. Only a hint for
+// where to merge, so a wrong one loses precision but cannot make the lift wrong.
+struct VmBranches {
+  enum class Use : std::uint8_t {
+    Limit, // Give up after a few branches, before their paths multiply.
+    Find,  // Follow one side to the end and the other until it meets the first.
+    Join,  // Merge both sides where `joins` says.
+  };
+  using Branch = std::pair<Va, HandlerEntry>;
+  Use use = Use::Limit;
+  std::map<Branch, HandlerEntry> joins;
+  bool too_many = false;
+};
+
 Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
                                    const LiftOptions& options, LoopJoins joins,
                                    const JumpTargets& known_jumps, bool route_returns,
-                                   bool stop_when_certain) {
+                                   bool stop_when_certain, VmBranches* vm_branches) {
   const bool merge_arms = joins == LoopJoins::MergedArms;
   const bool runtime_joins = joins != LoopJoins::Disabled && !merge_arms;
   const bool profiled = !options.dispatch_targets.empty();
@@ -10264,6 +10323,22 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     std::size_t header_key = 0;
     bool static_image_after_join = false;
   };
+  // Where a path is in a VM's program, while VM branches are found or joined.
+  struct Handler {
+    // One side of a branch this path took. The second side compares its
+    // handlers with those of the first and counts how many matched in a row.
+    struct Side {
+      std::size_t branch;
+      bool first;
+      bool started = false; // Has left the handler that branched.
+      unsigned matches = 0;
+      HandlerEntry match{};
+    };
+    Va address;
+    StateLifter::ConcreteRegisters registers;
+    std::vector<Va> returns;
+    std::vector<Side> sides;
+  };
   struct Visit {
     Va address;
     llvm::BasicBlock* block;
@@ -10284,6 +10359,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     std::size_t merge_frame = no_history;
     bool merge_taken = false;
     std::uint64_t exit_distance = 0; // Visits this path needs at least, if known.
+    std::shared_ptr<const Handler> handler;
+    StateLifter::RegisterUse register_use;
   };
   ConditionNumbers condition_numbers;
   std::vector<Visit> pending;
@@ -10297,17 +10374,52 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     bool parent_taken = false;
     std::size_t open = 0;
     std::vector<StateLifter::Arrival> arrivals;
+    // Constants an arrival needs as well; empty when the address is enough.
+    std::vector<std::pair<std::uint8_t, std::uint64_t>> registers;
   };
   std::vector<MergeFrame> merge_frames;
+  const bool find_joins =
+      vm_branches != nullptr && vm_branches->use == VmBranches::Use::Find;
+  const bool track_handlers =
+      find_joins || (vm_branches != nullptr && vm_branches->use == VmBranches::Use::Join);
+  // While finding joins: each branch, and the handlers its first side entered.
+  std::vector<std::pair<VmBranches::Branch, std::set<HandlerEntry>>> found_branches;
+  unsigned vm_splits = 0;
+  const auto holds = [](const StateLifter::Snapshot& state, const auto& registers) {
+    return std::all_of(registers.begin(), registers.end(), [&](const auto& item) {
+      const auto* constant =
+          llvm::dyn_cast_or_null<llvm::ConstantInt>(state.registers[item.first]);
+      return constant != nullptr && constant->getZExtValue() == item.second;
+    });
+  };
+  const auto handlerEntry = [&](const Handler& handler) {
+    HandlerEntry result{handler.address, {}, handler.returns};
+    const std::uint32_t inputs = lifter.registerUse().inputs;
+    for (std::size_t index = 0; index < handler.registers.size(); ++index) {
+      if ((inputs >> index & 1U) == 0 || handler.registers[index] == nullptr) {
+        continue;
+      }
+      const std::uint64_t value = handler.registers[index]->getZExtValue();
+      // Its own address says nothing about the place in the bytecode.
+      if (value != handler.address.value &&
+          value - image.imageBase().value < image.imageSize()) {
+        result.registers.emplace_back(static_cast<std::uint8_t>(index), value);
+      }
+    }
+    return result;
+  };
   std::unordered_map<std::uint64_t, std::optional<Va>> rejoin_addresses;
   std::size_t active_frame = no_history;   // Frame that new visits belong to,
   bool active_taken = false;               // and the arm of its branch.
   std::size_t finished_frame = no_history; // Frame of the visit just processed.
   const auto deliver = [&](Va destination, StateLifter::Arrival arrival,
-                           std::vector<Va> returns, std::size_t frame) {
+                           std::vector<Va> returns, std::size_t frame,
+                           std::shared_ptr<const Handler> handler,
+                           StateLifter::RegisterUse register_use) {
     if (frame != no_history) {
       MergeFrame& target = merge_frames[frame];
-      if (target.join == destination && target.returns == returns) {
+      if (target.join == destination && target.returns == returns &&
+          holds(arrival.state, target.registers)) {
         target.arrivals.push_back(std::move(arrival));
         return;
       }
@@ -10318,6 +10430,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     next.hints = lifter.hintSnapshot();
     next.merge_frame = frame;
     next.merge_taken = arrival.taken;
+    next.handler = std::move(handler);
+    next.register_use = register_use;
     pending.push_back(std::move(next));
   };
   const auto settle = [&](std::size_t frame) {
@@ -10339,7 +10453,13 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
           }
         }
         merged.taken = done.parent_taken;
-        deliver(done.join, std::move(merged), std::move(done.returns), done.parent);
+        std::shared_ptr<const Handler> handler;
+        if (track_handlers) {
+          handler = std::make_shared<Handler>(Handler{
+              done.join, StateLifter::concreteRegisters(merged.state), done.returns, {}});
+        }
+        deliver(done.join, std::move(merged), std::move(done.returns), done.parent,
+                std::move(handler), {});
       }
       if (done.parent != no_history) {
         --merge_frames[done.parent].open;
@@ -10360,6 +10480,9 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
   pending.push_back({entry, lifter.makeBlock(entry), lifter.snapshot(), {}, {}});
   lifter.enter(pending.back().block, true);
   pending.back().hints = lifter.hintSnapshot();
+  if (track_handlers) {
+    pending.back().handler = std::make_shared<Handler>(Handler{entry, {}, {}, {}});
+  }
   std::vector<History> history;
   std::map<std::vector<Va>, std::size_t> return_contexts;
   std::vector<const std::vector<Va>*> canonical_returns;
@@ -11207,6 +11330,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     }
 
     lifter.resume(visit.block, visit.state, std::move(visit.hints));
+    lifter.setRegisterUse(visit.register_use);
     lifter.setConstraints(visit.generic ? PathConstraints{} : PathConstraints{visit.constraints});
     if (visit.header_key != 0) {
       lifter.seedHeaderStack(canonical_header_keys[visit.header_key]->stack);
@@ -11583,6 +11707,37 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       return Successor{block, true, false, no_history, no_history, hint_context};
     };
     const std::size_t visit_constraints = visit.constraints.size();
+    // Ends the current handler at a computed jump. Returns false when this path
+    // has met the other side of a branch and needs no further lifting.
+    const auto enterHandler = [&](Va destination, const std::vector<Va>& returns) {
+      constexpr unsigned enough_matches = 4;
+      Handler following{destination, lifter.concreteRegisters(), returns, visit.handler->sides};
+      const HandlerEntry finished = handlerEntry(*visit.handler);
+      if (find_joins) {
+        for (auto& side : following.sides) {
+          if (!std::exchange(side.started, true) || finished.registers.empty()) {
+            continue;
+          }
+          auto& [branch, handlers] = found_branches[side.branch];
+          if (side.first) {
+            handlers.insert(finished);
+          } else if (!handlers.contains(finished)) {
+            side.matches = 0;
+          } else {
+            if (side.matches++ == 0) {
+              side.match = finished;
+            }
+            if (side.matches == enough_matches) {
+              vm_branches->joins.try_emplace(branch, side.match);
+              return false;
+            }
+          }
+        }
+      }
+      visit.handler = std::make_shared<Handler>(std::move(following));
+      return true;
+    };
+    bool splitting = false; // The next visit repeats this instruction.
     const auto enqueue = [&](Va destination, const Successor& edge,
                              std::vector<Va> returns,
                              std::vector<std::pair<llvm::Value*, bool>> constraints) {
@@ -11597,6 +11752,17 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       }
       if (!edge.enqueue) {
         return;
+      }
+      auto handler = visit.handler;
+      StateLifter::RegisterUse register_use = lifter.registerUse();
+      if (track_handlers && !splitting && (indirect || instruction.flow == FlowKind::Return)) {
+        // Every target of this jump ends the same handler.
+        const bool open = enterHandler(destination, returns);
+        std::swap(handler, visit.handler);
+        if (!open) {
+          return;
+        }
+        register_use = {};
       }
       if (edge.runtime_header) {
         StateLifter::Snapshot state;
@@ -11622,11 +11788,13 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         }
         deliver(destination,
                 {edge.block, std::move(state), std::move(constraints), active_taken},
-                std::move(returns), active_frame);
+                std::move(returns), active_frame, std::move(handler), register_use);
       } else {
         pending.push_back({destination, edge.block, lifter.snapshot(), std::move(returns),
                            std::move(constraints), current_history, runtime_edges, visit.region,
                            lifter.hintSnapshot(), edge.hint_context});
+        pending.back().handler = std::move(handler);
+        pending.back().register_use = register_use;
         if (stop_when_certain) {
           const auto known = exit_distances.find(destination.value);
           pending.back().exit_distance = known == exit_distances.end() ? 1 : known->second;
@@ -11644,13 +11812,40 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       if (runtime_joins) {
         ++runtime_edges;
       }
+      ++vm_splits;
       llvm::BasicBlock* const set = lifter.makeBlock(address);
       llvm::BasicBlock* const clear = lifter.makeBlock(address);
       llvm::Value* const condition = lifter.isSet(*bit);
       lifter.branchOn(condition, set, clear, address);
       const auto state = lifter.snapshot();
       const auto hints = lifter.hintSnapshot();
+      const auto handler = visit.handler;
+      if (track_handlers) {
+        VmBranches::Branch branch{address, handlerEntry(*handler)};
+        if (find_joins) {
+          found_branches.emplace_back(std::move(branch), std::set<HandlerEntry>{});
+        } else if (const auto join = vm_branches->joins.find(branch);
+                   join != vm_branches->joins.end()) {
+          if (active_frame != no_history) {
+            ++merge_frames[active_frame].open;
+          }
+          merge_frames.push_back({join->second.address, join->second.returns, condition,
+                                  active_frame, active_taken, 0, {}, join->second.registers});
+          active_frame = merge_frames.size() - 1;
+        }
+      }
+      const bool new_frame = active_frame != finished_frame; // Else keep the outer arm.
+      splitting = true;
       for (const bool outcome : {false, true}) {
+        if (new_frame) {
+          active_taken = outcome;
+        }
+        if (find_joins) {
+          // The side queued last is lifted first.
+          Handler side = *handler;
+          side.sides.push_back({found_branches.size() - 1, outcome});
+          visit.handler = std::make_shared<Handler>(std::move(side));
+        }
         lifter.resume(outcome ? set : clear, state, hints);
         lifter.specialize(bit->source, outcome ? bit->set : bit->clear);
         const Successor edge = successor(address, visit.returns);
@@ -11661,6 +11856,14 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       }
       return true;
     };
+    constexpr unsigned few_splits = 3;
+    if (vm_branches != nullptr && vm_branches->use == VmBranches::Use::Limit &&
+        vm_splits > few_splits) {
+      vm_branches->too_many = true;
+      return Result<EmittedIr>::failure(makeError(
+          DiagnosticStage::LiftService, DiagnosticCode::LiftInstructionLimitExceeded, address,
+          "separate paths multiply at the branches of a VM"));
+    }
     if (instruction.flow == FlowKind::Interrupt) {
       has_return = true;
       lifter.finishInterrupt(address);
@@ -11930,6 +12133,10 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         alternative = Va{no->getZExtValue()};
         selector = select->getCondition();
       } else if (const auto values = lifter.addressValues(target_expression)) {
+        // Unknown address bits can add table entries that no path reads.
+        if (values->size() > 2 && split(target_expression)) {
+          continue;
+        }
         for (const llvm::APInt& value : *values) {
           if (value.getBitWidth() > 64) {
             indirect_candidates.clear();
@@ -12148,13 +12355,13 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
     return !result && (result.error().code == DiagnosticCode::LiftInstructionLimitExceeded ||
                        result.error().code == DiagnosticCode::LiftByteLimitExceeded);
   };
-  const auto attempt = [&](LoopJoins joins) {
+  const auto attempt = [&](LoopJoins joins, VmBranches* vm_branches = nullptr) {
     // Stopping early can report the limit where lifting on would have met another
     // error, so it is used only when no other strategy depends on which it was.
     const bool stop_when_certain = joins == LoopJoins::Disabled && !allow_runtime_joins &&
                                    options.dispatch_targets.empty();
     return emitPathsAttempt(image, entry, limits, options, joins, known_jumps_,
-                            !automatic_retry_, stop_when_certain);
+                            !automatic_retry_, stop_when_certain, vm_branches);
   };
   // ADR 0013: paths multiplied at branches that no strategy could decide, or a
   // jump target was lost. In Static mode a merged result has to resolve every
@@ -12173,7 +12380,19 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
                                                                     : std::move(result);
   };
   if (!allow_runtime_joins || !automatic_retry_) {
-    auto separate = attempt(LoopJoins::Disabled);
+    VmBranches vm_branches;
+    const bool limit_branches = may_merge && allow_runtime_joins;
+    auto separate = attempt(LoopJoins::Disabled, limit_branches ? &vm_branches : nullptr);
+    if (vm_branches.too_many) {
+      vm_branches.use = VmBranches::Use::Find;
+      static_cast<void>(attempt(LoopJoins::Disabled, &vm_branches));
+      vm_branches.use = VmBranches::Use::Join;
+      auto joined = attempt(LoopJoins::MergedArms, &vm_branches);
+      if (joined && !joined.value().unresolved_exit) {
+        return joined;
+      }
+      separate = attempt(LoopJoins::Disabled);
+    }
     if (!allow_runtime_joins) {
       return separate;
     }
@@ -12714,7 +12933,19 @@ private:
     if (conversion == nullptr || !conversion->getOperand(0)->getType()->isIntegerTy(64)) {
       return std::nullopt;
     }
-    const auto values = mergedValues(conversion->getOperand(0), true);
+    auto values = mergedValues(conversion->getOperand(0), true);
+    if (!values) {
+      // A VM branch that reads the bytecode of either side.
+      const auto known_bits = [this] { return DeepKnownBits(layout_); };
+      if (const auto bit = findDecidingBit(conversion->getOperand(0), known_bits)) {
+        values.emplace();
+        for (const llvm::APInt& outcome : {bit->clear, bit->set}) {
+          DeepKnownBits under = known_bits();
+          under.assume(bit->source, outcome);
+          values->push_back(under.compute(conversion->getOperand(0)).getConstant());
+        }
+      }
+    }
     if (!values || values->empty()) {
       return std::nullopt;
     }

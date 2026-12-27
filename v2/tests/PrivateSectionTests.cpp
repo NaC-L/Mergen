@@ -340,6 +340,111 @@ bool testPrivateStack() {
 }
 
 // x + key == key only holds for x == 0, and only with the key that encoded x.
+// A small VM: every handler ends in mov rax,[rsi]; add rsi,8; jmp rax. The
+// program has four branches on bits of ecx that skip a handler or not.
+bool testJoinedVmBranches() {
+  constexpr unsigned rounds = 4;
+  const Image image;
+  const std::uint64_t code_base = image.base() + kSectionRva;
+  Bytes code;
+  const auto quad = [&](std::uint64_t value) {
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>(value >> (8 * byte)));
+    }
+  };
+  const auto handler = [&](std::initializer_list<Bytes> parts) {
+    const std::uint64_t address = code_base + code.size();
+    for (const Bytes& part : parts) {
+      code.insert(code.end(), part.begin(), part.end());
+    }
+    code.insert(code.end(), {0x48, 0x8b, 0x06, 0x48, 0x83, 0xc6, 0x08, 0xff, 0xe0});
+    return address;
+  };
+  handler({{0x31, 0xd2}, {0x48, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0}}); // xor edx,edx; mov rsi,program
+  const std::uint64_t mix = handler({{0x8d, 0x54, 0x52, 0x01}}); // lea edx,[rdx+rdx*2+1]
+  const std::uint64_t blend = handler({{0x31, 0xca}});           // xor edx,ecx
+  Bytes hidden; // Enough NOTs that the mask is not a small set of values.
+  for (unsigned count = 0; count < 20; ++count) {
+    hidden.insert(hidden.end(), {0x49, 0xf7, 0xd2}); // not r10
+  }
+  const std::uint64_t branch = handler({{0x41, 0x89, 0xca,         // mov r10d,ecx
+                                         0x41, 0x83, 0xe2, 0x01,   // and r10d,1
+                                         0x49, 0xf7, 0xda},        // neg r10
+                                        hidden,
+                                        {0x4c, 0x8b, 0x06,         // mov r8,[rsi]
+                                         0x4c, 0x8b, 0x4e, 0x08,   // mov r9,[rsi+8]
+                                         0x4d, 0x31, 0xc1,         // xor r9,r8
+                                         0x4d, 0x21, 0xd1,         // and r9,r10
+                                         0x4d, 0x31, 0xc8,         // xor r8,r9
+                                         0x4c, 0x89, 0xc6,         // mov rsi,r8
+                                         0xd1, 0xe9}});            // shr ecx,1
+  const std::uint64_t leave = code_base + code.size();
+  code.insert(code.end(), {0x89, 0xd0, 0xc3}); // mov eax,edx; ret
+  code.resize((code.size() + 15) / 16 * 16, 0xcc);
+  const std::uint64_t program = code_base + code.size();
+  for (unsigned byte = 0; byte < 8; ++byte) {
+    code[4 + byte] = static_cast<std::uint8_t>(program >> (8 * byte));
+  }
+  for (unsigned round = 0; round < rounds; ++round) {
+    const std::uint64_t start = code_base + code.size();
+    quad(branch);
+    quad(start + 24); // Where a clear bit leads, and a set one.
+    quad(start + 32);
+    quad(mix);
+    for (const std::uint64_t next : {mix, blend, mix, mix, mix, mix}) {
+      quad(next);
+    }
+  }
+  quad(leave);
+  if (!expect(code.size() <= kSectionRawSize, "the VM fits in the code section")) {
+    return false;
+  }
+  std::memcpy(image.memory.get() + kSectionRva, code.data(), code.size());
+
+  LiftRequest request = makeRequest(code, image.base());
+  request.options.private_sections.clear();
+  request.options.stack_outside_image = true;
+  request.limits.max_instructions = 500; // Separate paths need more.
+  const auto lifted = LiftService{}.lift(std::move(request));
+  if (!expect(static_cast<bool>(lifted), "the sides of VM branches are joined")) {
+    return false;
+  }
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  bool ok = true;
+  for (std::uint32_t input = 0; input < 64; ++input) {
+    const std::uint32_t ecx = input | input << 13 | 0x5a000000;
+    std::uint32_t rest = ecx;
+    std::uint32_t expected = 0;
+    const auto mixed = [&] { expected = expected * 3 + 1; };
+    for (unsigned round = 0; round < rounds; ++round) {
+      const bool skip = (rest & 1) != 0;
+      rest >>= 1;
+      if (!skip) {
+        mixed();
+      }
+      mixed();
+      expected ^= rest;
+      mixed();
+      mixed();
+      mixed();
+      mixed();
+    }
+    alignas(16) std::array<std::uint8_t, 256> stack{};
+    GuestCpuStateV1 state{};
+    GuestMemoryV1 memory{};
+    state.gpr[1] = ecx;
+    state.gpr[4] = reinterpret_cast<std::uintptr_t>(stack.data() + 128);
+    const auto exit = compiled->function(&state, &memory);
+    ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                     static_cast<std::uint32_t>(state.gpr[0]) == expected,
+                 "joined VM branches keep each side's result");
+  }
+  return ok;
+}
+
 bool testEncodedZero() {
   bool ok = true;
   for (const bool same_key : {true, false}) {
@@ -740,6 +845,7 @@ int main() {
   bool ok = true;
   ok &= testExecution();
   ok &= testPrivateStack();
+  ok &= testJoinedVmBranches();
   ok &= testSlotFolding();
   ok &= testInvalidOptions();
   return ok ? 0 : 1;
