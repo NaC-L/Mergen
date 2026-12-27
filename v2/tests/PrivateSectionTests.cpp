@@ -287,6 +287,58 @@ bool testExecution() {
   return ok;
 }
 
+// private_stack drops writes below the entry RSP and nothing else.
+bool testPrivateStack() {
+  const Image image;
+  Bytes code = {0x48, 0x8d, 0x44, 0x24, 0xc0,        // lea rax,[rsp-0x40]
+                0x49, 0x89, 0xc2,                    // mov r10,rax
+                0x48, 0x83, 0xe0, 0xf0,              // and rax,-16
+                0x49, 0x83, 0xca, 0x0f,              // or r10,15
+                0x89, 0x48, 0x08,                    // mov [rax+8],ecx
+                0x66, 0x41, 0x89, 0x52, 0xf9};       // mov [r10-7],dx
+  relative(code, {0x89, 0x15}, kSlot);               // mov [slot],edx
+  code.insert(code.end(), {0x8b, 0x40, 0x08, 0xc3}); // mov eax,[rax+8]; ret
+  LiftRequest request = makeRequest(code, image.base());
+  request.options.private_sections.clear();
+  request.options.private_stack = true;
+  LiftRequest guarded = request;
+  guarded.options.mode = LiftMode::Guarded;
+  const auto refused = LiftService{}.lift(std::move(guarded));
+  bool ok = expect(!refused && refused.error().code == DiagnosticCode::LiftInvalidOptions,
+                   "private_stack needs static mode");
+  const auto lifted = LiftService{}.lift(std::move(request));
+  if (!expect(static_cast<bool>(lifted), "private stack lifts")) {
+    return false;
+  }
+  const RecoveryReport& report = lifted.value().recovery;
+  ok &= expect(report.private_memory_removed && report.options.private_stack &&
+                   report.options.stack_outside_image && report.options.private_sections.empty(),
+               "the report says that only the stack is private");
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  for (std::size_t alignment = 0; alignment < 16; ++alignment) {
+    alignas(16) std::array<std::uint8_t, 512> stack{};
+    GuestCpuStateV1 state{};
+    GuestMemoryV1 memory{};
+    state.gpr[1] = 0x11223344;
+    state.gpr[2] = 0xaabbccdd;
+    state.gpr[4] = reinterpret_cast<std::uintptr_t>(stack.data() + 256 + alignment);
+    const auto exit = compiled->function(&state, &memory);
+    std::uint32_t slot = 0;
+    std::memcpy(&slot, image.memory.get() + kDataRva + kSlot, sizeof(slot));
+    ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                     static_cast<std::uint32_t>(state.gpr[0]) == 0x1122ccdd,
+                 "an aligned private stack keeps its values");
+    ok &= expect(slot == 0xaabbccdd, "private_stack keeps writes to sections");
+    ok &= expect(std::all_of(stack.begin(), stack.end(),
+                             [](std::uint8_t byte) { return byte == 0; }),
+                 "private_stack drops writes below the entry RSP");
+  }
+  return ok;
+}
+
 // x + key == key only holds for x == 0, and only with the key that encoded x.
 bool testEncodedZero() {
   bool ok = true;
@@ -687,6 +739,7 @@ int main() {
   llvm::InitializeNativeTargetAsmPrinter();
   bool ok = true;
   ok &= testExecution();
+  ok &= testPrivateStack();
   ok &= testSlotFolding();
   ok &= testInvalidOptions();
   return ok ? 0 : 1;

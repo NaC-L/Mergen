@@ -23,8 +23,11 @@ namespace mergen::v2 {
 
 class PeImage;
 
-// Guest addresses behind LiftOptions::private_sections, as [begin, end).
-using PrivateMemory = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+// What LiftOptions::private_stack and private_sections let the optimizer drop.
+struct PrivateMemory {
+  bool stack = false; // Below the entry RSP.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> sections; // As [begin, end).
+};
 
 // An emitted module with the context that owns its types, plus its printed
 // form. Handing the module itself to IrEmitter::optimize avoids parsing `text`.

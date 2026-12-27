@@ -61,11 +61,19 @@ that blends two bytecode addresses. This needs a target that is constant for bot
 values of the bit; otherwise the jump stays a handoff. Each such branch can double
 the work that follows, because the paths are not merged again.
 
+`LiftOptions::private_stack` (CLI `--private-stack`, off by default) covers a
+protector that keeps its VM state on the stack only. The caller asserts the last
+two points of the list below for the stack: nothing reads it below the entry RSP
+after the lifted code exits, and the code reaches it only through addresses
+computed from RSP. It has the same requirements as `private_sections`, implies
+`stack_outside_image`, and is implied by `private_sections`. The Windows x64 ABI
+gives both for a function that returns.
+
 `LiftOptions::private_sections` (CLI `--private-section=<name>[,<name>...]`,
 empty by default) names writable sections that belong to the lifted code alone,
 such as a protector's VM data. It needs Static mode and flat memory without host
 calls; anything else, or a name without a writable section, fails with
-`lift.invalid_options`. It implies `stack_outside_image`. The caller asserts
+`lift.invalid_options`. It implies `private_stack`. The caller asserts
 that, for each call:
 
 - The sections hold their file bytes at entry, except loader-initialized ranges.

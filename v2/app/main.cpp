@@ -426,6 +426,7 @@ std::string renderRecoveryReport(const mergen::v2::RecoveryReport& report) {
          << (report.options.stack_outside_image ? "true" : "false")
          << ", \"private_sections\": ";
   writeSectionNames(output, report.options.private_sections);
+  output << ", \"private_stack\": " << (report.options.private_stack ? "true" : "false");
   output << ", \"private_memory_removed\": "
          << (report.private_memory_removed ? "true" : "false")
          << ", \"dispatch_targets\": [";
@@ -537,6 +538,7 @@ std::string renderLiftResponse(const mergen::v2::RecoveryReport& recovery,
          << ",\"stack_outside_image\":" << (options.stack_outside_image ? "true" : "false")
          << ",\"private_sections\":";
   writeSectionNames(output, options.private_sections);
+  output << ",\"private_stack\":" << (options.private_stack ? "true" : "false");
   output << ",\"private_memory_removed\":"
          << (recovery.private_memory_removed ? "true" : "false")
          << ",\"dispatch_profile_pairs\":" << profile_pairs << ",\"live_out\":[";
@@ -766,6 +768,8 @@ int main(int argc, char** argv) {
       options.prefer_loops = true;
     } else if (argument == "--stack-outside-image") {
       options.stack_outside_image = true;
+    } else if (argument == "--private-stack") {
+      options.private_stack = true;
     } else if (argument.starts_with(private_prefix)) {
       if (!parseSectionNames(argument.substr(private_prefix.size()), options.private_sections)) {
         return report.fail("cli", "cli.invalid_arguments", 0,
@@ -799,7 +803,7 @@ int main(int argc, char** argv) {
         "cli", "cli.invalid_arguments", 0,
         "usage: mergen_v2 [--json] [--output-dir=<path>] [--static] [--flat] "
         "[--host-calls] [--recover-dispatch] [--prefer-loops] [--stack-outside-image] "
-        "[--private-section=<names>] [--dispatch-profile=<path>] "
+        "[--private-section=<names>] [--private-stack] [--dispatch-profile=<path>] "
         "[--live-out=<fields>] [--max-instructions=<count>] [--max-bytes=<count>] "
         "<pe-file> <entry-va>");
   }

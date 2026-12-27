@@ -12504,7 +12504,7 @@ bool rebaseHostAddresses(llvm::Function& function) {
   return changed;
 }
 
-// ADR 0013, LiftOptions::private_sections: moves the stack below the entry RSP
+// ADR 0013, LiftOptions::private_stack: moves the stack below the entry RSP
 // and the written parts of the private sections into allocas that start with the
 // memory's contents. Nothing reads that memory afterwards, so its final contents
 // are never written back and SROA deletes whatever only maintained them.
@@ -12661,6 +12661,14 @@ private:
       const auto aligned = valueRange(binary->getOperand(0), depth + 1);
       if (aligned && aligned->stack) {
         return add(*aligned, Range{false, mask->getSExtValue() + 1, 0});
+      }
+    }
+    if (binary->getOpcode() == llvm::Instruction::Or && mask != nullptr &&
+        mask->getBitWidth() == 64 && mask->getValue().isMask() && !mask->isMinusOne()) {
+      // LLVM writes the last byte of an aligned block this way.
+      const auto start = valueRange(binary->getOperand(0), depth + 1);
+      if (start && start->stack) {
+        return add(*start, Range{false, 0, mask->getSExtValue()});
       }
     }
     return std::nullopt;
@@ -12839,7 +12847,7 @@ private:
       is_private = range->low < 0;
     } else {
       // The caller asserts that only RSP leads to the private stack.
-      for (const auto& [first, last] : memory_) {
+      for (const auto& [first, last] : memory_.sections) {
         const bool inside = within(first, last);
         if (!inside && end > static_cast<std::int64_t>(first) &&
             range->low < static_cast<std::int64_t>(last)) {
@@ -14793,7 +14801,7 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
     run_function_pass(llvm::LowerAtomicPass());
   }
   const auto remove_private_memory = [&]() {
-    if (!owns_memory || private_memory.empty()) {
+    if (!owns_memory || !private_memory.stack) {
       return false;
     }
     llvm::Function* const lifted = module.getFunction("lifted");

@@ -384,10 +384,11 @@ bool expectDefaultOptions(const llvm::json::Object& response, const std::string&
                    options.getBoolean("prefer_loops") == std::optional<bool>(false) &&
                    options.getBoolean("stack_outside_image") == std::optional<bool>(false) &&
                    texts(options, "private_sections").empty() &&
+                   options.getBoolean("private_stack") == std::optional<bool>(false) &&
                    options.getBoolean("private_memory_removed") == std::optional<bool>(false) &&
                    options.getInteger("dispatch_profile_pairs") ==
                        std::optional<std::int64_t>(0) &&
-                   options.size() == 10,
+                   options.size() == 11,
                context + ": reports default options: " + compact(options));
   ok &= expect(texts(options, "live_out") == kAllLiveFields,
                context + ": default live_out lists every field in ABI order: " +

@@ -88,8 +88,12 @@ struct LiftOptions {
   // Static flat lifts only: names of writable PE sections that belong to the
   // lifted code alone, such as a protector's VM data (ADR 0013). They hold
   // their file bytes at entry, and nothing reads them, or the stack below the
-  // entry RSP, once the lifted code exits. Implies stack_outside_image.
+  // entry RSP, once the lifted code exits. Implies private_stack.
   std::vector<std::string> private_sections;
+  // Static flat lifts only: nothing reads the stack below the entry RSP once the
+  // lifted code exits, and the code reaches its own stack only through addresses
+  // computed from RSP (ADR 0013). Implies stack_outside_image.
+  bool private_stack = false;
   // Native-observed destinations, guarded against actual guest targets.
   // An empty profile preserves ordinary lifting and unknown-target handoff.
   std::map<Va, std::vector<Va>> dispatch_targets;
