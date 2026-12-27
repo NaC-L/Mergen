@@ -1531,14 +1531,15 @@ private:
       return bounds->second.getActiveBits();
     }
     const auto parts = xors_.find(form);
-    if (parts == xors_.end()) {
+    // Two forms can each be recorded as an XOR with the other.
+    if (parts == xors_.end() || !measuring_.insert(form).second) {
       return form.width();
     }
     unsigned bits = parts->second.constant.getActiveBits();
     for (const LinearForm& term : parts->second.terms) {
-      const bool itself = !(term < form) && !(form < term);
-      bits = itself ? form.width() : std::max(bits, activeBits(term));
+      bits = std::max(bits, activeBits(term));
     }
+    measuring_.erase(form);
     return bits;
   }
 
@@ -1628,6 +1629,7 @@ private:
 
   std::vector<Origin> origins_; // By unknown.
   std::map<LinearForm, XorParts> xors_;
+  mutable std::set<LinearForm> measuring_; // Forms that sumBits() is working on.
   std::unordered_map<const llvm::Value*, unsigned> values_;
   std::map<std::pair<LinearForm, LinearForm>, unsigned> ands_;
   std::map<std::pair<LinearForm, unsigned>, unsigned> rotations_;
@@ -2128,7 +2130,13 @@ const llvm::APInt* evaluateBound(const llvm::Value* value,
 // Anything unsupported or over budget is unknown bits, never a guess.
 class DeepKnownBits {
 public:
+  // Immutable memory contents, as address and size in bytes.
+  using ReadMemory =
+      std::function<std::optional<std::uint64_t>(std::uint64_t address, unsigned size)>;
+
   explicit DeepKnownBits(const llvm::DataLayout& layout) : layout_(layout) {}
+  DeepKnownBits(const llvm::DataLayout& layout, ReadMemory read, std::size_t max_nodes)
+      : layout_(layout), read_(std::move(read)), max_nodes_(max_nodes) {}
 
   // Fixes the value of a condition for everything computed afterwards.
   void assume(const llvm::Value* condition, bool value) {
@@ -2136,6 +2144,9 @@ public:
       known_.insert_or_assign(instruction,
                               llvm::KnownBits::makeConstant(llvm::APInt(1, value ? 1 : 0)));
     }
+  }
+  void assume(const llvm::Instruction* instruction, const llvm::APInt& value) {
+    known_.insert_or_assign(instruction, llvm::KnownBits::makeConstant(value));
   }
   // Distinct conditions of the selects that could not be resolved, in visiting
   // order.
@@ -2155,7 +2166,7 @@ public:
     if (const auto found = known_.find(instruction); found != known_.end()) {
       return found->second;
     }
-    if (depth == kMaxDepth || known_.size() == kMaxNodes) {
+    if (depth == kMaxDepth || known_.size() >= max_nodes_) {
       return llvm::KnownBits(width);
     }
     llvm::KnownBits result = evaluate(*instruction, width, depth + 1);
@@ -2165,7 +2176,6 @@ public:
 
 private:
   static constexpr unsigned kMaxDepth = 256;
-  static constexpr std::size_t kMaxNodes = 1024;
 
   llvm::KnownBits evaluate(const llvm::Instruction& instruction, unsigned width,
                            unsigned depth) {
@@ -2230,9 +2240,54 @@ private:
       }
       return result;
     }
-    default:
-      return llvm::computeKnownBits(&instruction, layout_);
+    case Instruction::Load: {
+      const auto& load = llvm::cast<llvm::LoadInst>(instruction);
+      const auto* const pointer = llvm::dyn_cast<llvm::IntToPtrInst>(load.getPointerOperand());
+      if (!read_ || pointer == nullptr || !load.isSimple() || width > 64 || width % 8 != 0) {
+        break;
+      }
+      const KnownBits address = compute(pointer->getOperand(0), depth);
+      if (address.isConstant() && address.getBitWidth() == 64) {
+        if (const auto bytes = read_(address.getConstant().getZExtValue(), width / 8)) {
+          return KnownBits::makeConstant(llvm::APInt(width, *bytes));
+        }
+      }
+      break;
     }
+    case Instruction::Call: {
+      const auto* const call = llvm::dyn_cast<llvm::IntrinsicInst>(&instruction);
+      if (call == nullptr) {
+        break;
+      }
+      const auto id = call->getIntrinsicID();
+      if (id == llvm::Intrinsic::bswap) {
+        return operand(0).byteSwap();
+      }
+      if (id != llvm::Intrinsic::fshl && id != llvm::Intrinsic::fshr) {
+        break;
+      }
+      const KnownBits count = operand(2);
+      if (!count.isConstant()) {
+        break;
+      }
+      unsigned left = static_cast<unsigned>(count.getConstant().urem(width));
+      if (id == llvm::Intrinsic::fshr) {
+        left = (width - left) % width;
+      }
+      const KnownBits high = operand(0);
+      const KnownBits low = operand(1);
+      if (left == 0) {
+        return id == llvm::Intrinsic::fshl ? high : low;
+      }
+      KnownBits result(width);
+      result.Zero = high.Zero.shl(left) | low.Zero.lshr(width - left);
+      result.One = high.One.shl(left) | low.One.lshr(width - left);
+      return result;
+    }
+    default:
+      break;
+    }
+    return llvm::computeKnownBits(&instruction, layout_);
   }
 
   static std::optional<bool> compare(llvm::CmpInst::Predicate predicate,
@@ -2267,6 +2322,8 @@ private:
   }
 
   const llvm::DataLayout& layout_;
+  ReadMemory read_;
+  std::size_t max_nodes_ = 1024;
   std::unordered_map<const llvm::Instruction*, llvm::KnownBits> known_;
   std::vector<llvm::Value*> select_conditions_;
 };
@@ -4292,6 +4349,23 @@ AluOutcome emitAluOperation(llvm::IRBuilderBase& builder, Opcode opcode, llvm::V
   return outcome;
 }
 
+// ConstantFolder folds a select only when both of its arms are constants too.
+// Kept, a select between a constant and an unknown value makes everything that
+// is computed from it look unknown, such as a handler address.
+class LiftBuilder
+    : public llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderCallbackInserter> {
+public:
+  using IRBuilder::IRBuilder;
+
+  llvm::Value* CreateSelect(llvm::Value* condition, llvm::Value* on, llvm::Value* off,
+                            const llvm::Twine& name = "") {
+    if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
+      return constant->isOne() ? on : off;
+    }
+    return on == off ? on : IRBuilder::CreateSelect(condition, on, off, name);
+  }
+};
+
 // Emits one lifted function over GuestCpuStateV1 and GuestMemoryV1.
 // Registers and RFLAGS are loaded on first use, kept in SSA values, and stored
 // back at each exit. Every fallible instruction branches to an exit block that
@@ -4538,6 +4612,8 @@ public:
     llvm::Value* mxcsr = nullptr;
     bool mxcsr_dirty = false;
     std::vector<MemoryFact> memory_facts;
+    // Where each open call saved its return address; missing ones are unknown.
+    std::vector<llvm::Value*> call_slots;
     // Forgotten writes still block image expectations outside the specific
     // Static runtime-join exception below.
     bool image_memory_unknown = false;
@@ -4748,6 +4824,105 @@ public:
   // may assume the initial value it compares with, checked at runtime, and a
   // store to one of a few addresses forgets only those.
   void mergeArms() { merging_arms_ = true; }
+
+  // An instruction with one unknown bit that alone decides another value, and
+  // what it is when that bit is clear and set.
+  struct DecidingBit {
+    llvm::Instruction* source;
+    llvm::APInt clear;
+    llvm::APInt set;
+  };
+
+  // Protectors turn a flag into a mask and blend two bytecode addresses with
+  // it. Returns that flag when each of its values makes `target` constant.
+  std::optional<DecidingBit> decidingBit(llvm::Value* target) {
+    constexpr std::size_t max_nodes = 4096;
+    constexpr unsigned max_tries = 64;
+    if (options_.mode != LiftMode::Static || speculative_image_ == nullptr ||
+        !canRetainStaticImage()) {
+      return std::nullopt;
+    }
+    DeepKnownBits plain = specializer();
+    unsigned tries = 0;
+    const auto deciding = [&](llvm::Value* value) -> std::optional<DecidingBit> {
+      auto* const source = llvm::dyn_cast<llvm::Instruction>(value);
+      if (source == nullptr || !source->getType()->isIntegerTy() ||
+          llvm::isa<llvm::PHINode>(source)) {
+        return std::nullopt;
+      }
+      const llvm::KnownBits known = plain.compute(source);
+      const llvm::APInt unknown = ~(known.Zero | known.One);
+      if (!unknown.isPowerOf2() || ++tries > max_tries) {
+        return std::nullopt;
+      }
+      const DecidingBit bit{source, known.One, known.One | unknown};
+      for (const llvm::APInt& outcome : {bit.clear, bit.set}) {
+        DeepKnownBits under = specializer();
+        under.assume(source, outcome);
+        if (!under.compute(target).isConstant()) {
+          return std::nullopt;
+        }
+      }
+      return bit;
+    };
+    llvm::SetVector<llvm::Value*> nodes;
+    nodes.insert(target);
+    for (std::size_t index = 0;
+         index < nodes.size() && nodes.size() <= max_nodes && tries < max_tries; ++index) {
+      auto* const node = llvm::dyn_cast<llvm::Instruction>(nodes[index]);
+      if (node == nullptr || llvm::isa<llvm::PHINode>(node)) {
+        continue;
+      }
+      auto bit = deciding(node);
+      if (!bit) {
+        nodes.insert(node->op_begin(), node->op_end());
+        continue;
+      }
+      // More of the state is made from where the bit comes from.
+      tries = 0;
+      for (bool moved = true; moved;) {
+        moved = false;
+        for (llvm::Value* const operand : bit->source->operands()) {
+          if (auto earlier = deciding(operand)) {
+            bit = std::move(earlier);
+            moved = true;
+            break;
+          }
+        }
+      }
+      return bit;
+    }
+    return std::nullopt;
+  }
+
+  // Replaces everything in the current state that `source == value` decides.
+  void specialize(const llvm::Instruction* source, const llvm::APInt& value) {
+    DeepKnownBits under = specializer();
+    under.assume(source, value);
+    const auto fold = [&](llvm::Value*& item) {
+      if (item == nullptr || !item->getType()->isIntegerTy() ||
+          llvm::isa<llvm::ConstantInt>(item)) {
+        return;
+      }
+      const llvm::KnownBits known = under.compute(item);
+      if (known.isConstant()) {
+        item = llvm::ConstantInt::get(item->getType(), known.getConstant());
+      }
+    };
+    for (llvm::Value*& item : current_.registers) {
+      fold(item);
+    }
+    fold(current_.rflags);
+    for (MemoryFact& fact : current_.memory_facts) {
+      fold(fact.value);
+    }
+    used_image_bytes_ = true;
+  }
+
+  llvm::Value* isSet(const DecidingBit& bit) {
+    return builder_.CreateICmpEQ(
+        bit.source, llvm::ConstantInt::get(bit.source->getType(), bit.set), "path.bit");
+  }
 
   // Resolves values that an earlier merge selected by `condition`.
   static void resolveSelects(Snapshot& state, const llvm::Value* condition, bool value) {
@@ -5149,35 +5324,74 @@ public:
         right = difference->getOperand(1);
       }
     }
-    // Offsets from the entry RSP, moved up so that they are not negative.
-    const auto range = [&](llvm::Value* address) -> std::optional<llvm::ConstantRange> {
-      constexpr std::uint64_t reach = 0x10000;
-      if (!address->getType()->isIntegerTy(64)) {
-        return std::nullopt;
-      }
-      unsigned work = 512;
-      const auto envelope = addressEnvelope(address, work);
-      if (!envelope || envelope->root != entry_rsp_ || envelope->lower + reach > 2 * reach ||
-          envelope->span > 2 * reach - (envelope->lower + reach)) {
-        return std::nullopt;
-      }
-      const std::uint64_t first = envelope->lower + reach;
-      return llvm::ConstantRange(llvm::APInt(64, first),
-                                 llvm::APInt(64, first + envelope->span + 1));
-    };
-    const auto left_range = range(left);
-    const auto right_range = left_range ? range(right) : std::nullopt;
+    return compareStack(compare->getPredicate(), left, right);
+  }
+
+  // Offsets of an address from the entry RSP, moved up so that they are not
+  // negative. Only for addresses that stack_outside_image says do not wrap.
+  std::optional<llvm::ConstantRange> stackRange(llvm::Value* address) {
+    constexpr std::uint64_t reach = 0x10000;
+    if (!options_.stack_outside_image || entry_rsp_ == nullptr ||
+        !address->getType()->isIntegerTy(64)) {
+      return std::nullopt;
+    }
+    unsigned work = 512;
+    const auto envelope = addressEnvelope(address, work);
+    if (!envelope || envelope->root != entry_rsp_ || envelope->lower + reach > 2 * reach ||
+        envelope->span > 2 * reach - (envelope->lower + reach)) {
+      return std::nullopt;
+    }
+    const std::uint64_t first = envelope->lower + reach;
+    return llvm::ConstantRange(llvm::APInt(64, first),
+                               llvm::APInt(64, first + envelope->span + 1));
+  }
+
+  // Compares two addresses near the entry RSP, if every alignment agrees.
+  std::optional<bool> compareStack(llvm::CmpInst::Predicate predicate, llvm::Value* left,
+                                   llvm::Value* right) {
+    auto left_range = stackRange(left);
+    auto right_range = left_range ? stackRange(right) : std::nullopt;
     if (!left_range || !right_range) {
       return std::nullopt;
     }
-    if (left_range->icmp(compare->getPredicate(), *right_range)) {
+    const auto [left_base, left_offset] = canonicalAddress(left);
+    const auto [right_base, right_offset] = canonicalAddress(right);
+    if (left_base == right_base) { // The unknown alignment is the same for both.
+      const llvm::APInt first = left_range->getLower();
+      left_range = llvm::ConstantRange(first);
+      right_range = llvm::ConstantRange(first + (right_offset - left_offset));
+    }
+    if (left_range->icmp(predicate, *right_range)) {
       return true;
     }
-    if (left_range->icmp(compare->getInversePredicate(), *right_range)) {
+    if (left_range->icmp(llvm::CmpInst::getInversePredicate(predicate), *right_range)) {
       return false;
     }
     return std::nullopt;
   }
+
+  // Closes calls that cannot return anymore because RSP is above their return
+  // address. Protectors use CALL as a jump, thousands of times.
+  void closeDeadCalls(std::vector<Va>& returns) {
+    std::vector<llvm::Value*>& slots = current_.call_slots;
+    slots.resize(returns.size());
+    if (returns.empty()) {
+      return;
+    }
+    llvm::Value* const top = read64(Gpr::Rsp);
+    const std::size_t open = returns.size();
+    while (!slots.empty() && slots.back() != nullptr &&
+           compareStack(llvm::CmpInst::ICMP_ULT, slots.back(), top) == true) {
+      slots.pop_back();
+      returns.pop_back();
+    }
+    if (returns.size() != open) {
+      builder_.CreateAlignedStore(
+          builder_.getInt32(static_cast<std::uint32_t>(returns.size())), call_depth_,
+          llvm::Align(4));
+    }
+  }
+  void trackCallSlot() { current_.call_slots.push_back(read64(Gpr::Rsp)); }
 
   void seedPushedCallReturn(std::uint64_t continuation) {
     recordMemory(read64(Gpr::Rsp), sizeof(std::uint64_t),
@@ -5479,13 +5693,16 @@ private:
       if (constant != nullptr &&
           (opcode == llvm::Instruction::Add || opcode == llvm::Instruction::Sub ||
            (opcode == llvm::Instruction::Mul && constant->isOne()) ||
-           (opcode == llvm::Instruction::Xor && constant->isMinusOne()))) {
+           (opcode == llvm::Instruction::Or && constant->isZero()) ||
+           (opcode == llvm::Instruction::Xor &&
+            (constant->isZero() || constant->isMinusOne())))) {
         result.input = input;
         result.amount = constant->getValue().zextOrTrunc(64).getZExtValue();
         result.operation = opcode == llvm::Instruction::Add ? Operation::Add
                            : opcode == llvm::Instruction::Sub ? Operation::Sub
-                           : opcode == llvm::Instruction::Xor ? Operation::Not
-                                                              : Operation::Forward;
+                           : opcode == llvm::Instruction::Xor && constant->isMinusOne()
+                               ? Operation::Not
+                               : Operation::Forward;
         return result;
       }
       if (opcode == llvm::Instruction::And || opcode == llvm::Instruction::Or) {
@@ -5726,6 +5943,21 @@ private:
     const std::uint64_t rva = address - speculative_image_->imageBase().value;
     const std::uint64_t image_size = speculative_image_->imageSize();
     return rva < image_size && size <= image_size - rva;
+  }
+
+  // Known bits through image bytes that no store on this path can have changed.
+  DeepKnownBits specializer() {
+    return DeepKnownBits(
+        module_.getDataLayout(),
+        [this](std::uint64_t address, unsigned size) -> std::optional<std::uint64_t> {
+          for (const MemoryFact& fact : current_.memory_facts) {
+            if (fact.base == nullptr && overlaps(fact.offset, fact.size, address, size)) {
+              return std::nullopt;
+            }
+          }
+          return imageValue(address, size, true);
+        },
+        1u << 16);
   }
 
   // LiftOptions::stack_outside_image: one range is on the stack and the other
@@ -6704,7 +6936,7 @@ private:
   std::vector<std::pair<llvm::Instruction*, const llvm::Instruction*>> guest_copies_;
   std::vector<llvm::unique_value> retired_;
   llvm::DenseMap<llvm::Instruction*, llvm::SmallVector<llvm::Metadata*, 4>> pending_events_;
-  llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderCallbackInserter> builder_;
+  LiftBuilder builder_;
   llvm::Function* function_ = nullptr;
   llvm::Argument* state_ = nullptr;
   llvm::Argument* memory_ = nullptr;
@@ -11402,6 +11634,33 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         }
       }
     };
+    // Visits this instruction again on two paths, on which the bit that decides
+    // `value` is known and so is everything made from it.
+    const auto split = [&](llvm::Value* value) {
+      const auto bit = lifter.decidingBit(value);
+      if (!bit) {
+        return false;
+      }
+      if (runtime_joins) {
+        ++runtime_edges;
+      }
+      llvm::BasicBlock* const set = lifter.makeBlock(address);
+      llvm::BasicBlock* const clear = lifter.makeBlock(address);
+      llvm::Value* const condition = lifter.isSet(*bit);
+      lifter.branchOn(condition, set, clear, address);
+      const auto state = lifter.snapshot();
+      const auto hints = lifter.hintSnapshot();
+      for (const bool outcome : {false, true}) {
+        lifter.resume(outcome ? set : clear, state, hints);
+        lifter.specialize(bit->source, outcome ? bit->set : bit->clear);
+        const Successor edge = successor(address, visit.returns);
+        lifter.branch(edge.block, address);
+        auto constraints = visit.constraints;
+        constraints.emplace_back(condition, outcome);
+        enqueue(address, edge, visit.returns, std::move(constraints));
+      }
+      return true;
+    };
     if (instruction.flow == FlowKind::Interrupt) {
       has_return = true;
       lifter.finishInterrupt(address);
@@ -11444,6 +11703,9 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
             }
             return_candidates.push_back(candidate);
           }
+        }
+        if (return_candidates.empty() && split(tracked_value)) {
+          continue;
         }
       }
       if (tracked_return != nullptr &&
@@ -11689,6 +11951,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         // image expectations retain their authoritative immutable-byte contract.
         advisory_candidates = options.mode == LiftMode::Guarded &&
                               lifter.tableTarget(target_expression);
+      } else if (target_expression != nullptr && split(target_expression)) {
+        continue;
       } else if (target_expression != nullptr) {
         indirect_candidates = lifter.advisoryTargets(target_expression, image);
         advisory_candidates = true;
@@ -11716,8 +11980,10 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     const auto route = [&](Va destination, std::vector<Va> returns,
                            std::vector<std::pair<llvm::Value*, bool>> constraints) {
       if (is_call) {
+        lifter.closeDeadCalls(returns);
         returns.push_back(next);
         lifter.pushCall(instruction);
+        lifter.trackCallSlot();
       }
       // Share runtime CALL regions, not the concrete acyclic prefix: losing
       // startup arguments there can expose infeasible callee paths. Static

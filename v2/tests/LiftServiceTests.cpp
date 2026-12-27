@@ -536,6 +536,92 @@ bool testStackOutsideImage() {
   return ok;
 }
 
+// Handler addresses that a protector hides behind flags, masks and junk.
+bool testHiddenJumpTargets() {
+  using mergen::v2::LiftExitCode;
+  constexpr std::size_t handler = 0x80;
+  // mov rax, handler; `middle`; jmp rax. Both handlers are mov eax, 42; ret.
+  const auto code = [](const std::vector<std::uint8_t>& middle) {
+    std::vector<std::uint8_t> bytes = {0x48, 0xb8};
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      bytes.push_back(static_cast<std::uint8_t>((kEntryVa + handler) >> (8 * byte)));
+    }
+    bytes.insert(bytes.end(), middle.begin(), middle.end());
+    bytes.insert(bytes.end(), {0xff, 0xe0});
+    for (const std::size_t start : {handler, handler + 0x40}) {
+      bytes.resize(start, 0xcc);
+      bytes.insert(bytes.end(), {0xb8, 0x2a, 0, 0, 0, 0xc3});
+    }
+    return bytes;
+  };
+  // Adds rcx & `mask` to the handler, through more NOTs than value sets follow.
+  const auto masked = [&](std::uint8_t mask) {
+    std::vector<std::uint8_t> middle = {0x83, 0xe1, mask}; // and ecx, mask
+    for (unsigned count = 0; count < 20; ++count) {
+      middle.insert(middle.end(), {0x48, 0xf7, 0xd1}); // not rcx
+    }
+    middle.insert(middle.end(), {0x48, 0x01, 0xc8}); // add rax, rcx
+    return code(middle);
+  };
+  struct Case {
+    const char* name;
+    std::vector<std::uint8_t> code;
+    std::vector<std::uint64_t> targets; // Empty if the jump stays unresolved.
+  };
+  const Case cases[] = {
+      // stc; cmovae rax, rdx
+      {"move whose condition is known", code({0xf9, 0x48, 0x0f, 0x43, 0xc2}),
+       {kEntryVa + handler}},
+      // push rax; mov rcx, rsp; xor rcx, 0; xor eax, eax; mov rax, [rcx]; pop rdx
+      {"stack address changed by XOR 0",
+       code({0x50, 0x48, 0x89, 0xe1, 0x48, 0x83, 0xf1, 0x00, 0x31, 0xc0, 0x48, 0x8b, 0x01,
+             0x5a}),
+       {kEntryVa + handler}},
+      {"one bit chooses the target", masked(0x40), {kEntryVa + handler, kEntryVa + handler + 0x40}},
+      {"two bits choose the target", masked(0x60), {}},
+  };
+  bool ok = true;
+  for (const Case& test : cases) {
+    LiftRequest request{makePe(test.code), Va{kEntryVa}};
+    request.options.mode = mergen::v2::LiftMode::Static;
+    request.options.stack_outside_image = true;
+    const auto lifted = LiftService{}.lift(std::move(request));
+    if (!expect(static_cast<bool>(lifted), test.name)) {
+      return false;
+    }
+    std::vector<std::uint64_t> targets;
+    bool unresolved = false;
+    for (const auto& event : lifted.value().recovery.events) {
+      if (event.kind == "indirect_target" && event.target) {
+        targets.push_back(event.target->value);
+      }
+      unresolved |= event.exit_code ==
+                    static_cast<std::uint32_t>(LiftExitCode::IndirectTargetPending);
+    }
+    std::sort(targets.begin(), targets.end());
+    ok &= expect(unresolved == test.targets.empty() && targets == test.targets, test.name);
+  }
+
+  // mov ebx, 1500; again: call next; next: lea rsp, [rsp+8]; dec ebx; jnz again; ret
+  const std::vector<std::uint8_t> calls = {0xbb, 0xdc, 0x05, 0,    0,    0xe8, 0,    0, 0,
+                                           0,    0x48, 0x8d, 0x64, 0x24, 0x08, 0xff, 0xcb,
+                                           0x75, 0xf2, 0xc3};
+  for (const bool enabled : {false, true}) {
+    LiftRequest request{makePe(calls), Va{kEntryVa}};
+    request.options.mode = mergen::v2::LiftMode::Static;
+    request.options.memory = mergen::v2::MemoryModel::Flat;
+    request.options.stack_outside_image = enabled;
+    const auto lifted = LiftService{}.lift(std::move(request));
+    if (!expect(static_cast<bool>(lifted), "calls used as jumps lift")) {
+      return false;
+    }
+    const bool returns = lifted.value().optimized_ir.find("ret i32 1") != std::string::npos;
+    ok &= expect(returns == enabled,
+                 "calls that cannot return anymore do not count toward the depth limit");
+  }
+  return ok;
+}
+
 // Static mode unrolls a bounded loop; prefer_loops returns the smaller loop.
 bool testPreferLoops() {
   const std::vector<std::uint8_t> code = {
@@ -575,6 +661,7 @@ int main() {
   bool ok = true;
   ok &= testValidLift();
   ok &= testStackOutsideImage();
+  ok &= testHiddenJumpTargets();
   ok &= testRejectedImagesAndVirtualOnlyEntry();
   ok &= testUnsupportedOpcodeDiagnostic();
   ok &= testConfiguredLimitsFailClosed();

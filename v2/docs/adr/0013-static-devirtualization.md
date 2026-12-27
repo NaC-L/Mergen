@@ -50,7 +50,16 @@ around the address space. That holds for every Windows user stack, because the
 lowest 64 KiB are never mapped. Conditional jumps that compare two such addresses
 are then decided while lifting, including addresses made from an aligned RSP.
 Protectors test this way whether their VM stack is full; without the assertion,
-the lift also follows the code that moves it.
+the lift also follows the code that moves it. A CALL whose return address RSP has
+moved past is also closed: it cannot return anymore, so it does not count toward
+the shadow-stack limit. Some protectors use CALL as a jump thousands of times.
+
+A Static jump or RET target that depends on one unknown bit is resolved by visiting
+the instruction again on two paths, on which that bit and every register and stack
+value made from it are constants. VM branches work this way: a flag becomes a mask
+that blends two bytecode addresses. This needs a target that is constant for both
+values of the bit; otherwise the jump stays a handoff. Each such branch can double
+the work that follows, because the paths are not merged again.
 
 `LiftOptions::private_sections` (CLI `--private-section=<name>[,<name>...]`,
 empty by default) names writable sections that belong to the lifted code alone,
