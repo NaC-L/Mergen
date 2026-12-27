@@ -4,9 +4,11 @@
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/BitVector.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/ConstantRange.h>
@@ -227,9 +229,12 @@ std::pair<Value*, unsigned> lowBits(Value* value) {
   return {value, bits};
 }
 
+// A key is added or XORed, and the result is rotated or not. Subtracting is
+// adding a negative multiple.
 struct Encoding {
   Value* plain;
   Key key;
+  bool xors;
   bool rotates;
   unsigned left;
 };
@@ -237,16 +242,23 @@ struct Encoding {
 std::optional<Encoding> encode(Value* expression, unsigned plain_operand) {
   const auto rotate = rotation(expression);
   auto* const op = dyn_cast<BinaryOperator>(rotate ? rotate->input : expression);
-  if (op == nullptr || op->getOpcode() != (rotate ? Instruction::Xor : Instruction::Add)) {
+  if (op == nullptr) {
     return std::nullopt;
   }
-  return Encoding{op->getOperand(plain_operand), keyShape(op->getOperand(1 - plain_operand), false),
+  const bool xors = op->getOpcode() == Instruction::Xor;
+  const bool subtracts = op->getOpcode() == Instruction::Sub && plain_operand == 0;
+  if (!xors && !subtracts && op->getOpcode() != Instruction::Add) {
+    return std::nullopt;
+  }
+  return Encoding{op->getOperand(plain_operand),
+                  keyShape(op->getOperand(1 - plain_operand), subtracts), xors,
                   rotate.has_value(), rotate ? rotate->left : 0};
 }
 
 struct Inverse {
   Value* data; // A load, a choice between loads, or an encoded value.
-  Key key;
+  Key key;     // Of the encoding that this undoes.
+  bool xors;
   bool rotates;
   unsigned left;
 };
@@ -275,26 +287,27 @@ std::optional<Inverse> decode(Value* expression, const Encoded& encoded) {
   if (op == nullptr) {
     return std::nullopt;
   }
+  const bool xors = op->getOpcode() == Instruction::Xor;
+  const bool adds = op->getOpcode() == Instruction::Add;
   for (const unsigned kind : {0u, 1u, 2u}) {
-    for (unsigned i : {0u, 1u}) {
-      Value* const data = op->getOperand(i);
-      Value* const key = op->getOperand(1 - i);
-      if (op->getOpcode() == Instruction::Xor) {
-        const auto rotate = rotation(data);
-        if (rotate && isData(rotate->input, kind, encoded)) {
-          return Inverse{rotate->input, keyShape(key, false), true, rotate->left};
+    for (const bool rotates : {true, false}) {
+      for (unsigned i : {0u, 1u}) {
+        if (!xors && !adds && (op->getOpcode() != Instruction::Sub || i != 0)) {
+          continue;
         }
-      } else if (((op->getOpcode() == Instruction::Sub && i == 0) ||
-                  op->getOpcode() == Instruction::Add) &&
-                 isData(data, kind, encoded)) {
-        return Inverse{data, keyShape(key, op->getOpcode() == Instruction::Add), false, 0};
+        Value* const data = op->getOperand(i);
+        const auto rotate = rotates ? rotation(data) : Rotation{data, 0};
+        if (rotate && isData(rotate->input, kind, encoded)) {
+          return Inverse{rotate->input, keyShape(op->getOperand(1 - i), adds), xors, rotates,
+                         rotate->left};
+        }
       }
     }
   }
   return std::nullopt;
 }
 
-// x + key == key only tests whether x is zero.
+// x + key == key only tests whether x is zero, and so does x ^ key == key.
 std::optional<Inverse> decodeZeroTest(Instruction& expression, const Encoded& encoded) {
   auto* const cmp = dyn_cast<ICmpInst>(&expression);
   if (cmp == nullptr || !cmp->isEquality() || !cmp->getOperand(0)->getType()->isIntegerTy()) {
@@ -303,7 +316,7 @@ std::optional<Inverse> decodeZeroTest(Instruction& expression, const Encoded& en
   for (const unsigned kind : {0u, 1u, 2u}) {
     for (unsigned i : {0u, 1u}) {
       if (isData(cmp->getOperand(i), kind, encoded)) {
-        return Inverse{cmp->getOperand(i), keyShape(cmp->getOperand(1 - i), false), false, 0};
+        return Inverse{cmp->getOperand(i), keyShape(cmp->getOperand(1 - i), false), false, false, 0};
       }
     }
   }
@@ -323,28 +336,27 @@ std::optional<Inverse> decodeLowBits(const BinaryOperator& op, unsigned i, Value
   if (bits > 64) {
     return std::nullopt;
   }
-  auto* const input = trunc->getOperand(0);
-  if (op.getOpcode() != Instruction::Xor) {
-    const bool adds = op.getOpcode() == Instruction::Add;
-    return (adds || (op.getOpcode() == Instruction::Sub && i == 0)) && isData(input, encoded)
-               ? std::optional(Inverse{input, keyShape(key, adds), false, 0})
-               : std::nullopt;
+  const bool xors = op.getOpcode() == Instruction::Xor;
+  const bool adds = op.getOpcode() == Instruction::Add;
+  if (!xors && !adds && (op.getOpcode() != Instruction::Sub || i != 0)) {
+    return std::nullopt;
   }
-  if (const auto rotate = rotation(input)) {
-    if (isData(rotate->input, encoded)) {
-      return Inverse{rotate->input, keyShape(key, false), true, rotate->left};
-    }
-  } else if (auto* const shift = dyn_cast<BinaryOperator>(input);
-             shift && shift->getOpcode() == Instruction::LShr) {
+  auto* const input = trunc->getOperand(0);
+  if (const auto rotate = rotation(input); rotate && isData(rotate->input, encoded)) {
+    return Inverse{rotate->input, keyShape(key, adds), xors, true, rotate->left};
+  }
+  if (auto* const shift = dyn_cast<BinaryOperator>(input);
+      shift && shift->getOpcode() == Instruction::LShr) {
     Value* const data = shift->getOperand(0);
     const auto* const amount = dyn_cast<ConstantInt>(shift->getOperand(1));
     if (isData(data, encoded) && amount &&
         amount->getZExtValue() <= bits - trunc->getDestTy()->getIntegerBitWidth()) {
-      return Inverse{data, keyShape(key, false), true,
+      return Inverse{data, keyShape(key, adds), xors, true,
                      (bits - static_cast<unsigned>(amount->getZExtValue())) % bits};
     }
   }
-  return std::nullopt;
+  return isData(input, encoded) ? std::optional(Inverse{input, keyShape(key, adds), xors, false, 0})
+                                : std::nullopt;
 }
 
 // InstCombine can move truncation across an inverse, and replace a truncated
@@ -423,8 +435,11 @@ private:
   Path bitSet(Value* value, unsigned bit, unsigned depth = 0);
   Path equal(Value* left, Value* right);
   Path compare(ICmpInst& cmp, Value* left, Value* right);
-  Choices<std::uint64_t> offsets(Value* pointer, unsigned depth = 0);
-  bool collectAccesses();
+  Choices<APInt> constants(Value* value, unsigned depth);
+  Choices<std::uint64_t> offsets(Value* pointer, unsigned depth = 0,
+                                 const AllocaInst* array = nullptr);
+  bool collectAccesses(AllocaInst& array, SmallPtrSetImpl<Instruction*>& accesses);
+  void trackOtherArrays();
   void collectSplitEncodings();
   bool analyze(Instruction& instruction, Choices<Origin>& memory, Path reach);
   bool foldInverse(StoreInst& store, const Choices<Value*>& arms,
@@ -461,7 +476,10 @@ private:
   std::uint64_t size_ = 0;
   unsigned work_ = 0;
   Paths paths_;
+  static constexpr std::uint64_t max_size = 131072;
   SmallPtrSet<Instruction*, 32> accesses_;
+  DenseMap<Instruction*, unsigned> others_; // Accesses to other arrays, numbered from 2.
+  std::vector<std::uint64_t> sizes_;        // Of all arrays, by number.
   DenseMap<const BasicBlock*, std::pair<const BasicBlock*, Path>> edges_, other_edges_;
   DenseMap<Value*, Choices<Value*>> alternatives_;
   DenseMap<Value*, Path> conditions_;
@@ -570,8 +588,9 @@ Path SlotProof::bitSet(Value* value, unsigned bit, unsigned depth) {
       }
       const APInt& operand = constant->getValue();
       const unsigned bits = operand.getBitWidth();
-      if (op->getOpcode() == Instruction::Xor) {
-        inverted ^= operand[bit];
+      if (op->getOpcode() == Instruction::Xor ||
+          (op->getOpcode() == Instruction::Add && operand.countr_zero() >= bit)) {
+        inverted ^= operand[bit]; // No carry gets to this bit of a sum.
       } else if (op->getOpcode() == Instruction::LShr && operand.ult(bits - bit)) {
         bit += static_cast<unsigned>(operand.getZExtValue());
       } else if (op->getOpcode() == Instruction::Shl && operand.ule(bit)) {
@@ -773,30 +792,101 @@ Path SlotProof::condition(Value* value, unsigned depth) {
   return yes;
 }
 
-Choices<std::uint64_t> SlotProof::offsets(Value* pointer, unsigned depth) {
+// The numbers a value can be, or nothing when there is no short list. LLVM
+// computes some choices from the bit that makes them instead of merging
+// constants. Bits are the last resort: terms with a common operand must not look
+// independent.
+Choices<APInt> SlotProof::constants(Value* value, unsigned depth) {
+  constexpr unsigned max_unknown_bits = 3;
+  Choices<APInt> result;
+  if (!budget(depth)) {
+    return result;
+  }
+  const Choices<Value*> arms = values(value, depth); // Copied: the map can grow.
+  for (const auto& arm : arms) {
+    if (const auto* const constant = dyn_cast<ConstantInt>(arm.value)) {
+      add(result, constant->getValue(), arm.path);
+      continue;
+    }
+    auto* const op = dyn_cast<Instruction>(arm.value);
+    if (op == nullptr || !op->getType()->isIntegerTy()) {
+      return {};
+    }
+    Choices<APInt> numbers;
+    if (isa<BinaryOperator>(op)) {
+      const auto left = constants(op->getOperand(0), depth + 1);
+      const auto right = left.empty() ? left : constants(op->getOperand(1), depth + 1);
+      for (const auto& a : left) {
+        for (const auto& b : right) {
+          const Path both = paths_.both(arm.path, paths_.both(a.path, b.path));
+          if (both == never || !budget()) {
+            continue;
+          }
+          const auto* const folded = dyn_cast_or_null<ConstantInt>(ConstantFoldBinaryOpOperands(
+              op->getOpcode(), ConstantInt::get(op->getContext(), a.value),
+              ConstantInt::get(op->getContext(), b.value), layout_));
+          if (folded == nullptr) {
+            return {};
+          }
+          add(numbers, folded->getValue(), both);
+        }
+      }
+    } else if (isa<TruncInst, ZExtInst, SExtInst>(op)) {
+      const unsigned bits = op->getType()->getIntegerBitWidth();
+      for (const auto& part : constants(op->getOperand(0), depth + 1)) {
+        add(numbers,
+            isa<SExtInst>(op) ? part.value.sextOrTrunc(bits) : part.value.zextOrTrunc(bits),
+            paths_.both(arm.path, part.path));
+      }
+    }
+    if (numbers.empty()) {
+      const KnownBits known = computeKnownBits(op, layout_);
+      const APInt unknown = ~(known.Zero | known.One);
+      if (unknown.popcount() > max_unknown_bits) {
+        return {};
+      }
+      numbers = {{known.One, arm.path}};
+      for (unsigned bit = 0; bit < unknown.getBitWidth(); ++bit) {
+        if (!unknown[bit]) {
+          continue;
+        }
+        const Path set = bitSet(op, bit);
+        for (std::size_t i = numbers.size(); i-- != 0;) {
+          const auto [number, path] = numbers[i];
+          numbers[i].path = paths_.without(path, set);
+          numbers.push_back({number, paths_.both(path, set)});
+          numbers.back().value.setBit(bit);
+        }
+      }
+    }
+    for (const auto& number : numbers) {
+      add(result, number.value, number.path);
+    }
+  }
+  return result;
+}
+
+Choices<std::uint64_t> SlotProof::offsets(Value* pointer, unsigned depth,
+                                            const AllocaInst* array) {
   Choices<std::uint64_t> result;
   if (!budget(depth)) {
     return result;
   }
-  if (pointer == &allocation_) {
+  if (pointer == (array ? array : &allocation_)) {
     return {{0, always}};
   }
   if (auto* const gep = dyn_cast<GetElementPtrInst>(pointer)) {
-    const auto base = offsets(gep->getPointerOperand(), depth + 1);
+    const auto base = offsets(gep->getPointerOperand(), depth + 1, array);
     APInt offset(64, 0);
     if (gep->accumulateConstantOffset(layout_, offset)) {
       for (const auto& part : base) {
         add(result, part.value + offset.getZExtValue(), part.path);
       }
     } else if (gep->getNumIndices() == 1 && gep->getSourceElementType()->isIntegerTy(8)) {
-      for (const auto& index : values(gep->getOperand(1), depth + 1)) {
-        const auto* constant = dyn_cast<ConstantInt>(index.value);
-        if (constant == nullptr) {
-          paths_.failed = true;
-          break;
-        }
+      const auto indexes = constants(gep->getOperand(1), depth + 1);
+      for (const auto& index : indexes) {
         for (const auto& part : base) {
-          add(result, part.value + constant->getValue().sextOrTrunc(64).getZExtValue(),
+          add(result, part.value + index.value.sextOrTrunc(64).getZExtValue(),
               paths_.both(part.path, index.path));
         }
       }
@@ -806,7 +896,7 @@ Choices<std::uint64_t> SlotProof::offsets(Value* pointer, unsigned depth) {
   } else if (isa<PHINode, SelectInst>(pointer)) {
     const auto arms = values(pointer, depth + 1);
     for (const auto& arm : arms) {
-      for (const auto& part : offsets(arm.value, depth + 1)) {
+      for (const auto& part : offsets(arm.value, depth + 1, array)) {
         add(result, part.value, paths_.both(arm.path, part.path));
       }
     }
@@ -844,10 +934,10 @@ Path SlotProof::sameKey(const Key& left, const Key& right, unsigned bits) {
   return match;
 }
 
-bool SlotProof::collectAccesses() {
-  std::vector<Value*> pending{&allocation_};
+bool SlotProof::collectAccesses(AllocaInst& array, SmallPtrSetImpl<Instruction*>& accesses) {
+  std::vector<Value*> pending{&array};
   SmallPtrSet<Value*, 32> seen;
-  seen.insert(&allocation_);
+  seen.insert(&array);
   while (!pending.empty()) {
     Value* const pointer = pending.back();
     pending.pop_back();
@@ -867,21 +957,66 @@ bool SlotProof::collectAccesses() {
         continue;
       }
       if (auto* const load = dyn_cast<LoadInst>(instruction); load && load->isSimple()) {
-        accesses_.insert(load);
+        accesses.insert(load);
       } else if (auto* const store = dyn_cast<StoreInst>(instruction);
                  store && store->isSimple() && use.getOperandNo() == StoreInst::getPointerOperandIndex()) {
-        accesses_.insert(store);
+        accesses.insert(store);
       } else if (auto* const copy = dyn_cast<MemCpyInst>(instruction);
-                 copy && !copy->isVolatile() && copy->getRawDest() == &allocation_ &&
+                 copy && !copy->isVolatile() && copy->getRawDest() == &array &&
                  &use == &copy->getArgOperandUse(0) && isa<ConstantInt>(copy->getLength()) &&
                  copy->getParent() == &function_.getEntryBlock()) {
-        accesses_.insert(copy);
+        accesses.insert(copy);
       } else {
         return false;
       }
     }
   }
-  return !accesses_.empty();
+  return !accesses.empty();
+}
+
+// Rounds before this one can have left arrays too. A write to one of them only
+// matters to a read of it, like one to the arrays of this round.
+void SlotProof::trackOtherArrays() {
+  sizes_ = {size_, size_};
+  for (Instruction& instruction : function_.getEntryBlock()) {
+    auto* const array = dyn_cast<AllocaInst>(&instruction);
+    if (array == nullptr || array == &allocation_ || array == copy_ || array->isArrayAllocation()) {
+      continue;
+    }
+    const std::uint64_t size = layout_.getTypeAllocSize(array->getAllocatedType()).getFixedValue();
+    SmallPtrSet<Instruction*, 32> accesses;
+    if (size == 0 || size > max_size || !collectAccesses(*array, accesses)) {
+      continue;
+    }
+    DenseMap<Instruction*, Choices<std::uint64_t>> addresses;
+    const bool known = all_of(accesses, [&](Instruction* access) {
+      if (auto* const copy = dyn_cast<MemCpyInst>(access)) {
+        addresses[access] = {{0, always}};
+        return cast<ConstantInt>(copy->getLength())->getValue().ule(size);
+      }
+      const Path reach = reached_.lookup(access->getParent());
+      Path accessed = never;
+      Choices<std::uint64_t> address = offsets(getLoadStorePointerOperand(access), 0, array);
+      std::erase_if(address,
+                    [&](const auto& dest) { return paths_.both(reach, dest.path) == never; });
+      for (const auto& dest : address) {
+        if (width(access) > size || dest.value > size - width(access)) {
+          return false;
+        }
+        accessed = paths_.either(accessed, dest.path);
+      }
+      addresses[access] = std::move(address);
+      return paths_.without(reach, accessed) == never;
+    });
+    if (!known || paths_.failed) {
+      continue;
+    }
+    for (Instruction* const access : accesses) {
+      others_[access] = static_cast<unsigned>(sizes_.size());
+      addresses_[access] = std::move(addresses[access]);
+    }
+    sizes_.push_back(size);
+  }
 }
 
 void SlotProof::collectSplitEncodings() {
@@ -918,7 +1053,7 @@ void SlotProof::collectSplitEncodings() {
         }
         const auto& key = encoding->key;
         const Pair pair{offset.getZExtValue(), encoding->plain, key.base, key.zero_extended_from,
-                        key.scale};
+                        std::min(key.scale, -key.scale)};
         modes[pair] |= encoding->rotates ? 2 : 1;
         candidates.push_back({store, *encoding, pair});
       }
@@ -948,21 +1083,25 @@ Value* SlotProof::encryption(StoreInst& store, const Choices<Value*>& arms) {
   // operand with a recognized widening or scaling operation as the key.
   const auto first = encode(arms.front().value, 0);
   const auto second = encode(arms.front().value, 1);
-  if (!first || !second) {
+  if (!first) {
     return nullptr;
   }
-  const auto score = [&](const Encoding& e) {
-    return (e.key.scale != 1) +
-           (e.key.zero_extended_from != store.getValueOperand()->getType()->getIntegerBitWidth());
+  const auto score = [&](const std::optional<Encoding>& e) {
+    return !e ? -1
+              : (e->key.scale != 1) + (e->key.zero_extended_from !=
+                                       store.getValueOperand()->getType()->getIntegerBitWidth());
   };
-  const unsigned preferred = score(*second) > score(*first) ? 1 : 0;
+  const unsigned preferred = score(second) > score(first) ? 1 : 0;
   for (unsigned operand : {preferred, 1 - preferred}) {
+    if (operand == 1 && !second) {
+      continue; // The key of a subtraction is not what it encodes.
+    }
     Value* const plain = operand == 0 ? first->plain : second->plain;
     if (isa<UndefValue, PoisonValue>(plain)) {
       continue;
     }
     Choices<Encoding> encodings;
-    bool adds = false;
+    bool stays = false;
     bool rotates = false;
     for (const auto& arm : arms) {
       auto item = encode(arm.value, 0);
@@ -973,10 +1112,10 @@ Value* SlotProof::encryption(StoreInst& store, const Choices<Value*>& arms) {
         break;
       }
       rotates |= item->rotates;
-      adds |= !item->rotates;
+      stays |= !item->rotates;
       encodings.push_back({*item, arm.path});
     }
-    if (encodings.size() == arms.size() && adds && rotates) {
+    if (encodings.size() == arms.size() && stays && rotates) {
       encodings_[&store] = std::move(encodings);
       return plain;
     }
@@ -987,9 +1126,8 @@ Value* SlotProof::encryption(StoreInst& store, const Choices<Value*>& arms) {
 Path SlotProof::matchInverse(const Inverse& inverse, const Encoding& encoding,
                              unsigned result_bits) {
   const unsigned bits = inverse.data->getType()->getIntegerBitWidth();
-  // Subtraction cancels addition modulo the result width. For the other
-  // mode, complementary rotates cancel before the two XORs cancel.
-  if (inverse.rotates != encoding.rotates || (inverse.left + encoding.left) % bits != 0) {
+  // Complementary rotations cancel, and then the two uses of the key do.
+  if (inverse.xors != encoding.xors || inverse.rotates != encoding.rotates || (inverse.left + encoding.left) % bits != 0) {
     return never;
   }
   return sameKey(encoding.key, inverse.key, result_bits);
@@ -1062,7 +1200,11 @@ void SlotProof::observeInverse(Instruction& instruction) {
     if (needed == never) {
       continue;
     }
-    const auto ways = zero_test ? Choices<Inverse>{{*zero_test, always}} : inverses(arm.value);
+    auto ways = zero_test ? Choices<Inverse>{{*zero_test, always}} : inverses(arm.value);
+    if (zero_test) {
+      ways.push_back(ways.front());
+      ways.back().value.xors = true;
+    }
     if (ways.empty()) {
       return;
     }
@@ -1464,6 +1606,9 @@ void SlotProof::eraseUnobserved(ArrayRef<BasicBlock*> order) {
     if (const auto found = copied_.find(access); found != copied_.end()) {
       return {1, found->second};
     }
+    if (const auto found = others_.find(access); found != others_.end()) {
+      return {static_cast<int>(found->second), access};
+    }
     return {accesses_.contains(access) ? 0 : -1, access};
   };
   const auto eachByte = [&](Instruction* original, auto&& visit) {
@@ -1476,7 +1621,7 @@ void SlotProof::eraseUnobserved(ArrayRef<BasicBlock*> order) {
       }
     }
   };
-  std::vector<Instruction*> writes[2];
+  std::vector<std::vector<Instruction*>> writes(sizes_.size());
   for (BasicBlock* const block : order) {
     for (Instruction& instruction : *block) {
       const int array = arrayOf(&instruction).first;
@@ -1488,7 +1633,10 @@ void SlotProof::eraseUnobserved(ArrayRef<BasicBlock*> order) {
       }
     }
   }
-  BitVector needed_bytes[2] = {BitVector(size_), BitVector(size_)};
+  std::vector<BitVector> needed_bytes;
+  for (const std::uint64_t size : sizes_) {
+    needed_bytes.emplace_back(static_cast<unsigned>(size));
+  }
   while (!pending.empty()) {
     Instruction* const instruction = pending.pop_back_val();
     needBlock(instruction->getParent());
@@ -1571,7 +1719,7 @@ void SlotProof::removeImpossibleEdges() {
 
 bool SlotProof::run(bool first) {
   size_ = layout_.getTypeAllocSize(allocation_.getAllocatedType()).getFixedValue();
-  if (size_ == 0 || size_ > 4096 || !collectAccesses()) {
+  if (size_ == 0 || size_ > max_size || !collectAccesses(allocation_, accesses_)) {
     return false;
   }
   collectSplitEncodings();
@@ -1668,6 +1816,7 @@ bool SlotProof::run(bool first) {
     return observation.plain == nullptr && observation.data == nullptr;
   });
   copyPlainValues();
+  trackOtherArrays();
   if (paths_.failed) {
     return false;
   }
@@ -1729,6 +1878,196 @@ void mergeEqualArms(Function& function) {
   }
 }
 
+// Terms with their factors, and a constant.
+struct Sum {
+  MapVector<Value*, APInt> terms;
+  APInt constant;
+};
+
+// Adds `factor` times a value to a sum. False when that has too many terms. Terms
+// can be wider than the sum if casts are looked through; only low bits count.
+bool addTerms(Value* value, const APInt& factor, Sum& sum, bool through_casts = false,
+              unsigned depth = 0) {
+  constexpr unsigned max_depth = 12;
+  constexpr unsigned max_terms = 32;
+  if (const auto* const constant = dyn_cast<ConstantInt>(value)) {
+    sum.constant += factor * constant->getValue().zextOrTrunc(factor.getBitWidth());
+    return true;
+  }
+  if (auto* const cast = dyn_cast<CastInst>(value);
+      cast && through_casts && depth < max_depth && isa<TruncInst, ZExtInst, SExtInst>(cast) &&
+      cast->getSrcTy()->isIntegerTy() &&
+      cast->getSrcTy()->getIntegerBitWidth() >= factor.getBitWidth()) {
+    return addTerms(cast->getOperand(0), factor, sum, through_casts, depth + 1);
+  }
+  auto* const op = dyn_cast<BinaryOperator>(value);
+  if (op != nullptr && depth < max_depth) {
+    const auto* const scale = dyn_cast<ConstantInt>(op->getOperand(1));
+    switch (op->getOpcode()) {
+    case Instruction::Add:
+      return addTerms(op->getOperand(0), factor, sum, through_casts, depth + 1) &&
+             addTerms(op->getOperand(1), factor, sum, through_casts, depth + 1);
+    case Instruction::Sub:
+      return addTerms(op->getOperand(0), factor, sum, through_casts, depth + 1) &&
+             addTerms(op->getOperand(1), -factor, sum, through_casts, depth + 1);
+    case Instruction::Mul:
+      if (scale != nullptr) {
+        return addTerms(op->getOperand(0),
+                        factor * scale->getValue().zextOrTrunc(factor.getBitWidth()), sum,
+                        through_casts, depth + 1);
+      }
+      break;
+    case Instruction::Shl:
+      if (scale != nullptr && scale->getValue().ult(factor.getBitWidth())) {
+        return addTerms(op->getOperand(0),
+                        factor.shl(static_cast<unsigned>(scale->getZExtValue())), sum,
+                        through_casts, depth + 1);
+      }
+      break;
+    case Instruction::Xor:
+      if (scale != nullptr && scale->isMinusOne()) { // ~x = -x - 1
+        sum.constant -= factor;
+        return addTerms(op->getOperand(0), -factor, sum, through_casts, depth + 1);
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  const auto found = sum.terms.insert({value, APInt::getZero(factor.getBitWidth())}).first;
+  found->second += factor;
+  return sum.terms.size() <= max_terms;
+}
+
+// Whether an AND is that of `narrow` and `factor` times `other`. LLVM drops what
+// the high zeros of the narrow side make irrelevant.
+bool isAndOf(const BinaryOperator& both, Value* narrow, Value* other, const APInt& factor) {
+  const DataLayout& layout = both.getModule()->getDataLayout();
+  const auto bounded = [&](Value* value) {
+    const auto [source, bits] = lowBits(value);
+    return std::pair{source, std::min(bits, computeKnownBits(value, layout).countMaxActiveBits())};
+  };
+  const auto [first, first_bits] = bounded(narrow);
+  const auto [second, second_bits] = bounded(other);
+  if (factor.getLoBits(first_bits) != 1) {
+    return false; // The low bits of the product are not those of `other`.
+  }
+  const auto [left, left_bits] = bounded(both.getOperand(0));
+  const auto [right, right_bits] = bounded(both.getOperand(1));
+  return ((left == first && right == second) || (left == second && right == first)) &&
+         std::min(left_bits, right_bits) == std::min(first_bits, second_bits);
+}
+
+// Whether a value is the complement of `factor` times `term`, except for the top
+// bit.
+bool isComplementOf(Value* value, Value* term, const APInt& factor) {
+  const unsigned bits = factor.getBitWidth();
+  Sum difference{{}, APInt(bits, 1)};
+  return addTerms(value, APInt(bits, 1), difference) && addTerms(term, factor, difference) &&
+         none_of(difference.terms, [](const auto& left) { return !left.second.isZero(); }) &&
+         difference.constant.shl(1).isZero();
+}
+
+// a + b - 2 * (a & b) is a ^ b, however its terms are grouped, and so is
+// a + b + 2 * (~a | ~b) + 2. Encodings are only recognized by that operation.
+void restoreXors(Function& function) {
+  const ReversePostOrderTraversal<Function*> order(&function);
+  for (BasicBlock* const block : order) {
+    for (Instruction& instruction : make_early_inc_range(*block)) {
+      if (!instruction.getType()->isIntegerTy() ||
+          (instruction.getOpcode() != Instruction::Add &&
+           instruction.getOpcode() != Instruction::Sub)) {
+        continue;
+      }
+      const unsigned bits = instruction.getType()->getIntegerBitWidth();
+      const APInt one(bits, 1);
+      Sum sum{{}, APInt::getZero(bits)};
+      if (bits < 2 || !addTerms(&instruction, one, sum)) {
+        continue;
+      }
+      for (const auto& [term, factor] : sum.terms) {
+        auto* const both = dyn_cast<BinaryOperator>(term);
+        const bool either = both != nullptr && both->getOpcode() == Instruction::Or && factor == 2;
+        if (!either && (both == nullptr || both->getOpcode() != Instruction::And ||
+                        factor + 2 != 0)) {
+          continue;
+        }
+        Sum rest = sum;
+        rest.terms[both] -= factor;
+        rest.constant -= either ? 2 : 0;
+        rest.terms.remove_if([](const auto& left) { return left.second.isZero(); });
+        Value* left = nullptr;
+        Value* right = nullptr;
+        if (rest.terms.size() == 2 && rest.constant.isZero()) {
+          for (unsigned i : {0u, 1u}) {
+            const auto& [narrow, once] = rest.terms.begin()[i];
+            const auto& [other, times] = rest.terms.begin()[1 - i];
+            if (once.isOne() &&
+                (either ? isComplementOf(both->getOperand(0), narrow, once) &&
+                              isComplementOf(both->getOperand(1), other, times) ||
+                          isComplementOf(both->getOperand(1), narrow, once) &&
+                              isComplementOf(both->getOperand(0), other, times)
+                        : isAndOf(*both, narrow, other, times))) {
+              left = narrow;
+              right = times.isOne() ? other
+                                    : BinaryOperator::CreateMul(
+                                          other, ConstantInt::get(other->getType(), times), "",
+                                          &instruction);
+              break;
+            }
+          }
+        }
+        if (left == nullptr) {
+          if (either || !addTerms(both->getOperand(0), -one, rest) ||
+              !addTerms(both->getOperand(1), -one, rest) || !rest.constant.isZero() ||
+              any_of(rest.terms, [](const auto& term) { return !term.second.isZero(); })) {
+            continue;
+          }
+          left = both->getOperand(0);
+          right = both->getOperand(1);
+        }
+        auto* const restored = BinaryOperator::CreateXor(left, right, "", &instruction);
+        restored->takeName(&instruction);
+        instruction.replaceAllUsesWith(restored);
+        instruction.eraseFromParent();
+        break;
+      }
+    }
+  }
+}
+
+// Drops what a sum adds and subtracts again. InstCombine does not see that when
+// the terms meet in different widths, as in a sum that also gives a carry.
+void cancelTerms(Function& function) {
+  for (BasicBlock& block : function) {
+    for (Instruction& instruction : make_early_inc_range(block)) {
+      const unsigned opcode = instruction.getOpcode();
+      if (!instruction.getType()->isIntegerTy() ||
+          (opcode != Instruction::Add && opcode != Instruction::Sub &&
+           opcode != Instruction::Trunc)) {
+        continue;
+      }
+      const unsigned bits = instruction.getType()->getIntegerBitWidth();
+      Sum sum{{}, APInt::getZero(bits)};
+      if (!addTerms(&instruction, APInt(bits, 1), sum, true) ||
+          none_of(sum.terms, [](const auto& term) { return term.second.isZero(); })) {
+        continue;
+      }
+      IRBuilder<> builder(&instruction);
+      Value* result = ConstantInt::get(instruction.getType(), sum.constant);
+      for (const auto& [term, factor] : sum.terms) {
+        if (!factor.isZero()) {
+          result = builder.CreateAdd(
+              result, builder.CreateMul(builder.CreateZExtOrTrunc(term, instruction.getType()),
+                                        builder.getInt(factor)));
+        }
+      }
+      instruction.replaceAllUsesWith(result);
+      instruction.eraseFromParent();
+    }
+  }
+}
+
 // Turns the plain copy into values and merges branch arms that compute the same,
 // so that a result no longer depends on the branch that led to it.
 void simplify(Function& function, bool split_arrays) {
@@ -1742,6 +2081,8 @@ void simplify(Function& function, bool split_arrays) {
   builder.registerFunctionAnalyses(functions);
   builder.registerLoopAnalyses(loops);
   builder.crossRegisterProxies(loops, functions, components, modules);
+  cancelTerms(function);
+  restoreXors(function);
   FunctionPassManager passes;
   if (split_arrays) {
     passes.addPass(SROAPass(SROAOptions::PreserveCFG));
@@ -1755,7 +2096,11 @@ void simplify(Function& function, bool split_arrays) {
   functions.invalidate(function, PreservedAnalyses::none());
   passes = FunctionPassManager();
   passes.addPass(
-      SimplifyCFGPass(SimplifyCFGOptions().hoistCommonInsts(true).sinkCommonInsts(true)));
+      // Switches would be lowered again, but leave their value frozen.
+      SimplifyCFGPass(SimplifyCFGOptions()
+                          .hoistCommonInsts(true)
+                          .sinkCommonInsts(true)
+                          .setSimplifyCondBranch(false)));
   passes.addPass(InstCombinePass());
   passes.addPass(LowerSwitchPass()); // SlotProof only follows branches.
   passes.run(function, functions);

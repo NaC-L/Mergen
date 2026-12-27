@@ -458,9 +458,47 @@ join:
     std::string_view find;
     std::string_view replacement;
     unsigned stores = 0;
+    bool swapped = false; // Encodes by x ^ k or a rotated x - k.
   };
+  const std::string swapped = [&] {
+    std::string ir = fixture;
+    for (const auto& [from, to] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
+             {"%xor.a = xor", "%xor.a = sub"},
+             {"%xor.b = xor", "%xor.b = sub"},
+             {"%add.a = add", "%add.a = xor"},
+             {"%add.b = add", "%add.b = xor"},
+             {"%sub1 = sub", "%sub1 = xor"},
+             {"%xor1 = xor", "%xor1 = add"},
+             {"%sub2 = add i64 %neg2, %c2", "%sub2 = xor i64 %c2, %k2"},
+             {"%xor2 = xor", "%xor2 = add"},
+             {"%mode2.rot = xor", "%mode2.rot = add"}}) {
+      ir.replace(ir.find(from), from.size(), to);
+    }
+    return ir;
+  }();
   const Variation cases[] = {
       {"correlated slot, key and mode", "", "", 4},
+      {"swapped addition and XOR", "", "", 4, true},
+      {"swapped operations with a wrong decoder", "%sub1 = xor", "%sub1 = sub", 0, true},
+      {"XOR written as a sum", "  %add.a = xor i64 %x, %scaled.a\n",
+       "  %both = and i64 %x, %scaled.a\n  %twice = mul i64 %both, -2\n"
+       "  %part = add i64 %twice, %scaled.a\n  %add.a = add i64 %part, %x\n", 4, true},
+      {"XOR written with complements", "  %add.a = xor i64 %x, %scaled.a\n",
+       "  %not.x = xor i64 %x, -1\n  %not.key = sub i64 -1, %scaled.a\n"
+       "  %either = or i64 %not.x, %not.key\n  %twice = shl i64 %either, 1\n"
+       "  %part = add i64 %twice, %scaled.a\n  %more = add i64 %part, 2\n"
+       "  %add.a = add i64 %more, %x\n", 4, true},
+      {"slot computed from the bit that chooses it",
+       "  %p = getelementptr i8, ptr %slots, i64 %first\n",
+       "  %bit = and i64 %flags, 1\n  %back = mul i64 %bit, -40\n"
+       "  %computed = add i64 %back, 56\n"
+       "  %p = getelementptr i8, ptr %slots, i64 %computed\n", 4},
+      {"slot computed from another bit",
+       "  %p = getelementptr i8, ptr %slots, i64 %first\n",
+       "  %flags.high = lshr i64 %flags, 3\n"
+       "  %bit = and i64 %flags.high, 1\n  %back = mul i64 %bit, -40\n"
+       "  %computed = add i64 %back, 56\n"
+       "  %p = getelementptr i8, ptr %slots, i64 %computed\n"},
       {"encryption stores in separate branch arms",
        "  store i64 %enc.a, ptr %a\n",
        "  br i1 %mode.a, label %rot.arm, label %add.arm\n"
@@ -567,7 +605,7 @@ join:
   };
   bool ok = testEncodedZero();
   for (const auto& test : cases) {
-    std::string input = fixture;
+    std::string input = test.swapped ? swapped : fixture;
     const bool should_fold = test.stores != 0;
     if (!test.find.empty()) {
       input.replace(input.find(test.find), test.find.size(), test.replacement);
