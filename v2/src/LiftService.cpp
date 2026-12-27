@@ -245,9 +245,7 @@ Result<LiftResult> liftImage(const PeImage& image, Va entry, const LiftLimits& l
           return previous.flow == FlowKind::ConditionalBranch ||
                  previous.opcode == Opcode::Div || previous.opcode == Opcode::Idiv;
         })) {
-      if (auto paths = emitter.emitPaths(image, entry, remaining, options, true)) {
-        return complete(std::move(paths));
-      }
+      return complete(emitter.emitPaths(image, entry, remaining, options, true));
     }
     return Result<LiftResult>::failure(std::move(error));
   };

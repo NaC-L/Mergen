@@ -5085,6 +5085,100 @@ public:
                std::pair<llvm::Value*, std::uint64_t>{entry_rsp_, 0};
   }
 
+  // The outcome of comparing addresses near the entry RSP, such as a check that
+  // a VM stack still has room. LiftOptions::stack_outside_image promises that
+  // these addresses do not wrap; alignment leaves each a small range.
+  std::optional<bool> stackOrder(llvm::Value* condition, unsigned depth = 0) {
+    constexpr unsigned max_depth = 8;
+    if (!options_.stack_outside_image || entry_rsp_ == nullptr || depth == max_depth) {
+      return std::nullopt;
+    }
+    if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
+      return constant->getBitWidth() == 1 ? std::optional{constant->isOne()} : std::nullopt;
+    }
+    if (const auto* op = llvm::dyn_cast<llvm::BinaryOperator>(condition);
+        op != nullptr && op->getType()->isIntegerTy(1)) {
+      const auto left = stackOrder(op->getOperand(0), depth + 1);
+      const auto right = stackOrder(op->getOperand(1), depth + 1);
+      switch (op->getOpcode()) {
+      case llvm::Instruction::And:
+        if (left == false || right == false) {
+          return false;
+        }
+        return left && right ? std::optional{true} : std::nullopt;
+      case llvm::Instruction::Or:
+        if (left == true || right == true) {
+          return true;
+        }
+        return left && right ? std::optional{false} : std::nullopt;
+      case llvm::Instruction::Xor:
+        return left && right ? std::optional{*left != *right} : std::nullopt;
+      default:
+        return std::nullopt;
+      }
+    }
+    const auto* compare = llvm::dyn_cast<llvm::ICmpInst>(condition);
+    if (compare == nullptr || compare->isSigned()) {
+      return std::nullopt;
+    }
+    // CMP compares in 65 bits and subtracts a carry of zero.
+    const auto plain = [](llvm::Value* value) {
+      while (auto* user = llvm::dyn_cast<llvm::Instruction>(value)) {
+        const auto* zero = user->getNumOperands() == 2
+                               ? llvm::dyn_cast<llvm::ConstantInt>(user->getOperand(1))
+                               : nullptr;
+        const bool same = zero != nullptr && zero->isZero() &&
+                          (user->getOpcode() == llvm::Instruction::Add ||
+                           user->getOpcode() == llvm::Instruction::Sub);
+        const bool extended = llvm::isa<llvm::ZExtInst>(user) &&
+                              user->getOperand(0)->getType()->isIntegerTy(64);
+        if (!same && !extended) {
+          break;
+        }
+        value = user->getOperand(0);
+      }
+      return value;
+    };
+    llvm::Value* left = plain(compare->getOperand(0));
+    llvm::Value* right = plain(compare->getOperand(1));
+    if (const auto* zero = llvm::dyn_cast<llvm::ConstantInt>(right);
+        zero != nullptr && zero->isZero() && compare->isEquality()) {
+      if (auto* difference = llvm::dyn_cast<llvm::BinaryOperator>(left);
+          difference != nullptr && difference->getOpcode() == llvm::Instruction::Sub) {
+        left = difference->getOperand(0);
+        right = difference->getOperand(1);
+      }
+    }
+    // Offsets from the entry RSP, moved up so that they are not negative.
+    const auto range = [&](llvm::Value* address) -> std::optional<llvm::ConstantRange> {
+      constexpr std::uint64_t reach = 0x10000;
+      if (!address->getType()->isIntegerTy(64)) {
+        return std::nullopt;
+      }
+      unsigned work = 512;
+      const auto envelope = addressEnvelope(address, work);
+      if (!envelope || envelope->root != entry_rsp_ || envelope->lower + reach > 2 * reach ||
+          envelope->span > 2 * reach - (envelope->lower + reach)) {
+        return std::nullopt;
+      }
+      const std::uint64_t first = envelope->lower + reach;
+      return llvm::ConstantRange(llvm::APInt(64, first),
+                                 llvm::APInt(64, first + envelope->span + 1));
+    };
+    const auto left_range = range(left);
+    const auto right_range = left_range ? range(right) : std::nullopt;
+    if (!left_range || !right_range) {
+      return std::nullopt;
+    }
+    if (left_range->icmp(compare->getPredicate(), *right_range)) {
+      return true;
+    }
+    if (left_range->icmp(compare->getInversePredicate(), *right_range)) {
+      return false;
+    }
+    return std::nullopt;
+  }
+
   void seedPushedCallReturn(std::uint64_t continuation) {
     recordMemory(read64(Gpr::Rsp), sizeof(std::uint64_t),
                  builder_.getInt64(continuation));
@@ -11456,6 +11550,9 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
             predicate = simplified;
           }
         }
+      }
+      if (const auto ordered = lifter.stackOrder(predicate)) {
+        predicate = llvm::ConstantInt::getBool(context, *ordered);
       }
       if (!llvm::isa<llvm::ConstantInt>(predicate)) {
         DeepKnownBits bits(module.getDataLayout());

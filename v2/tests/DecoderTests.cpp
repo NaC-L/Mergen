@@ -327,8 +327,10 @@ bool testEncodingFailures() {
                       FlowKind::Fallthrough, "SAL alias (C1 /6)");
   ok &= expectDecodeFailure({0x63, 0xc1}, DiagnosticCode::DecodeUnsupportedOpcode,
                             "MOVSXD without REX.W");
-  ok &= expectDecodeFailure({0x48, 0x90}, DiagnosticCode::DecodeUnsupportedPrefix,
-                            "REX.W 90 without REX.B");
+  ok &= expectDecoded({0x48, 0x90}, Opcode::Nop, 2, FlowKind::Fallthrough,
+                      "REX.W 90 without REX.B is NOP");
+  ok &= expectDecoded({0x46, 0x90}, Opcode::Nop, 2, FlowKind::Fallthrough,
+                      "unused REX bits before NOP");
   ok &= expectDecodeFailure({0x48, 0xc9}, DiagnosticCode::DecodeUnsupportedPrefix,
                             "REX-prefixed LEAVE");
   ok &= expectDecodeFailure({0x48, 0xf8}, DiagnosticCode::DecodeUnsupportedPrefix,

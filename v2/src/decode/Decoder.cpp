@@ -304,8 +304,7 @@ std::optional<Diagnostic> validatePrefixPolicy(const PrefixInfo& prefixes,
         prefixes.first == 0x0f && second &&
         ((*second >= 0x80 && *second <= 0x8f) || *second == 0x31 ||
          *second == 0xa2 || *second == 0x01);
-    if (fixed_one_byte || fixed_two_byte ||
-        (prefixes.first == 0x90 && (prefixes.rex & 0x01) == 0)) {
+    if (fixed_one_byte || fixed_two_byte) {
       return decodeError(DiagnosticCode::DecodeUnsupportedPrefix, address,
                          "REX prefix is outside the decoder subset for this opcode");
     }

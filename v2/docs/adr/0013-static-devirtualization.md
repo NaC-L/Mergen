@@ -45,6 +45,13 @@ qualify. The lift is unsound if the guest runs on a stack inside the image. The
 option does not change which image bytes are trusted. It also applies in Guarded
 mode, where the existing mismatch guards still check every forwarded value.
 
+The option also asserts that addresses within 64 KiB of the entry RSP do not wrap
+around the address space. That holds for every Windows user stack, because the
+lowest 64 KiB are never mapped. Conditional jumps that compare two such addresses
+are then decided while lifting, including addresses made from an aligned RSP.
+Protectors test this way whether their VM stack is full; without the assertion,
+the lift also follows the code that moves it.
+
 `LiftOptions::private_sections` (CLI `--private-section=<name>[,<name>...]`,
 empty by default) names writable sections that belong to the lifted code alone,
 such as a protector's VM data. It needs Static mode and flat memory without host

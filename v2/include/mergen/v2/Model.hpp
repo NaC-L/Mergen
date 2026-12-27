@@ -82,7 +82,8 @@ struct LiftOptions {
   bool prefer_loops = false;
   // The caller asserts that memory addressed from the entry RSP never overlaps
   // the PE image (ADR 0013). Stores to one then keep known values in the other;
-  // Static mode forwards those values without a runtime check.
+  // Static mode forwards those values without a runtime check. The caller also
+  // asserts that addresses within 64 KiB of the entry RSP do not wrap.
   bool stack_outside_image = false;
   // Static flat lifts only: names of writable PE sections that belong to the
   // lifted code alone, such as a protector's VM data (ADR 0013). They hold
