@@ -6,9 +6,12 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/STLFunctionalExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ConstantFolding.h>
+#include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/ConstantRange.h>
@@ -18,6 +21,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/KnownBits.h>
@@ -34,6 +38,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -42,6 +47,8 @@ namespace mergen::v2 {
 namespace {
 
 using namespace llvm;
+using PatternMatch::m_Zero;
+using PatternMatch::match;
 using Path = unsigned;
 constexpr Path never = 0;
 constexpr Path always = 1;
@@ -74,6 +81,23 @@ public:
   Path both(Path left, Path right) { return combine(left, right, false); }
   Path either(Path left, Path right) { return combine(left, right, true); }
   Path without(Path left, Path right) { return both(left, negate(right)); }
+  // The number of the newest atom.
+  unsigned atoms() const { return atoms_; }
+  // Where `path` holds for some outcome of the atoms that `dropped` names.
+  Path forget(Path path, function_ref<bool(unsigned)> dropped, DenseMap<Path, Path>& known) {
+    if (path <= always || failed) {
+      return path;
+    }
+    if (const auto found = known.find(path); found != known.end()) {
+      return found->second;
+    }
+    const auto [atom, no, yes] = nodes_[path];
+    const Path low = forget(no, dropped, known);
+    const Path high = forget(yes, dropped, known);
+    const Path result = dropped(atom) ? either(low, high) : node(atom, low, high);
+    known[path] = result;
+    return result;
+  }
   bool failed = false;
 
 private:
@@ -237,22 +261,26 @@ struct Encoding {
   bool xors;
   bool rotates;
   unsigned left;
+  bool zero = false; // Adding a key to zero and XORing it are the same.
 };
 
 std::optional<Encoding> encode(Value* expression, unsigned plain_operand) {
   const auto rotate = rotation(expression);
   auto* const op = dyn_cast<BinaryOperator>(rotate ? rotate->input : expression);
-  if (op == nullptr) {
-    return std::nullopt;
+  const bool xors = op != nullptr && op->getOpcode() == Instruction::Xor;
+  const bool subtracts =
+      op != nullptr && op->getOpcode() == Instruction::Sub && plain_operand == 0;
+  if (!xors && !subtracts && (op == nullptr || op->getOpcode() != Instruction::Add)) {
+    if (!rotate || plain_operand != 0) {
+      return std::nullopt;
+    }
+    // LLVM drops an operation with zero, so a rotated key alone encodes that.
+    return Encoding{ConstantInt::get(expression->getType(), 0), keyShape(rotate->input, false),
+                    true, true, rotate->left, true};
   }
-  const bool xors = op->getOpcode() == Instruction::Xor;
-  const bool subtracts = op->getOpcode() == Instruction::Sub && plain_operand == 0;
-  if (!xors && !subtracts && op->getOpcode() != Instruction::Add) {
-    return std::nullopt;
-  }
-  return Encoding{op->getOperand(plain_operand),
-                  keyShape(op->getOperand(1 - plain_operand), subtracts), xors,
-                  rotate.has_value(), rotate ? rotate->left : 0};
+  Value* const plain = op->getOperand(plain_operand);
+  return Encoding{plain, keyShape(op->getOperand(1 - plain_operand), subtracts), xors,
+                  rotate.has_value(), rotate ? rotate->left : 0, match(plain, m_Zero())};
 }
 
 struct Inverse {
@@ -305,6 +333,22 @@ std::optional<Inverse> decode(Value* expression, const Encoded& encoded) {
     }
   }
   return std::nullopt;
+}
+
+// An operation that decodes data given by an arm of its operand i.
+std::optional<Inverse> decodeArm(const BinaryOperator& op, unsigned i, Value* arm, const Key& key,
+                                 const Encoded& encoded) {
+  const bool xors = op.getOpcode() == Instruction::Xor;
+  if (!xors && op.getOpcode() != Instruction::Add &&
+      (op.getOpcode() != Instruction::Sub || i != 0)) {
+    return std::nullopt;
+  }
+  const auto rotate = rotation(arm);
+  Value* const data = rotate ? rotate->input : arm;
+  if (!isData(data, encoded)) {
+    return std::nullopt;
+  }
+  return Inverse{data, key, xors, rotate.has_value(), rotate ? rotate->left : 0};
 }
 
 // x + key == key only tests whether x is zero, and so does x ^ key == key.
@@ -383,6 +427,11 @@ std::optional<Inverse> decodeProjection(Instruction& expression, const Encoded& 
 // array a second copy that holds the plain values. The original keeps every
 // access, so a read without a proof still sees what it always saw. Accesses that
 // no result depends on are erased, which can leave the original without any.
+//
+// Loops are cut at their back edges, so the proof is about one arbitrary pass and
+// a value still has one instance. What a slot holds when a pass starts is one of
+// the encodings carried into the header, and a decoding has to undo all that are
+// possible there.
 class SlotProof {
 public:
   SlotProof(Function& function, AllocaInst& allocation)
@@ -393,9 +442,25 @@ public:
 
 private:
   struct Origin {
-    StoreInst* store;
+    unsigned source; // In sources_.
     std::uint64_t offset;
     bool operator==(const Origin&) const = default;
+  };
+  // What wrote encoded bytes: a store of this pass, or something before it.
+  struct Source {
+    StoreInst* store;
+    std::uint64_t bytes;
+    Choices<Encoding> encodings; // Only without a store. All of them hold.
+  };
+  // What a slot can hold when a pass of a loop starts.
+  struct Carried {
+    std::uint64_t offset;
+    std::uint64_t bytes;
+    bool plain;                  // Not encoded, or by nothing that is tracked.
+    std::vector<Encoding> keys;  // Ways to describe the encoding; none if unknown.
+    Path possible;               // In terms of what is the same on every pass.
+    Path chosen;                 // Tells it apart from others that are possible.
+    unsigned source;
   };
   struct Read {
     Choices<Origin> origins;
@@ -442,9 +507,23 @@ private:
   void trackOtherArrays();
   void collectSplitEncodings();
   bool analyze(Instruction& instruction, Choices<Origin>& memory, Path reach);
+  Path makeAtom(Value* left, Value* right = nullptr);
+  static bool isInvariant(Value* value, const Loop& loop, unsigned depth = 0);
+  bool isHeaderPhi(const Value* value) const {
+    const auto* const phi = dyn_cast<PHINode>(value);
+    return phi != nullptr && loops_.isLoopHeader(phi->getParent());
+  }
+  const Choices<Encoding>& encodingsOf(const Origin& origin) const {
+    const Source& source = sources_[origin.source];
+    return source.store ? encodings_.find(source.store)->second : source.encodings;
+  }
+  bool carry(BasicBlock* from, BasicBlock* header, const Choices<Origin>& memory);
+  bool enterPass(BasicBlock* header, Choices<Origin>& memory, Path reach);
+  bool analyzeBlocks(ArrayRef<BasicBlock*> order, bool& changed);
   bool foldInverse(StoreInst& store, const Choices<Value*>& arms,
                    const Choices<std::uint64_t>& offsets, Choices<Origin>& memory, Path reach);
   Choices<Inverse> inverses(Value* value);
+  Choices<Key> keyChoices(Value* value, bool negative);
   void observeInverse(Instruction& instruction);
   Path matchInverse(const Inverse& inverse, const Encoding& encoding, unsigned result_bits);
   Path usedOn(const Use& use, bool by_inverses, unsigned depth = 0);
@@ -490,6 +569,12 @@ private:
   std::map<std::pair<BasicBlock*, std::vector<Path>>, Path> merged_bits_;
   DenseMap<BasicBlock*, Choices<Origin>> memories_;
   DenseMap<BasicBlock*, Path> reached_;
+  DominatorTree dominators_;
+  LoopInfo loops_;
+  std::vector<std::pair<Value*, Value*>> atom_values_{{nullptr, nullptr}}; // From one.
+  std::vector<Source> sources_;
+  DenseMap<StoreInst*, unsigned> store_sources_;
+  DenseMap<BasicBlock*, std::vector<Carried>> carried_;
   DenseMap<StoreInst*, Choices<Encoding>> encodings_;
   DenseMap<StoreInst*, Encoding> split_encodings_;
   Encoded encoded_;
@@ -510,7 +595,7 @@ const Choices<Value*>& SlotProof::values(Value* value, unsigned depth) {
   }
   Choices<Value*> result;
   if (budget(depth)) {
-    if (auto* const phi = dyn_cast<PHINode>(value)) {
+    if (auto* const phi = dyn_cast<PHINode>(value); phi && !isHeaderPhi(phi)) {
       for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
         const Path incoming = edge(phi->getIncomingBlock(i), phi->getParent());
         if (incoming != never) {
@@ -612,7 +697,8 @@ Path SlotProof::bitSet(Value* value, unsigned bit, unsigned depth) {
     set = found->second;
   } else {
     constexpr unsigned max_depth = 64;
-    if (auto* const phi = dyn_cast<PHINode>(value); phi && depth < max_depth) {
+    if (auto* const phi = dyn_cast<PHINode>(value);
+        phi && !isHeaderPhi(phi) && depth < max_depth) {
       // Merges of one value in different forms have no operand in common, but
       // the bit is the same on every edge. Expanding the arms would cost more.
       SmallVector<std::pair<BasicBlock*, Path>, 4> arms;
@@ -628,11 +714,11 @@ Path SlotProof::bitSet(Value* value, unsigned bit, unsigned depth) {
       const auto [known, inserted] =
           merged_bits_.try_emplace({phi->getParent(), std::move(key)}, never);
       if (inserted) {
-        known->second = paths_.atom();
+        known->second = makeAtom(phi);
       }
       set = known->second;
     } else {
-      set = paths_.atom();
+      set = makeAtom(value);
     }
     bits_[{value, bit}] = set;
   }
@@ -675,7 +761,7 @@ Path SlotProof::equal(Value* left, Value* right) {
   }
   const auto [found, inserted] = equalities_.try_emplace({a, b}, never);
   if (inserted) {
-    found->second = paths_.atom();
+    found->second = makeAtom(left, right);
   }
   return found->second;
 }
@@ -775,7 +861,7 @@ Path SlotProof::condition(Value* value, unsigned depth) {
       } else {
         yes = paths_.either(paths_.without(left, right), paths_.without(right, left));
       }
-    } else if (isa<PHINode, SelectInst>(value)) {
+    } else if (isa<PHINode, SelectInst>(value) && !isHeaderPhi(value)) {
       const auto arms = values(value, depth + 1);
       for (const auto& arm : arms) {
         yes = paths_.either(yes, paths_.both(arm.path, condition(arm.value, depth + 1)));
@@ -893,7 +979,7 @@ Choices<std::uint64_t> SlotProof::offsets(Value* pointer, unsigned depth,
     } else {
       paths_.failed = true;
     }
-  } else if (isa<PHINode, SelectInst>(pointer)) {
+  } else if (isa<PHINode, SelectInst>(pointer) && !isHeaderPhi(pointer)) {
     const auto arms = values(pointer, depth + 1);
     for (const auto& arm : arms) {
       for (const auto& part : offsets(arm.value, depth + 1, array)) {
@@ -1059,6 +1145,58 @@ void SlotProof::collectSplitEncodings() {
       }
     }
   }
+  // Where the mode is known only one form is left. It is a candidate when some
+  // read is decoded in that mode with a key that can be this one.
+  using Mode = std::tuple<const Value*, std::uint64_t, bool, unsigned>;
+  std::set<Mode> decoded[2]; // By addition and by XOR.
+  for (BasicBlock& block : function_) {
+    for (Instruction& instruction : block) {
+      const auto inverse = decode(&instruction, encoded_);
+      if (!inverse) {
+        continue;
+      }
+      constexpr unsigned max_keys = 256;
+      SmallSetVector<Value*, 16> keys;
+      keys.insert(inverse->key.base);
+      for (unsigned i = 0; i < keys.size() && i < max_keys; ++i) {
+        if (auto* const phi = dyn_cast<PHINode>(keys[i])) {
+          keys.insert(phi->op_begin(), phi->op_end());
+        } else if (auto* const select = dyn_cast<SelectInst>(keys[i])) {
+          keys.insert(select->getTrueValue());
+          keys.insert(select->getFalseValue());
+        } else {
+          const unsigned bits = instruction.getType()->getIntegerBitWidth();
+          decoded[inverse->xors].insert({lowBits(keys[i]).first, inverse->key.scale,
+                                         inverse->rotates, (bits - inverse->left) % bits});
+        }
+      }
+    }
+  }
+  for (BasicBlock& block : function_) {
+    for (Instruction& instruction : block) {
+      auto* const store = dyn_cast<StoreInst>(&instruction);
+      if (store == nullptr || !accesses_.contains(store) ||
+          !store->getValueOperand()->getType()->isIntegerTy(64)) {
+        continue;
+      }
+      Value* const value = store->getValueOperand();
+      for (unsigned i : {0u, 1u}) {
+        const auto encoding = encode(value, i);
+        // An XOR undoes itself, so one with a read can as well be the decoding.
+        if (!encoding || isa<UndefValue>(encoding->plain) ||
+            (encoding->xors && !encoding->rotates && decode(value, encoded_))) {
+          continue;
+        }
+        const Mode mode{lowBits(encoding->key.base).first, encoding->key.scale,
+                        encoding->rotates, encoding->left};
+        if (decoded[encoding->xors].contains(mode) ||
+            (encoding->zero && decoded[!encoding->xors].contains(mode))) {
+          split_encodings_.try_emplace(store, *encoding);
+          break;
+        }
+      }
+    }
+  }
   for (const auto& candidate : candidates) {
     if (modes.find(candidate.pair)->second == 3) {
       const auto [found, inserted] = split_encodings_.try_emplace(candidate.store,
@@ -1127,14 +1265,66 @@ Path SlotProof::matchInverse(const Inverse& inverse, const Encoding& encoding,
                              unsigned result_bits) {
   const unsigned bits = inverse.data->getType()->getIntegerBitWidth();
   // Complementary rotations cancel, and then the two uses of the key do.
-  if (inverse.xors != encoding.xors || inverse.rotates != encoding.rotates || (inverse.left + encoding.left) % bits != 0) {
+  if ((inverse.xors != encoding.xors && !encoding.zero) ||
+      inverse.rotates != encoding.rotates || (inverse.left + encoding.left) % bits != 0) {
     return never;
   }
   return sameKey(encoding.key, inverse.key, result_bits);
 }
 
+// The shapes of a key whose multiplier can be a choice between constants.
+Choices<Key> SlotProof::keyChoices(Value* value, bool negative) {
+  auto* const op = dyn_cast<BinaryOperator>(value);
+  if (op != nullptr && op->getOpcode() == Instruction::Mul) {
+    for (unsigned i : {0u, 1u}) {
+      if (!isa<PHINode, SelectInst>(op->getOperand(i))) {
+        continue;
+      }
+      const Choices<Value*> factors = values(op->getOperand(i));
+      if (!all_of(factors, [](const auto& factor) { return isa<ConstantInt>(factor.value); })) {
+        continue;
+      }
+      Choices<Key> result;
+      for (const auto& factor : factors) {
+        Key key = keyShape(op->getOperand(1 - i), negative);
+        key.scale *= cast<ConstantInt>(factor.value)->getZExtValue();
+        result.push_back({key, factor.path});
+      }
+      return result;
+    }
+  }
+  return {{keyShape(value, negative), always}};
+}
+
 // The ways a value decodes data, or nothing when it does not on some path.
 Choices<Inverse> SlotProof::inverses(Value* value) {
+  // SimplifyCFG sinks the operation when only one arm has to rotate.
+  if (auto* const op = dyn_cast<BinaryOperator>(value)) {
+    for (unsigned i : {0u, 1u}) {
+      if (!isa<PHINode, SelectInst>(op->getOperand(i)) ||
+          none_of(cast<Instruction>(op->getOperand(i))->operands(),
+                  [](const Use& arm) { return rotation(arm).has_value(); })) {
+        continue;
+      }
+      Choices<Inverse> result;
+      const Choices<Value*> arms = values(op->getOperand(i));
+      const Choices<Key> keys =
+          keyChoices(op->getOperand(1 - i), op->getOpcode() == Instruction::Add);
+      const bool decodes = all_of(arms, [&](const auto& arm) {
+        return all_of(keys, [&](const auto& key) {
+          const auto inverse = decodeArm(*op, i, arm.value, key.value, encoded_);
+          const Path both = paths_.both(arm.path, key.path);
+          if (inverse && both != never) {
+            result.push_back({*inverse, both});
+          }
+          return inverse.has_value();
+        });
+      });
+      if (decodes && !result.empty()) {
+        return result;
+      }
+    }
+  }
   if (const auto inverse = decode(value, encoded_)) {
     return {{*inverse, always}};
   }
@@ -1193,6 +1383,7 @@ void SlotProof::observeInverse(Instruction& instruction) {
   }
   Value* plain = nullptr;
   Value* data = nullptr;
+  bool matched = false;
   bool same_plain = true;
   bool same_data = true;
   for (const auto& arm : arms) {
@@ -1212,8 +1403,10 @@ void SlotProof::observeInverse(Instruction& instruction) {
     const auto match = [&](const Inverse& inverse, const Encoding& encoding, Path active) {
       const Path path = paths_.both(active, matchInverse(inverse, encoding, bits));
       if (path != never) {
-        same_plain &= plain == nullptr || plain == encoding.plain;
+        // What an earlier pass encoded is only left in the plain copy.
+        same_plain &= encoding.plain != nullptr && (!matched || plain == encoding.plain);
         plain = encoding.plain;
+        matched = true;
         covered = paths_.either(covered, path);
       }
     };
@@ -1239,7 +1432,7 @@ void SlotProof::observeInverse(Instruction& instruction) {
           continue;
         }
         for (const auto& origin : found->second.origins) {
-          for (const auto& encoding : encodings_.find(origin.value.store)->second) {
+          for (const auto& encoding : encodingsOf(origin.value)) {
             if (!budget()) {
               return;
             }
@@ -1255,7 +1448,7 @@ void SlotProof::observeInverse(Instruction& instruction) {
   }
   // When the origin varies, the same read of the plain copy yields the value;
   // there is no need to reconstruct its address choices.
-  if (plain != nullptr && (same_plain || same_data) && !paths_.failed) {
+  if (matched && (same_plain || same_data) && !paths_.failed) {
     observations_.push_back(
         {&instruction, same_plain ? plain : nullptr, same_data ? data : nullptr,
          zero_test.has_value(), used});
@@ -1265,18 +1458,31 @@ void SlotProof::observeInverse(Instruction& instruction) {
 bool SlotProof::foldInverse(StoreInst& store, const Choices<Value*>& arms,
                             const Choices<std::uint64_t>& address, Choices<Origin>& memory,
                             Path reach) {
-  Path proved = never;
+  // Each way to decode, on the paths where it is the one.
+  Choices<Inverse> ways;
   for (const auto& arm : arms) {
     const Path active = paths_.both(arm.path, reach);
     if (active == never) {
       continue;
     }
-    const auto inverse = decode(arm.value, encoded_);
-    if (!inverse || inverse->data->getType() != store.getValueOperand()->getType()) {
+    const auto decoded = inverses(arm.value);
+    if (decoded.empty()) {
+      return false;
+    }
+    for (const auto& way : decoded) {
+      ways.push_back({way.value, paths_.both(active, way.path)});
+    }
+  }
+  Path proved = never;
+  for (const auto& [inverse, active] : ways) {
+    if (active == never) {
+      continue;
+    }
+    if (inverse.data->getType() != store.getValueOperand()->getType()) {
       return false;
     }
     Choices<Origin> origins;
-    const ArrayRef<Choice<Value*>> sources = values(inverse->data);
+    const ArrayRef<Choice<Value*>> sources = values(inverse.data);
     for (const auto& source : sources) {
       const auto read = reads_.find(dyn_cast<LoadInst>(source.value));
       if (read == reads_.end()) {
@@ -1310,9 +1516,9 @@ bool SlotProof::foldInverse(StoreInst& store, const Choices<Value*>& arms,
         if (on_path == never) {
           continue;
         }
-        for (const auto& encoding : encodings_.find(seen.value.store)->second) {
-          const Path same = matchInverse(*inverse, encoding.value,
-                                         inverse->data->getType()->getIntegerBitWidth());
+        for (const auto& encoding : encodingsOf(seen.value)) {
+          const Path same = matchInverse(inverse, encoding.value,
+                                         inverse.data->getType()->getIntegerBitWidth());
           covered = paths_.either(covered, paths_.both(on_path, paths_.both(encoding.path, same)));
         }
       }
@@ -1364,7 +1570,7 @@ bool SlotProof::analyze(Instruction& instruction, Choices<Origin>& memory, Path 
         if (!budget()) {
           return false;
         }
-        const auto n = width(item.value.store);
+        const auto n = sources_[item.value.source].bytes;
         if (overlaps(dest.value, bytes, item.value.offset, n)) {
           const Path path = paths_.both(dest.path, item.path);
           read.encrypted = paths_.either(read.encrypted, path);
@@ -1390,7 +1596,7 @@ bool SlotProof::analyze(Instruction& instruction, Choices<Origin>& memory, Path 
       if (!budget()) {
         return false;
       }
-      const auto n = width(item.value.store);
+      const auto n = sources_[item.value.source].bytes;
       if (overlaps(dest.value, bytes, item.value.offset, n)) {
         if ((dest.value > item.value.offset || dest.value + bytes < item.value.offset + n) &&
             paths_.both(dest.path, item.path) != never) {
@@ -1402,8 +1608,13 @@ bool SlotProof::analyze(Instruction& instruction, Choices<Origin>& memory, Path 
   }
   std::erase_if(memory, [](const auto& item) { return item.path == never; });
   if (plain != nullptr) {
+    const auto [source, inserted] =
+        store_sources_.try_emplace(store, static_cast<unsigned>(sources_.size()));
+    if (inserted) {
+      sources_.push_back({store, bytes, {}});
+    }
     for (const auto& dest : address) {
-      add(memory, Origin{store, dest.value}, dest.path);
+      add(memory, Origin{source->second, dest.value}, dest.path);
     }
   }
   return !paths_.failed;
@@ -1464,6 +1675,9 @@ Path SlotProof::usedOn(const Use& use, bool by_inverses, unsigned depth) {
   Path taken = reached;
   if (auto* const phi = dyn_cast<PHINode>(user)) {
     taken = edge(phi->getIncomingBlock(use), phi->getParent());
+    if (isHeaderPhi(phi)) {
+      return taken; // Conditions of a later pass say nothing about this one.
+    }
   } else if (auto* const select = dyn_cast<SelectInst>(user)) {
     if (use.getOperandNo() != 0) {
       const Path yes = condition(select->getCondition());
@@ -1552,14 +1766,24 @@ void SlotProof::eraseUnobserved(ArrayRef<BasicBlock*> order) {
   for (unsigned i = 0; i < exit; ++i) {
     index[order[i]] = i;
   }
-  // Every edge leads to a higher index, so one pass finds the post-dominators.
+  // Without back edges every edge leads to a higher index, so one pass finds the
+  // post-dominators. A back edge leads out: only up to there is a pass acyclic.
+  BitVector latches(exit);
   std::vector<unsigned> after(exit, exit);
   std::vector<std::vector<unsigned>> deciders(exit);
   for (unsigned i = exit; i-- != 0;) {
     SmallVector<unsigned, 2> next;
     for (const BasicBlock* const target : successors(order[i])) {
-      if (edge(order[i], target) != never && !is_contained(next, index.lookup(target))) {
-        next.push_back(index.lookup(target));
+      if (edge(order[i], target) == never) {
+        continue;
+      }
+      unsigned to = index.lookup(target);
+      if (to <= i) {
+        latches.set(i);
+        to = exit;
+      }
+      if (!is_contained(next, to)) {
+        next.push_back(to);
       }
     }
     if (next.empty()) {
@@ -1632,6 +1856,9 @@ void SlotProof::eraseUnobserved(ArrayRef<BasicBlock*> order) {
         need(&instruction);
       }
     }
+  }
+  for (const unsigned latch : latches.set_bits()) {
+    need(order[latch]->getTerminator()); // How often a loop runs always matters.
   }
   std::vector<BitVector> needed_bytes;
   for (const std::uint64_t size : sizes_) {
@@ -1717,43 +1944,196 @@ void SlotProof::removeImpossibleEdges() {
   removeUnreachableBlocks(function_);
 }
 
-bool SlotProof::run(bool first) {
-  size_ = layout_.getTypeAllocSize(allocation_.getAllocatedType()).getFixedValue();
-  if (size_ == 0 || size_ > max_size || !collectAccesses(allocation_, accesses_)) {
+Path SlotProof::makeAtom(Value* left, Value* right) {
+  const Path path = paths_.atom();
+  if (!paths_.failed) {
+    atom_values_.emplace_back(left, right);
+  }
+  return path;
+}
+
+// Whether a value is the same on every pass of a loop.
+bool SlotProof::isInvariant(Value* value, const Loop& loop, unsigned depth) {
+  constexpr unsigned max_depth = 8;
+  auto* const instruction = dyn_cast<Instruction>(value);
+  if (instruction == nullptr || !loop.contains(instruction)) {
+    return true;
+  }
+  return depth < max_depth && isa<BinaryOperator, CastInst, ICmpInst, SelectInst>(instruction) &&
+         all_of(instruction->operands(),
+                [&](Value* operand) { return isInvariant(operand, loop, depth + 1); });
+}
+
+// Adds what `memory` holds on an edge to what a pass can start with. Returns
+// whether that is more than before.
+bool SlotProof::carry(BasicBlock* from, BasicBlock* header, const Choices<Origin>& memory) {
+  const Path taken = edge(from, header);
+  if (taken == never) {
     return false;
   }
-  collectSplitEncodings();
-  const ReversePostOrderTraversal<Function*> order(&function_);
-  DenseMap<const BasicBlock*, unsigned> ranks;
-  for (const BasicBlock* block : order) {
-    ranks.try_emplace(block, ranks.size());
-  }
-  if (ranks.size() != function_.size()) {
-    return false;
-  }
-  // A phi has one value per execution only in the acyclic region we model.
-  for (BasicBlock* block : order) {
-    for (const BasicBlock* next : successors(block)) {
-      if (ranks.lookup(next) <= ranks.lookup(block)) {
-        return false;
+  const Loop& loop = *loops_.getLoopFor(header);
+  std::vector<Carried>& carried = carried_[header];
+  bool changed = false;
+  DenseMap<Path, Path> forgotten;
+  const auto varies = [&](unsigned atom) {
+    const auto [left, right] = atom_values_[atom];
+    return !isInvariant(left, loop) || (right != nullptr && !isInvariant(right, loop));
+  };
+  const auto record = [&](std::uint64_t offset, std::uint64_t bytes, bool plain,
+                          std::vector<Encoding> keys, Path path) {
+    path = paths_.forget(path, varies, forgotten);
+    if (path == never) {
+      return;
+    }
+    const auto same = [](const Encoding& a, const Encoding& b) {
+      return a.key.base == b.key.base && a.key.zero_extended_from == b.key.zero_extended_from &&
+             a.key.scale == b.key.scale && a.xors == b.xors && a.rotates == b.rotates &&
+             a.left == b.left && a.zero == b.zero;
+    };
+    const auto found = find_if(carried, [&](const Carried& item) {
+      return item.offset == offset && item.bytes == bytes && item.plain == plain &&
+             std::equal(item.keys.begin(), item.keys.end(), keys.begin(), keys.end(), same);
+    });
+    if (found != carried.end()) {
+      const Path possible = paths_.either(found->possible, path);
+      changed |= possible != found->possible;
+      found->possible = possible;
+      return;
+    }
+    changed = true;
+    Choices<Encoding> encodings;
+    for (const Encoding& key : keys) {
+      encodings.push_back({key, always});
+    }
+    carried.push_back({offset, bytes, plain, std::move(keys), path,
+                       makeAtom(header->getTerminator()),
+                       static_cast<unsigned>(sources_.size())});
+    sources_.push_back({nullptr, bytes, std::move(encodings)});
+  };
+  // The same key as the next pass sees it.
+  const auto describe = [&](Encoding encoding, std::vector<Encoding>& keys) {
+    encoding.plain = nullptr;
+    Value* const base = encoding.key.base;
+    if (isInvariant(base, loop)) {
+      keys.push_back(encoding);
+    }
+    for (PHINode& phi : header->phis()) {
+      if (phi.getIncomingValueForBlock(from) == base) {
+        keys.push_back(encoding);
+        keys.back().key.base = &phi;
       }
     }
+  };
+  for (const auto& item : memory) {
+    const Path path = paths_.both(taken, item.path);
+    const bool stored = sources_[item.value.source].store != nullptr;
+    const auto bytes = sources_[item.value.source].bytes;
+    const Choices<Encoding> encodings = encodingsOf(item.value); // Copied: sources_ grows.
+    std::vector<Encoding> keys;
+    Path known = never;
+    for (const auto& encoding : encodings) {
+      describe(encoding.value, keys);
+      if (stored) {
+        record(item.value.offset, bytes, false, std::exchange(keys, {}),
+               paths_.both(path, encoding.path));
+        known = paths_.either(known, encoding.path);
+      }
+    }
+    record(item.value.offset, bytes, false, std::move(keys), paths_.without(path, known));
   }
+  // A slot that is encoded on one edge can be plain on another.
+  for (std::size_t i = 0; i < carried.size(); ++i) {
+    const auto [offset, bytes] = std::pair{carried[i].offset, carried[i].bytes};
+    if (any_of(ArrayRef(carried).take_front(i), [&](const Carried& item) {
+          return item.offset == offset && item.bytes == bytes;
+        })) {
+      continue;
+    }
+    Path encoded = never;
+    for (const auto& item : memory) {
+      if (item.value.offset == offset && sources_[item.value.source].bytes == bytes) {
+        encoded = paths_.either(encoded, item.path);
+      }
+    }
+    record(offset, bytes, true, {}, paths_.without(taken, encoded));
+  }
+  return changed;
+}
+
+// What the slots hold when a pass starts: exactly one of what can be there.
+bool SlotProof::enterPass(BasicBlock* header, Choices<Origin>& memory, Path reach) {
+  const std::vector<Carried>& carried = carried_[header];
+  for (std::size_t i = 0; i < carried.size(); ++i) {
+    const Carried& item = carried[i];
+    Path possible = paths_.both(reach, item.possible);
+    Path later = never;
+    for (std::size_t j = 0; j < carried.size(); ++j) {
+      const Carried& other = carried[j];
+      if (i == j || !overlaps(item.offset, item.bytes, other.offset, other.bytes)) {
+        continue;
+      }
+      if (item.offset != other.offset || item.bytes != other.bytes) {
+        if (!item.plain && !other.plain && paths_.both(possible, other.possible) != never) {
+          return false;
+        }
+        continue;
+      }
+      if (j > i) {
+        later = paths_.either(later, other.possible);
+      } else {
+        // Not where an earlier one was chosen, or was the only one left.
+        Path rest = never;
+        for (std::size_t k = j + 1; k < carried.size(); ++k) {
+          if (carried[k].offset == other.offset && carried[k].bytes == other.bytes) {
+            rest = paths_.either(rest, carried[k].possible);
+          }
+        }
+        possible = paths_.without(
+            possible, paths_.both(other.possible,
+                                  paths_.either(other.chosen, paths_.negate(rest))));
+      }
+    }
+    possible = paths_.both(possible, paths_.either(item.chosen, paths_.negate(later)));
+    if (!item.plain) {
+      add(memory, Origin{item.source, item.offset}, possible);
+    }
+  }
+  return !paths_.failed;
+}
+
+bool SlotProof::analyzeBlocks(ArrayRef<BasicBlock*> order, bool& changed) {
+  memories_.clear();
+  reached_.clear();
+  encodings_.clear();
+  encoded_.clear();
+  reads_.clear();
+  addresses_.clear();
+  plain_stores_.clear();
+  ordered_.clear();
   for (BasicBlock* block : order) {
+    const Loop* const loop = loops_.isLoopHeader(block) ? loops_.getLoopFor(block) : nullptr;
     Choices<Origin> memory;
     Path reach = block == &function_.getEntryBlock() ? always : never;
     for (BasicBlock* pred : predecessors(block)) {
+      const auto it = memories_.find(pred);
+      if (it == memories_.end() || (loop != nullptr && loop->contains(pred))) {
+        continue; // Not reached, or the end of an earlier pass.
+      }
       const Path incoming = edge(pred, block);
       reach = paths_.either(reach, incoming);
-      const auto it = memories_.find(pred);
-      if (it != memories_.end()) {
-        for (const auto& part : it->second) {
-          add(memory, part.value, paths_.both(incoming, part.path));
-        }
+      if (loop != nullptr) {
+        changed |= carry(pred, block, it->second);
+        continue;
+      }
+      for (const auto& part : it->second) {
+        add(memory, part.value, paths_.both(incoming, part.path));
       }
     }
     if (reach == never) {
       continue;
+    }
+    if (loop != nullptr && !enterPass(block, memory, reach)) {
+      return false;
     }
     reached_[block] = reach;
     for (Instruction& instruction : *block) {
@@ -1772,10 +2152,53 @@ bool SlotProof::run(bool first) {
     } else if (block->getTerminator()->getNumSuccessors() != 0) {
       return false;
     }
+    for (BasicBlock* const next : successors(block)) {
+      if (loops_.isLoopHeader(next) && loops_.getLoopFor(next)->contains(block)) {
+        changed |= carry(block, next, memory);
+      }
+    }
     if (paths_.failed) {
       return false;
     }
     memories_.try_emplace(block, std::move(memory));
+  }
+  return true;
+}
+
+bool SlotProof::run(bool first) {
+  size_ = layout_.getTypeAllocSize(allocation_.getAllocatedType()).getFixedValue();
+  if (size_ == 0 || size_ > max_size || !collectAccesses(allocation_, accesses_)) {
+    return false;
+  }
+  collectSplitEncodings();
+  dominators_.recalculate(function_);
+  loops_.analyze(dominators_);
+  const ReversePostOrderTraversal<Function*> order(&function_);
+  DenseMap<const BasicBlock*, unsigned> ranks;
+  for (const BasicBlock* block : order) {
+    ranks.try_emplace(block, ranks.size());
+  }
+  if (ranks.size() != function_.size()) {
+    return false;
+  }
+  // Everything that leads back has to be the back edge of a natural loop.
+  for (BasicBlock* block : order) {
+    for (const BasicBlock* next : successors(block)) {
+      if (ranks.lookup(next) <= ranks.lookup(block) &&
+          !(loops_.isLoopHeader(next) && loops_.getLoopFor(next)->contains(block))) {
+        return false;
+      }
+    }
+  }
+  // What a pass leaves behind can add to what the next one starts with.
+  constexpr unsigned max_passes = 32;
+  const std::vector<BasicBlock*> blocks(order.begin(), order.end());
+  bool changed = true;
+  for (unsigned pass = 0; changed; ++pass) {
+    changed = false;
+    if (pass == max_passes || !analyzeBlocks(blocks, changed)) {
+      return false;
+    }
   }
   std::vector<BasicBlock*> executed;
   for (BasicBlock* block : order) {
@@ -1801,7 +2224,7 @@ bool SlotProof::run(bool first) {
   }
   // Replacing a phi of encodings must not bring an arm-local SSA value out of
   // its defining block. Validate every change before touching the IR.
-  DominatorTree dom(function_);
+  const DominatorTree& dom = dominators_;
   if (any_of(plain_stores_, [&](const auto& item) {
         return item.second != nullptr && !dom.dominates(item.second, item.first);
       })) {

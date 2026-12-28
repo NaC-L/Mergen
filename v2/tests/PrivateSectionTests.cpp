@@ -1047,6 +1047,173 @@ join:
   return ok;
 }
 
+// A slot that carries a value from one pass of a loop to the next. In the cases
+// that must not fold, the first pass decodes correctly and a later one does not.
+bool testSlotLoops() {
+  const std::string fixture = R"IR(
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare i64 @llvm.fshr.i64(i64, i64, i64)
+
+define i32 @lifted(ptr %state, ptr %memory) {
+entry:
+  %slots = alloca [48 x i8], align 8
+  %x.input = getelementptr i64, ptr %state, i64 1
+  %key.input = getelementptr i64, ptr %state, i64 2
+  %flags.input = getelementptr i64, ptr %state, i64 3
+  %x = load i64, ptr %x.input
+  %key = load i64, ptr %key.input
+  %flags = load i64, ptr %flags.input
+  %mode = trunc i64 %flags to i1
+  %choose.bits = lshr i64 %flags, 1
+  %choose = trunc i64 %choose.bits to i1
+  %count.bits = lshr i64 %flags, 2
+  %count = and i64 %count.bits, 7
+  %index = select i1 %choose, i64 8, i64 32
+  %slot = getelementptr i8, ptr %slots, i64 %index
+  %index.other = select i1 %choose, i64 32, i64 8
+  %other = getelementptr i8, ptr %slots, i64 %index.other
+  %add.x = add i64 %x, %key
+  %xor.x = xor i64 %x, %key
+  %rot.x = call i64 @llvm.fshl.i64(i64 %xor.x, i64 %xor.x, i64 23)
+  %enc.x = select i1 %mode, i64 %rot.x, i64 %add.x
+  store i64 %enc.x, ptr %slot
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %k = phi i64 [ %key, %entry ], [ %k.next, %loop ]
+  %late = phi i64 [ %key, %entry ], [ %k, %loop ]
+  %k.next = add i64 %k, 12345
+  %odd = trunc i64 %i to i1
+  store i64 %i, ptr %other
+  %read = load i64, ptr %slot
+  %sub = sub i64 %read, %key
+  %ror = call i64 @llvm.fshr.i64(i64 %read, i64 %read, i64 23)
+  %xor = xor i64 %ror, %key
+  %plain = select i1 %mode, i64 %xor, i64 %sub
+  %tripled = mul i64 %plain, 3
+  %y = add i64 %tripled, %i
+  %add.y = add i64 %y, %key
+  %xor.y = xor i64 %y, %key
+  %rot.y = call i64 @llvm.fshl.i64(i64 %xor.y, i64 %xor.y, i64 23)
+  %enc.y = select i1 %mode, i64 %rot.y, i64 %add.y
+  store i64 %enc.y, ptr %slot
+  %i.next = add i64 %i, 1
+  %again = icmp ult i64 %i, %count
+  br i1 %again, label %loop, label %done
+done:
+  store i64 %y, ptr %state
+  ret i32 1
+}
+)IR";
+  struct Case {
+    const char* name;
+    std::vector<std::pair<std::string, std::string>> changes;
+    bool folds;
+  };
+  const std::pair<std::string, std::string> rolled_write[] = {
+      {"%add.y = add i64 %y, %key", "%add.y = add i64 %y, %k.next"},
+      {"%xor.y = xor i64 %y, %key", "%xor.y = xor i64 %y, %k.next"}};
+  // LLVM leaves only the key of an encoding of zero.
+  const auto zero_with = [](const std::string& key, const std::string& operation) {
+    return std::vector<std::pair<std::string, std::string>>{
+        {"%add.x = add i64 %x, %key", "%add.x = sub i64 0, %key"},
+        {"%xor.x = xor i64 %x, %key", "%xor.x = " + key},
+        {"%sub = sub i64 %read, %key", "%sub = add i64 %read, %key"},
+        {"%add.y = add i64 %y, %key", "%add.y = sub i64 %y, %key"},
+        {"%xor.y = xor i64 %y, %key", "%xor.y = " + operation + " i64 %y, %key"},
+        {"%xor = xor i64 %ror, %key",
+         "%xor = " + std::string(operation == "xor" ? "xor" : "sub") + " i64 %ror, %key"}};
+  };
+  const std::vector<Case> cases = {
+      {"the same key on every pass", {}, true},
+      {"a key that each pass hands to the next",
+       {rolled_write[0], rolled_write[1],
+        {"%sub = sub i64 %read, %key", "%sub = sub i64 %read, %k"},
+        {"%xor = xor i64 %ror, %key", "%xor = xor i64 %ror, %k"}}, true},
+      {"a key that changes without the read", {rolled_write[0], rolled_write[1]}, false},
+      {"a read that is one key behind",
+       {rolled_write[0], rolled_write[1],
+        {"%sub = sub i64 %read, %key", "%sub = sub i64 %read, %late"},
+        {"%xor = xor i64 %ror, %key", "%xor = xor i64 %ror, %late"}}, false},
+      {"a key made from the value of this pass",
+       {{"%add.y = add i64 %y, %key", "%add.y = add i64 %y, %plain"},
+        {"%xor.y = xor i64 %y, %key", "%xor.y = xor i64 %y, %plain"},
+        {"%sub = sub i64 %read, %key", "%sub = sub i64 %read, %k"},
+        {"%xor = xor i64 %ror, %key", "%xor = xor i64 %ror, %k"}}, false},
+      {"a mode that depends on the pass",
+       {{"%enc.y = select i1 %mode,", "%enc.y = select i1 %odd,"}}, false},
+      {"an encoded zero with an XOR", zero_with("add i64 %key, 0", "xor"), true},
+      {"an encoded zero with a rotated sum", zero_with("add i64 %key, 0", "add"), true},
+      {"a zero with another key", zero_with("add i64 %key, 1", "xor"), false},
+      {"a mode that is known", {{"%mode = trunc i64 %flags to i1", "%mode = icmp eq i64 0, 0"}},
+       true},
+      {"a known mode with a key that changes",
+       {rolled_write[0], rolled_write[1],
+        {"%mode = trunc i64 %flags to i1", "%mode = icmp eq i64 0, 0"}}, false},
+      {"a key that depends on a condition of the pass before",
+       {{"%y = add i64 %tripled, %i",
+         "%y.odd = add i64 %tripled, %i\n"
+         "  %y = select i1 %odd, i64 %y.odd, i64 %i"},
+        {"store i64 %enc.y, ptr %slot",
+         "%key.even = add i64 %key, 1\n"
+         "  %add.even = add i64 %y, %key.even\n"
+         "  %xor.even = xor i64 %y, %key.even\n"
+         "  %rot.even = call i64 @llvm.fshl.i64(i64 %xor.even, i64 %xor.even, i64 23)\n"
+         "  %enc.even = select i1 %mode, i64 %rot.even, i64 %add.even\n"
+         "  %enc.next = select i1 %odd, i64 %enc.y, i64 %enc.even\n"
+         "  store i64 %enc.next, ptr %slot"}}, false},
+      {"a slot that starts out plain", {{"store i64 %enc.x, ptr", "store i64 %x, ptr"}}, false},
+      {"a slot that keeps what it held before the loop",
+       {{"%slot = getelementptr i8, ptr %slots, i64 %index",
+         "%slot = getelementptr i8, ptr %slots, i64 %index\n"
+         "  %fixed = getelementptr i8, ptr %slots, i64 8"},
+        {"store i64 %enc.y, ptr %slot", "store i64 %enc.y, ptr %fixed"}}, true},
+  };
+  bool ok = true;
+  for (const Case& test : cases) {
+    std::string input = fixture;
+    for (const auto& [find, replacement] : test.changes) {
+      input.replace(input.find(find), find.size(), replacement);
+    }
+    llvm::LLVMContext context;
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseAssemblyString(input, diagnostic, context);
+    if (!expect(module != nullptr, diagnostic.getMessage().str())) {
+      return false;
+    }
+    std::string original;
+    llvm::raw_string_ostream(original) << *module;
+    ok &= expect(foldPrivateSlots(*module->getFunction("lifted")) == test.folds, test.name);
+    if (!expect(!llvm::verifyModule(*module, &llvm::errs()), test.name)) {
+      return false;
+    }
+    std::string output;
+    llvm::raw_string_ostream(output) << *module;
+    if (!test.folds) {
+      ok &= expect(original == output, std::string(test.name) + ": left all IR unchanged");
+      continue;
+    }
+    const auto before = compile(original);
+    const auto after = compile(output);
+    if (!before || !after) {
+      return false;
+    }
+    for (std::uint64_t flags = 0; flags < 32; ++flags) {
+      for (const std::uint64_t x : {0ULL, 0x8000000000047261ULL, 0xffffffffffffffffULL}) {
+        GuestCpuStateV1 expected{};
+        expected.gpr[1] = x;
+        expected.gpr[2] = 0xfedcba9876543210ULL;
+        expected.gpr[3] = flags;
+        GuestCpuStateV1 state = expected;
+        ok &= expect(before->function(&expected, nullptr) == 1 &&
+                         after->function(&state, nullptr) == 1 && state.gpr[0] == expected.gpr[0],
+                     test.name);
+      }
+    }
+  }
+  return ok;
+}
+
 bool testInvalidOptions() {
   struct Case {
     const char* name;
@@ -1084,6 +1251,7 @@ int main() {
   ok &= testVmLoopInPrivateSection();
   ok &= testRoundedStackSlots();
   ok &= testSlotFolding();
+  ok &= testSlotLoops();
   ok &= testInvalidOptions();
   return ok ? 0 : 1;
 }

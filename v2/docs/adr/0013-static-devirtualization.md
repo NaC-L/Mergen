@@ -129,6 +129,12 @@ encoded memory is removed when no result depends on it; otherwise nothing change
 It then also removes the branches that this proof showed to be contradictory,
 because their writes would keep every slot they might name.
 
+In a loop this is proved for one arbitrary pass. When a pass starts, a slot can
+hold what was there before the loop or what any earlier pass left, and a read has
+to undo every encoding that is possible there. A key or condition from an earlier
+pass counts only when it is the same on every pass, or when the loop hands the
+key to the next one.
+
 ADR 0017 runtime headers discard old conditional constraints and arbitrary
 pre-loop store/image history, keeping `image_memory_unknown=true`. Static mode
 alone continues to trust eligible readable, non-writable, file-backed image
