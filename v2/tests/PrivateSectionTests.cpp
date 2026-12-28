@@ -528,13 +528,15 @@ bool testVmLoop() {
 
 // The same loop in a VM that keeps its place in the bytecode and its values in
 // the private section. One cell is first written inside the loop, so only its
-// first pass reads the image's bytes there.
-bool testVmLoopInPrivateSection() {
+// first pass reads the image's bytes there. Its address can be hidden behind a
+// cell that every pass changes: address ^ cell ^ cell.
+bool testVmLoopInPrivateSection(bool hidden) {
   constexpr std::uint32_t place = 0x40;
   constexpr std::uint32_t rest = 0x48;
   constexpr std::uint32_t total = 0x50;
   constexpr std::uint32_t passes = 0x58;
   constexpr std::uint32_t mark = 0x60;
+  constexpr std::uint32_t noise = 0x68;
   const Image image;
   const std::uint64_t code_base = image.base() + kSectionRva;
   Bytes code;
@@ -549,6 +551,7 @@ bool testVmLoopInPrivateSection() {
   code.insert(code.end(), {0x48, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0}); // mov rsi,program
   relative(code, {0x48, 0x89, 0x35}, place);
   relative(code, {0x89, 0x0d}, rest); // mov [rest],ecx
+  relative(code, {0x48, 0x89, 0x0d}, noise); // mov [noise],rcx
   code.insert(code.end(), {0x31, 0xd2});
   relative(code, {0x89, 0x15}, total); // mov [total],edx
   relative(code, {0x89, 0x15}, passes);
@@ -558,13 +561,30 @@ bool testVmLoopInPrivateSection() {
   code.insert(code.end(), {0x44, 0x8d, 0x41, 0xff,   // lea r8d,[rcx-1]
                            0x44, 0x21, 0xc1});       // and ecx,r8d
   relative(code, {0x89, 0x0d}, rest);
+  relative(code, {0x48, 0x89, 0x0d}, noise);
   next();
   const std::uint64_t add = code_base + code.size();
   relative(code, {0x8b, 0x15}, total);
-  relative(code, {0x03, 0x15}, mark); // add edx,[mark]
+  if (hidden) {
+    code.insert(code.end(), {0x49, 0xbb}); // mov r11,mark
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>(image.data(mark) >> (8 * byte)));
+    }
+    relative(code, {0x4c, 0x8b, 0x0d}, noise);         // mov r9,[noise]
+    code.insert(code.end(), {0x4d, 0x31, 0xcb});       // xor r11,r9
+    relative(code, {0x4c, 0x8b, 0x0d}, noise);         // mov r9,[noise]
+    code.insert(code.end(), {0x4d, 0x31, 0xcb,         // xor r11,r9
+                             0x41, 0x03, 0x13});       // add edx,[r11]
+  } else {
+    relative(code, {0x03, 0x15}, mark); // add edx,[mark]
+  }
   relative(code, {0x89, 0x15}, total);
   code.insert(code.end(), {0xba, 5, 0, 0, 0}); // mov edx,5
-  relative(code, {0x89, 0x15}, mark);
+  if (hidden) {
+    code.insert(code.end(), {0x41, 0x89, 0x13}); // mov [r11],edx
+  } else {
+    relative(code, {0x89, 0x15}, mark);
+  }
   next();
   const std::uint64_t count = code_base + code.size();
   relative(code, {0x8b, 0x15}, passes);
@@ -596,7 +616,7 @@ bool testVmLoopInPrivateSection() {
   for (unsigned byte = 0; byte < 8; ++byte) {
     code[2 + byte] = static_cast<std::uint8_t>(program >> (8 * byte));
   }
-  for (const std::uint64_t value : {clear, add, count, count, branch, // Again or leave:
+  for (const std::uint64_t value : {add, clear, count, count, branch, // Again or leave:
                                     program, program + 56, leave}) {
     for (unsigned byte = 0; byte < 8; ++byte) {
       code.push_back(static_cast<std::uint8_t>(value >> (8 * byte)));
@@ -1248,7 +1268,8 @@ int main() {
   ok &= testPrivateStack();
   ok &= testJoinedVmBranches();
   ok &= testVmLoop();
-  ok &= testVmLoopInPrivateSection();
+  ok &= testVmLoopInPrivateSection(false);
+  ok &= testVmLoopInPrivateSection(true);
   ok &= testRoundedStackSlots();
   ok &= testSlotFolding();
   ok &= testSlotLoops();

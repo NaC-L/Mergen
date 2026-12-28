@@ -4786,6 +4786,7 @@ public:
   [[nodiscard]] const RegisterUse& registerUse() const { return use_; }
   void setRegisterUse(RegisterUse use) { use_ = std::move(use); }
   void trackMemoryUse() { track_memory_use_ = true; }
+  void rememberLoads(bool enabled) { remember_loads_ = enabled; }
   // The constant that lifted code stored in the qword at a constant address.
   [[nodiscard]] static std::optional<std::uint64_t> storedConstant(const Snapshot& state,
                                                                    std::uint64_t address) {
@@ -6442,6 +6443,39 @@ private:
     }
   }
 
+  // Two reads of a cell whose value was forgotten see the same value until it is
+  // written again. VMs hide slot numbers behind terms that cancel only then. Only
+  // used in loops: cells forgotten where paths merge grow the result instead.
+  void rememberLoad(llvm::Value* address, unsigned size, llvm::Value* value) {
+    if (!remember_loads_ || options_.mode != LiftMode::Static || !track_memory_facts_) {
+      return;
+    }
+    const auto [base, offset] = canonicalAddress(address);
+    if (base != nullptr) {
+      return;
+    }
+    std::vector<MemoryFact>& facts = current_.memory_facts;
+    const auto overlapping = [&, first = offset](const MemoryFact& fact) {
+      return fact.base == nullptr && overlaps(fact.offset, fact.size, first, size);
+    };
+    const auto found = std::find_if(facts.begin(), facts.end(), overlapping);
+    if (found == facts.end() || found->value != nullptr || offset - found->offset >= found->size ||
+        size > found->size - (offset - found->offset) ||
+        std::any_of(std::next(found), facts.end(), overlapping)) {
+      return;
+    }
+    const MemoryFact unknown = *found;
+    const auto before = static_cast<unsigned>(offset - unknown.offset);
+    const unsigned after = unknown.size - before - size;
+    *found = {nullptr, offset, size, value};
+    if (before != 0) {
+      facts.push_back({nullptr, unknown.offset, before, nullptr});
+    }
+    if (after != 0) {
+      facts.push_back({nullptr, offset + size, after, nullptr});
+    }
+  }
+
   void recordMemoryUse(llvm::Value* address, unsigned size) {
     if (!track_memory_use_ || size != 8) {
       return;
@@ -6480,6 +6514,7 @@ private:
       }
       hints_.load(value, address, size, speculative_image_);
       recordImportLoad(value, address, size);
+      rememberLoad(address, size, value);
       return value;
     }
     llvm::LLVMContext& context = builder_.getContext();
@@ -7198,6 +7233,7 @@ private:
   bool merging_arms_ = false;
   RegisterUse use_;
   bool track_memory_use_ = false;
+  bool remember_loads_ = false;
   bool always_faults_ = false;
   std::vector<std::pair<std::uint64_t, unsigned>> absolute_writes_;
   unsigned guest_kind_;
@@ -11633,6 +11669,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
 
     lifter.resume(visit.block, visit.state, std::move(visit.hints));
     lifter.setRegisterUse(visit.register_use);
+    lifter.rememberLoads(visit.handler != nullptr && !visit.handler->loops.empty());
     lifter.setConstraints(visit.generic ? PathConstraints{} : PathConstraints{visit.constraints});
     if (visit.header_key != 0) {
       lifter.seedHeaderStack(canonical_header_keys[visit.header_key]->stack);
@@ -12772,17 +12809,23 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
       }
     }
     // Branches inside the handlers can multiply the paths before a loop closes.
-    if (may_merge && !vm_branches.loops.empty()) {
+    const auto merge_loops = [&]() -> std::optional<Result<EmittedIr>> {
       for (unsigned count = 0; count < max_loop_attempts; ++count) {
         vm_branches.retry = false;
         auto looping = attempt(LoopJoins::MergedArms, &vm_branches);
-        if (vm_branches.retry) {
-          continue;
-        }
-        if (looping && !looping.value().unresolved_exit) {
+        if (!vm_branches.retry) {
           return looping;
         }
-        break;
+      }
+      return std::nullopt;
+    };
+    const auto complete = [](const Result<EmittedIr>& result) {
+      return result && !result.value().unresolved_exit;
+    };
+    const bool loops_known = !vm_branches.loops.empty();
+    if (may_merge && loops_known) {
+      if (auto looping = merge_loops(); looping && complete(*looping)) {
+        return std::move(*looping);
       }
     }
     if (found) {
@@ -12791,13 +12834,25 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
     if (!allow_runtime_joins) {
       return separate;
     }
+    // Merging can also be what gets to a loop in the first place.
+    if (may_merge && !loops_known && !complete(separate)) {
+      auto looping = merge_loops();
+      if (looping && complete(*looping)) {
+        return std::move(*looping);
+      }
+      if (looping && vm_branches.loops.empty()) {
+        merged = std::move(*looping); // Without a loop this is the plain merge.
+      }
+    }
     if (!exhausted(separate)) {
       return separate ? merged_or(std::move(separate)) : std::move(separate);
     }
     // Where separate paths exhaust the limits, the other strategies usually do
     // too, and each costs as much again. Merging is the one that converges.
     if (may_merge) {
-      merged = attempt(LoopJoins::MergedArms);
+      if (!merged) {
+        merged = attempt(LoopJoins::MergedArms);
+      }
       if (*merged && !merged->value().unresolved_exit) {
         return std::move(*merged);
       }
