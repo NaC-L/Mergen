@@ -526,6 +526,113 @@ bool testVmLoop() {
   return ok;
 }
 
+// The same loop in a VM that keeps its place in the bytecode and its values in
+// the private section. One cell is first written inside the loop, so only its
+// first pass reads the image's bytes there.
+bool testVmLoopInPrivateSection() {
+  constexpr std::uint32_t place = 0x40;
+  constexpr std::uint32_t rest = 0x48;
+  constexpr std::uint32_t total = 0x50;
+  constexpr std::uint32_t passes = 0x58;
+  constexpr std::uint32_t mark = 0x60;
+  const Image image;
+  const std::uint64_t code_base = image.base() + kSectionRva;
+  Bytes code;
+  const auto next = [&] {
+    relative(code, {0x48, 0x8b, 0x35}, place);       // mov rsi,[place]
+    code.insert(code.end(), {0x48, 0x8b, 0x06,       // mov rax,[rsi]
+                             0x48, 0x83, 0xc6, 8});  // add rsi,8
+    relative(code, {0x48, 0x89, 0x35}, place);       // mov [place],rsi
+    code.insert(code.end(), {0x31, 0xf6,             // xor esi,esi
+                             0xff, 0xe0});           // jmp rax
+  };
+  code.insert(code.end(), {0x48, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0}); // mov rsi,program
+  relative(code, {0x48, 0x89, 0x35}, place);
+  relative(code, {0x89, 0x0d}, rest); // mov [rest],ecx
+  code.insert(code.end(), {0x31, 0xd2});
+  relative(code, {0x89, 0x15}, total); // mov [total],edx
+  relative(code, {0x89, 0x15}, passes);
+  next();
+  const std::uint64_t clear = code_base + code.size();
+  relative(code, {0x8b, 0x0d}, rest);
+  code.insert(code.end(), {0x44, 0x8d, 0x41, 0xff,   // lea r8d,[rcx-1]
+                           0x44, 0x21, 0xc1});       // and ecx,r8d
+  relative(code, {0x89, 0x0d}, rest);
+  next();
+  const std::uint64_t add = code_base + code.size();
+  relative(code, {0x8b, 0x15}, total);
+  relative(code, {0x03, 0x15}, mark); // add edx,[mark]
+  relative(code, {0x89, 0x15}, total);
+  code.insert(code.end(), {0xba, 5, 0, 0, 0}); // mov edx,5
+  relative(code, {0x89, 0x15}, mark);
+  next();
+  const std::uint64_t count = code_base + code.size();
+  relative(code, {0x8b, 0x15}, passes);
+  code.insert(code.end(), {0xff, 0xc2}); // inc edx
+  relative(code, {0x89, 0x15}, passes);
+  next();
+  const std::uint64_t branch = code_base + code.size();
+  relative(code, {0x8b, 0x0d}, rest);
+  code.insert(code.end(), {0x45, 0x31, 0xd2,    // xor r10d,r10d
+                           0x83, 0xf9, 0x01,    // cmp ecx,1
+                           0x4d, 0x19, 0xd2});  // sbb r10,r10
+  for (unsigned index = 0; index < 20; ++index) {
+    code.insert(code.end(), {0x49, 0xf7, 0xd2}); // not r10
+  }
+  relative(code, {0x48, 0x8b, 0x35}, place);
+  code.insert(code.end(), {0x4c, 0x8b, 0x06,         // mov r8,[rsi]
+                           0x4c, 0x8b, 0x4e, 0x08,   // mov r9,[rsi+8]
+                           0x4d, 0x31, 0xc1,         // xor r9,r8
+                           0x4d, 0x21, 0xd1,         // and r9,r10
+                           0x4d, 0x31, 0xc8});       // xor r8,r9
+  relative(code, {0x4c, 0x89, 0x05}, place);         // mov [place],r8
+  next();
+  const std::uint64_t leave = code_base + code.size();
+  relative(code, {0x8b, 0x05}, total); // mov eax,[total]
+  relative(code, {0x8b, 0x15}, passes);
+  code.insert(code.end(), {0x01, 0xd0, 0xc3}); // add eax,edx; ret
+  code.resize((code.size() + 15) / 16 * 16, 0xcc);
+  const std::uint64_t program = code_base + code.size();
+  for (unsigned byte = 0; byte < 8; ++byte) {
+    code[2 + byte] = static_cast<std::uint8_t>(program >> (8 * byte));
+  }
+  for (const std::uint64_t value : {clear, add, count, count, branch, // Again or leave:
+                                    program, program + 56, leave}) {
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>(value >> (8 * byte)));
+    }
+  }
+  if (!expect(code.size() <= kSectionRawSize, "the VM with private cells fits")) {
+    return false;
+  }
+  const auto lifted = LiftService{}.lift(makeRequest(code, image.base()));
+  if (!expect(static_cast<bool>(lifted), "a VM loop in a private section lifts")) {
+    return false;
+  }
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  bool ok = true;
+  const Bytes data = initialData();
+  for (const std::uint32_t ecx : {1u, 2u, 3u, 0x80000000u, 0x12345678u, 0xffffffffu}) {
+    std::memcpy(image.memory.get() + kSectionRva, code.data(), code.size());
+    std::memcpy(image.memory.get() + kDataRva, data.data(), data.size());
+    alignas(16) std::array<std::uint8_t, 256> stack{};
+    GuestCpuStateV1 state{};
+    GuestMemoryV1 memory{};
+    state.gpr[1] = ecx;
+    state.gpr[4] = reinterpret_cast<std::uintptr_t>(stack.data() + 128);
+    const auto exit = compiled->function(&state, &memory);
+    const auto bits = static_cast<std::uint32_t>(std::popcount(ecx));
+    ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                     static_cast<std::uint32_t>(state.gpr[0]) ==
+                         initialValue(mark) + 5 * (bits - 1) + 2 * bits,
+                 "a VM loop does not read stale bytes from a private section");
+  }
+  return ok;
+}
+
 // Stack slots around a rounded RSP, at addresses a VM computes with NOT, OR and
 // SUB, where values of different sizes overlap.
 bool testRoundedStackSlots() {
@@ -974,6 +1081,7 @@ int main() {
   ok &= testPrivateStack();
   ok &= testJoinedVmBranches();
   ok &= testVmLoop();
+  ok &= testVmLoopInPrivateSection();
   ok &= testRoundedStackSlots();
   ok &= testSlotFolding();
   ok &= testInvalidOptions();

@@ -4775,13 +4775,28 @@ public:
     }
     return result;
   }
-  // Registers a stretch of code reads before it overwrites them, as bit sets.
+  // What a stretch of code reads before it overwrites it: registers as bit sets,
+  // and qwords at constant addresses that lifted code filled with an image address.
   struct RegisterUse {
     std::uint32_t inputs = 0;
     std::uint32_t written = 0;
+    std::map<std::uint64_t, std::uint64_t> memory_inputs = {};
+    std::vector<std::pair<std::uint64_t, unsigned>> memory_written = {};
   };
-  [[nodiscard]] RegisterUse registerUse() const { return use_; }
-  void setRegisterUse(RegisterUse use) { use_ = use; }
+  [[nodiscard]] const RegisterUse& registerUse() const { return use_; }
+  void setRegisterUse(RegisterUse use) { use_ = std::move(use); }
+  void trackMemoryUse() { track_memory_use_ = true; }
+  // The constant that lifted code stored in the qword at a constant address.
+  [[nodiscard]] static std::optional<std::uint64_t> storedConstant(const Snapshot& state,
+                                                                   std::uint64_t address) {
+    for (const MemoryFact& fact : state.memory_facts) {
+      if (fact.base == nullptr && fact.offset == address && fact.size == 8) {
+        const auto* constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(fact.value);
+        return constant != nullptr ? std::optional{constant->getZExtValue()} : std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
   using StackBindings = std::vector<std::pair<std::uint64_t, std::uint8_t>>;
   struct HeaderBindings {
     std::array<std::optional<std::uint64_t>, registerNames.size()> registers{};
@@ -5046,6 +5061,12 @@ public:
       const auto place = placeOf(fact);
       return !place || changes.memory.contains(*place);
     });
+    // Without a fact, an absolute range would still seem to hold the image's bytes.
+    for (const LoopChanges::Place& place : changes.memory) {
+      if (place.alignment == 0) {
+        header.memory_facts.push_back({nullptr, place.offset, place.size, nullptr});
+      }
+    }
     if (changes.image_memory) {
       header.static_image_after_join = canRetainStaticImage();
       header.image_memory_unknown = true;
@@ -5092,7 +5113,32 @@ public:
         known.insert_or_assign(*place, fact.value);
       }
     }
+    // Image bytes the header still trusts must not have been written since.
+    const auto written = [&](const MemoryFact& fact) {
+      const std::uint64_t end = fact.offset + fact.size;
+      for (std::uint64_t byte = fact.offset; byte != end;) {
+        const auto known_write = std::find_if(
+            header.memory_facts.begin(), header.memory_facts.end(), [&](const MemoryFact& item) {
+              return item.base == nullptr && byte - item.offset < item.size;
+            });
+        if (known_write == header.memory_facts.end()) {
+          return false;
+        }
+        byte += std::min<std::uint64_t>(end - byte,
+                                        known_write->offset + known_write->size - byte);
+      }
+      return true;
+    };
+    for (const MemoryFact& fact : current_.memory_facts) {
+      if (fact.base == nullptr && !written(fact)) {
+        changes.memory.insert(*placeOf(fact));
+        closed = false;
+      }
+    }
     for (const MemoryFact& fact : header.memory_facts) {
+      if (fact.value == nullptr) {
+        continue;
+      }
       const auto place = placeOf(fact);
       const auto found = known.find(*place);
       if (found == known.end() || !same(fact.value, found->second)) {
@@ -6224,6 +6270,9 @@ private:
     kept.push_back({base, offset, size, value});
     if (base == nullptr) {
       absolute_writes_.emplace_back(offset, size);
+      if (track_memory_use_) {
+        use_.memory_written.emplace_back(offset, size);
+      }
     }
     current_.memory_facts = std::move(kept);
     hints_.store(location, size, value);
@@ -6393,10 +6442,27 @@ private:
     }
   }
 
+  void recordMemoryUse(llvm::Value* address, unsigned size) {
+    if (!track_memory_use_ || size != 8) {
+      return;
+    }
+    const auto [base, offset] = canonicalAddress(address);
+    if (base != nullptr || std::any_of(use_.memory_written.begin(), use_.memory_written.end(),
+                                       [&, first = offset](const auto& range) {
+                                         return overlaps(range.first, range.second, first, size);
+                                       })) {
+      return;
+    }
+    if (const auto value = storedConstant(current_, offset); value && insideImage(*value, 1)) {
+      use_.memory_inputs.try_emplace(offset, *value);
+    }
+  }
+
   llvm::Value* load(llvm::Value* address, RegisterWidth width, bool speculate = true) {
     const unsigned size = static_cast<unsigned>(width) / 8;
     address = resolvedAddress(address);
     checkAccessRange(address, size);
+    recordMemoryUse(address, size);
     if (speculate && options_.mode == LiftMode::Static) {
       if (llvm::Value* expected = memoryExpectation(address, width, true)) {
         hints_.load(expected, address, size, speculative_image_);
@@ -7131,6 +7197,7 @@ private:
   bool track_memory_facts_ = false;
   bool merging_arms_ = false;
   RegisterUse use_;
+  bool track_memory_use_ = false;
   bool always_faults_ = false;
   std::vector<std::pair<std::uint64_t, unsigned>> absolute_writes_;
   unsigned guest_kind_;
@@ -10374,12 +10441,15 @@ std::optional<Va> rejoinAddress(const PeImage& image, const Decoder& decoder,
 }
 
 // A point in the program of a VM: a handler with the image addresses it takes
-// in registers, among them its place in the bytecode. The handler's address
-// alone does not identify it, because every VM instruction reuses handlers.
+// in registers or in the VM's memory, among them its place in the bytecode. The
+// handler's address alone does not identify it, because every VM instruction
+// reuses handlers.
 struct HandlerEntry {
   Va address{};
   std::vector<std::pair<std::uint8_t, std::uint64_t>> registers;
   std::vector<Va> returns;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> memory = {};
+  [[nodiscard]] bool hasPlace() const { return !registers.empty() || !memory.empty(); }
   auto operator<=>(const HandlerEntry&) const = default;
 };
 
@@ -10512,11 +10582,17 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     std::vector<StateLifter::Arrival> arrivals;
     // Constants an arrival needs as well; empty when the address is enough.
     std::vector<std::pair<std::uint8_t, std::uint64_t>> registers;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> memory = {};
+    // Where each arrival is in the VM's program, while that is tracked.
+    std::vector<std::pair<std::shared_ptr<const Handler>, StateLifter::RegisterUse>> places = {};
   };
   std::vector<MergeFrame> merge_frames;
   const bool find_joins =
       vm_branches != nullptr && vm_branches->use == VmBranches::Use::Find;
   const bool track_handlers = vm_branches != nullptr;
+  if (track_handlers) {
+    lifter.trackMemoryUse();
+  }
   const bool close_loops =
       vm_branches != nullptr && vm_branches->use == VmBranches::Use::Loop;
   // Finished handlers as a tree of paths, to notice a path that repeats itself.
@@ -10548,7 +10624,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       while (matches < enough_matches && right != no_history && left != earlier &&
              steps[left].entry == steps[right].entry) {
         const HandlerEntry* const entry = entry_uses[steps[right].entry].first;
-        first = entry->registers.empty() ? first : entry;
+        first = entry->hasPlace() ? entry : first;
         left = steps[left].parent;
         right = steps[right].parent;
         ++matches;
@@ -10569,12 +10645,15 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
   // While finding joins: each branch, and the handlers its first side entered.
   std::vector<std::pair<VmBranches::Branch, std::set<HandlerEntry>>> found_branches;
   unsigned vm_splits = 0;
-  const auto holds = [](const StateLifter::Snapshot& state, const auto& registers) {
-    return std::all_of(registers.begin(), registers.end(), [&](const auto& item) {
-      const auto* constant =
-          llvm::dyn_cast_or_null<llvm::ConstantInt>(state.registers[item.first]);
-      return constant != nullptr && constant->getZExtValue() == item.second;
-    });
+  const auto holds = [](const StateLifter::Snapshot& state, const auto& place) {
+    return std::all_of(place.registers.begin(), place.registers.end(), [&](const auto& item) {
+             const auto* constant =
+                 llvm::dyn_cast_or_null<llvm::ConstantInt>(state.registers[item.first]);
+             return constant != nullptr && constant->getZExtValue() == item.second;
+           }) &&
+           std::all_of(place.memory.begin(), place.memory.end(), [&](const auto& item) {
+             return StateLifter::storedConstant(state, item.first) == item.second;
+           });
   };
   const auto handlerEntry = [&](const Handler& handler) {
     HandlerEntry result{handler.address, {}, handler.returns};
@@ -10590,6 +10669,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         result.registers.emplace_back(static_cast<std::uint8_t>(index), value);
       }
     }
+    const auto& cells = lifter.registerUse().memory_inputs;
+    result.memory.assign(cells.begin(), cells.end());
     return result;
   };
   std::unordered_map<std::uint64_t, std::optional<Va>> rejoin_addresses;
@@ -10603,8 +10684,11 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     if (frame != no_history) {
       MergeFrame& target = merge_frames[frame];
       if (target.join == destination && target.returns == returns &&
-          holds(arrival.state, target.registers)) {
+          holds(arrival.state, target)) {
         target.arrivals.push_back(std::move(arrival));
+        if (track_handlers) {
+          target.places.emplace_back(std::move(handler), std::move(register_use));
+        }
         return;
       }
       ++target.open;
@@ -10615,7 +10699,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     next.merge_frame = frame;
     next.merge_taken = arrival.taken;
     next.handler = std::move(handler);
-    next.register_use = register_use;
+    next.register_use = std::move(register_use);
     pending.push_back(std::move(next));
   };
   const auto settle = [&](std::size_t frame) {
@@ -10638,12 +10722,32 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         }
         merged.taken = done.parent_taken;
         std::shared_ptr<const Handler> handler;
+        StateLifter::RegisterUse register_use;
         if (track_handlers) {
-          handler = std::make_shared<Handler>(Handler{
-              done.join, StateLifter::concreteRegisters(merged.state), done.returns, {}});
+          std::tie(handler, register_use) = std::move(done.places.front());
+          bool same = true;
+          std::vector<std::size_t> loops = handler->loops;
+          for (std::size_t index = 1; index < done.places.size(); ++index) {
+            const auto& [other, use] = done.places[index];
+            same &= other == handler;
+            loops.erase(std::mismatch(loops.begin(), loops.end(), other->loops.begin(),
+                                      other->loops.end()).first, loops.end());
+            register_use.inputs |= use.inputs;
+            register_use.written &= use.written;
+            register_use.memory_inputs.insert(use.memory_inputs.begin(),
+                                              use.memory_inputs.end());
+          }
+          if (!same) {
+            // The paths meet where a new handler starts.
+            Handler next{done.join, StateLifter::concreteRegisters(merged.state),
+                         done.returns, {}, handler->step};
+            next.loops = std::move(loops);
+            handler = std::make_shared<Handler>(std::move(next));
+            register_use = {};
+          }
         }
         deliver(done.join, std::move(merged), std::move(done.returns), done.parent,
-                std::move(handler), {});
+                std::move(handler), std::move(register_use));
       }
       if (done.parent != no_history) {
         --merge_frames[done.parent].open;
@@ -11926,7 +12030,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       }
       if (find_joins) {
         for (auto& side : following.sides) {
-          if (!std::exchange(side.started, true) || finished.registers.empty()) {
+          if (!std::exchange(side.started, true) || !finished.hasPlace()) {
             continue;
           }
           auto& [branch, handlers] = found_branches[side.branch];
@@ -11955,7 +12059,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
                                std::shared_ptr<const Handler>& handler) {
       for (auto& [entry, changes] : vm_branches->loops) {
         if (entry.address != destination || entry.returns != returns ||
-            !holds(state, entry.registers)) {
+            !holds(state, entry)) {
           continue;
         }
         for (const std::size_t index : handler->loops) {
@@ -12033,7 +12137,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
                            no_history, 0, edge.region, std::move(hints), edge.hint_context,
                            false, 0, 0, 0, 0, edge.header_key});
       } else if (merge_arms) {
-        StateLifter::Snapshot state = lifter.snapshot();
+        StateLifter::Snapshot state = loop_state ? std::move(*loop_state) : lifter.snapshot();
         if (constraints.size() > visit_constraints) {
           StateLifter::resolveSelects(state, constraints.back().first, constraints.back().second);
         }
@@ -12083,7 +12187,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
             ++merge_frames[active_frame].open;
           }
           merge_frames.push_back({join->second.address, join->second.returns, condition,
-                                  active_frame, active_taken, 0, {}, join->second.registers});
+                                  active_frame, active_taken, 0, {}, join->second.registers,
+                                  join->second.memory});
           active_frame = merge_frames.size() - 1;
         }
       }
@@ -12664,6 +12769,20 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
       auto looping = attempt(LoopJoins::Disabled, &vm_branches);
       if (!vm_branches.retry && looping && !looping.value().unresolved_exit) {
         return looping;
+      }
+    }
+    // Branches inside the handlers can multiply the paths before a loop closes.
+    if (may_merge && !vm_branches.loops.empty()) {
+      for (unsigned count = 0; count < max_loop_attempts; ++count) {
+        vm_branches.retry = false;
+        auto looping = attempt(LoopJoins::MergedArms, &vm_branches);
+        if (vm_branches.retry) {
+          continue;
+        }
+        if (looping && !looping.value().unresolved_exit) {
+          return looping;
+        }
+        break;
       }
     }
     if (found) {
