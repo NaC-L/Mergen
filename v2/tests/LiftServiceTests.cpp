@@ -622,6 +622,21 @@ bool testHiddenJumpTargets() {
   return ok;
 }
 
+// A loop whose end depends on the input is kept, however high the limit is.
+bool testInputDependentLoop() {
+  // xor eax,eax; again: lea edx,[rcx-1]; inc eax; and ecx,edx; jnz again; ret
+  const std::vector<std::uint8_t> code = {0x31, 0xc0, 0x8d, 0x51, 0xff, 0xff, 0xc0,
+                                          0x21, 0xd1, 0x75, 0xf7, 0xc3};
+  LiftRequest request{makePe(code), Va{kEntryVa}};
+  request.options.mode = mergen::v2::LiftMode::Static;
+  request.options.memory = mergen::v2::MemoryModel::Flat;
+  request.limits = {1'000'000, 10'000'000};
+  const auto lifted = LiftService{}.lift(std::move(request));
+  return expect(static_cast<bool>(lifted) &&
+                    lifted.value().optimized_ir.find("phi i32") != std::string::npos,
+                "an input-dependent loop does not use up the limit");
+}
+
 // Static mode unrolls a bounded loop; prefer_loops returns the smaller loop.
 bool testPreferLoops() {
   const std::vector<std::uint8_t> code = {
@@ -662,6 +677,7 @@ int main() {
   ok &= testValidLift();
   ok &= testStackOutsideImage();
   ok &= testHiddenJumpTargets();
+  ok &= testInputDependentLoop();
   ok &= testRejectedImagesAndVirtualOnlyEntry();
   ok &= testUnsupportedOpcodeDiagnostic();
   ok &= testConfiguredLimitsFailClosed();

@@ -4436,6 +4436,26 @@ public:
 };
 
 // Emits one lifted function over GuestCpuStateV1 and GuestMemoryV1.
+// ADR 0013: what is not the same on every pass of a VM loop. The loop's header
+// forgets it and the lifted code reads it from the state or memory again. Named
+// without SSA values because every attempt lifts into a new module.
+struct LoopChanges {
+  // The base is zero for an absolute address, otherwise an alignment and the
+  // offset from the entry RSP that is aligned; one stands for no alignment.
+  struct Place {
+    std::uint64_t alignment;
+    std::uint64_t source;
+    std::uint64_t offset;
+    unsigned size;
+    auto operator<=>(const Place&) const = default;
+  };
+  std::set<std::size_t> fields; // In the order of StateLifter::eachField.
+  std::set<std::size_t> call_slots;
+  std::set<Place> memory;
+  bool image_memory = false;
+  bool private_image = false;
+};
+
 // Registers and RFLAGS are loaded on first use, kept in SSA values, and stored
 // back at each exit. Every fallible instruction branches to an exit block that
 // stores the state as it was before that instruction.
@@ -4980,6 +5000,115 @@ public:
           llvm::ConstantInt::get(builder_.getContext(), item)));
     }
     return llvm::MDNode::get(builder_.getContext(), operands);
+  }
+
+  template <typename State, typename Visitor>
+  static void eachField(State& state, const Visitor& visit) {
+    for (std::size_t index = 0; index < state.registers.size(); ++index) {
+      visit(state.registers[index], state.dirty[index]);
+    }
+    for (std::size_t index = 0; index < state.xmm.size(); ++index) {
+      visit(state.xmm[index], state.xmm_dirty[index]);
+    }
+    visit(state.rflags, state.rflags_dirty);
+    visit(state.mxcsr, state.mxcsr_dirty);
+  }
+  std::optional<LoopChanges::Place> placeOf(const MemoryFact& fact) {
+    if (fact.base == nullptr) {
+      return LoopChanges::Place{0, 0, fact.offset, fact.size};
+    }
+    if (fact.base == entry_rsp_) {
+      return LoopChanges::Place{1, 0, fact.offset, fact.size};
+    }
+    const auto aligned = alignedSource(fact.base);
+    const auto source = aligned ? affineAddress(aligned->first) : std::nullopt;
+    if (!source || source->root != entry_rsp_ || source->negative) {
+      return std::nullopt;
+    }
+    return LoopChanges::Place{aligned->second, source->offset, fact.offset, fact.size};
+  }
+  // The current state as the header of a loop that makes these changes.
+  Snapshot loopHeader(const LoopChanges& changes) {
+    Snapshot header = current_;
+    std::size_t field = 0;
+    eachField(header, [&](llvm::Value*& value, bool& dirty) {
+      if (changes.fields.contains(field++)) {
+        value = nullptr;
+      }
+      dirty = false; // The branch to the header has stored it.
+    });
+    for (const std::size_t slot : changes.call_slots) {
+      if (slot < header.call_slots.size()) {
+        header.call_slots[slot] = nullptr;
+      }
+    }
+    std::erase_if(header.memory_facts, [&](const MemoryFact& fact) {
+      const auto place = placeOf(fact);
+      return !place || changes.memory.contains(*place);
+    });
+    if (changes.image_memory) {
+      header.static_image_after_join = canRetainStaticImage();
+      header.image_memory_unknown = true;
+    }
+    header.private_image_unknown |= changes.private_image;
+    return header;
+  }
+  // Whether everything `header` holds is true again in the current state.
+  // Otherwise adds what is not to `changes`.
+  bool closesLoop(const Snapshot& header, LoopChanges& changes) {
+    const auto same = [&](llvm::Value* left, llvm::Value* right) {
+      if (left == right) {
+        return true;
+      }
+      if (left == nullptr || right == nullptr || left->getType() != right->getType() ||
+          !left->getType()->isIntegerTy(64)) {
+        return false;
+      }
+      const auto address = canonicalAddress(left);
+      return address == canonicalAddress(right) && entryStackBase(address.first);
+    };
+    bool closed = true;
+    std::vector<llvm::Value*> now;
+    eachField(current_, [&](llvm::Value* value, bool) { now.push_back(value); });
+    std::size_t field = 0;
+    eachField(header, [&](llvm::Value* value, bool) {
+      if (value != nullptr && !same(value, now[field])) {
+        changes.fields.insert(field);
+        closed = false;
+      }
+      ++field;
+    });
+    for (std::size_t slot = 0; slot < header.call_slots.size(); ++slot) {
+      if (header.call_slots[slot] != nullptr &&
+          (slot >= current_.call_slots.size() ||
+           !same(header.call_slots[slot], current_.call_slots[slot]))) {
+        changes.call_slots.insert(slot);
+        closed = false;
+      }
+    }
+    std::map<LoopChanges::Place, llvm::Value*> known;
+    for (const MemoryFact& fact : current_.memory_facts) {
+      if (const auto place = placeOf(fact)) {
+        known.insert_or_assign(*place, fact.value);
+      }
+    }
+    for (const MemoryFact& fact : header.memory_facts) {
+      const auto place = placeOf(fact);
+      const auto found = known.find(*place);
+      if (found == known.end() || !same(fact.value, found->second)) {
+        changes.memory.insert(*place);
+        closed = false;
+      }
+    }
+    if (current_.image_memory_unknown && !header.image_memory_unknown) {
+      changes.image_memory = true;
+      closed = false;
+    }
+    if (current_.private_image_unknown && !header.private_image_unknown) {
+      changes.private_image = true;
+      closed = false;
+    }
+    return closed;
   }
 
   struct Arrival {
@@ -10261,11 +10390,16 @@ struct VmBranches {
     Limit, // Give up after a few branches, before their paths multiply.
     Find,  // Follow one side to the end and the other until it meets the first.
     Join,  // Merge both sides where `joins` says.
+    Loop,  // Close loops at the headers in `loops`.
   };
   using Branch = std::pair<Va, HandlerEntry>;
   Use use = Use::Limit;
   std::map<Branch, HandlerEntry> joins;
   bool too_many = false;
+  // Loops found so far. An attempt that finds one, or a change that a header
+  // did not expect, stops and sets `retry`.
+  std::map<HandlerEntry, LoopChanges> loops;
+  bool retry = false;
 };
 
 Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
@@ -10338,6 +10472,8 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     StateLifter::ConcreteRegisters registers;
     std::vector<Va> returns;
     std::vector<Side> sides;
+    std::size_t step = no_history;      // The handler finished before this one.
+    std::vector<std::size_t> loops = {}; // Open loops this path is in.
   };
   struct Visit {
     Va address;
@@ -10380,8 +10516,56 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
   std::vector<MergeFrame> merge_frames;
   const bool find_joins =
       vm_branches != nullptr && vm_branches->use == VmBranches::Use::Find;
-  const bool track_handlers =
-      find_joins || (vm_branches != nullptr && vm_branches->use == VmBranches::Use::Join);
+  const bool track_handlers = vm_branches != nullptr;
+  const bool close_loops =
+      vm_branches != nullptr && vm_branches->use == VmBranches::Use::Loop;
+  // Finished handlers as a tree of paths, to notice a path that repeats itself.
+  struct Step {
+    std::size_t entry;
+    std::size_t parent;
+    std::size_t undecided;
+  };
+  std::vector<Step> steps;
+  std::map<HandlerEntry, std::size_t> step_entries;
+  std::vector<std::pair<const HandlerEntry*, std::size_t>> entry_uses;
+  // The entry where a path repeats several handlers after an undecided branch.
+  // Without one, the loop runs a known number of times and is unrolled.
+  const auto repeatedEntry = [&](std::size_t step) -> const HandlerEntry* {
+    constexpr unsigned enough_matches = 4;
+    if (entry_uses[steps[step].entry].second < 2) {
+      return nullptr;
+    }
+    for (std::size_t earlier = steps[step].parent; earlier != no_history;
+         earlier = steps[earlier].parent) {
+      if (steps[earlier].entry != steps[step].entry ||
+          steps[earlier].undecided >= steps[step].undecided) {
+        continue;
+      }
+      const HandlerEntry* first = nullptr;
+      std::size_t left = step;
+      std::size_t right = earlier;
+      unsigned matches = 0;
+      while (matches < enough_matches && right != no_history && left != earlier &&
+             steps[left].entry == steps[right].entry) {
+        const HandlerEntry* const entry = entry_uses[steps[right].entry].first;
+        first = entry->registers.empty() ? first : entry;
+        left = steps[left].parent;
+        right = steps[right].parent;
+        ++matches;
+      }
+      if (matches == enough_matches && first != nullptr) {
+        return first;
+      }
+    }
+    return nullptr;
+  };
+  struct OpenLoop {
+    const HandlerEntry* entry;
+    LoopChanges* changes;
+    llvm::BasicBlock* block;
+    StateLifter::Snapshot state;
+  };
+  std::vector<OpenLoop> open_loops;
   // While finding joins: each branch, and the handlers its first side entered.
   std::vector<std::pair<VmBranches::Branch, std::set<HandlerEntry>>> found_branches;
   unsigned vm_splits = 0;
@@ -11189,6 +11373,20 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     }
     const Va address = visit.address;
     if (!context_reuse) {
+    if (vm_branches != nullptr && vm_branches->retry) {
+      return Result<EmittedIr>::failure(makeError(
+          DiagnosticStage::LiftService, DiagnosticCode::LiftInstructionLimitExceeded,
+          visit.address, "a loop of a VM needs another attempt"));
+    }
+    // A path that has passed this many undecided branches is in a loop whose end
+    // depends on the input. Unrolling it further cannot finish, and every waiting
+    // path keeps its own list of them.
+    constexpr std::size_t max_undecided = 1024;
+    if (joins == LoopJoins::Disabled && visit.constraints.size() > max_undecided) {
+      return Result<EmittedIr>::failure(makeError(
+          DiagnosticStage::LiftService, DiagnosticCode::LiftInstructionLimitExceeded,
+          visit.address, "a separate path passed too many undecided branches"));
+    }
     if (visits >= limits.max_instructions) {
       return Result<EmittedIr>::failure(makeError(
           DiagnosticStage::LiftService, DiagnosticCode::LiftInstructionLimitExceeded, address,
@@ -11709,10 +11907,23 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
     const std::size_t visit_constraints = visit.constraints.size();
     // Ends the current handler at a computed jump. Returns false when this path
     // has met the other side of a branch and needs no further lifting.
-    const auto enterHandler = [&](Va destination, const std::vector<Va>& returns) {
+    const auto enterHandler = [&](Va destination, const std::vector<Va>& returns,
+                                  std::size_t undecided) {
       constexpr unsigned enough_matches = 4;
       Handler following{destination, lifter.concreteRegisters(), returns, visit.handler->sides};
+      following.loops = visit.handler->loops;
       const HandlerEntry finished = handlerEntry(*visit.handler);
+      const auto [known, inserted] = step_entries.try_emplace(finished, entry_uses.size());
+      if (inserted) {
+        entry_uses.emplace_back(&known->first, 0);
+      }
+      ++entry_uses[known->second].second;
+      following.step = steps.size();
+      steps.push_back({known->second, visit.handler->step, undecided});
+      if (const HandlerEntry* const header = repeatedEntry(following.step);
+          header != nullptr && vm_branches->loops.try_emplace(*header).second) {
+        vm_branches->retry = true;
+      }
       if (find_joins) {
         for (auto& side : following.sides) {
           if (!std::exchange(side.started, true) || finished.registers.empty()) {
@@ -11737,6 +11948,39 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
       visit.handler = std::make_shared<Handler>(std::move(following));
       return true;
     };
+    // Starts or closes a loop where this path enters its header. Returns false
+    // when the path ends there.
+    const auto enterLoop = [&](Va destination, const std::vector<Va>& returns,
+                               llvm::BasicBlock* block, StateLifter::Snapshot& state,
+                               std::shared_ptr<const Handler>& handler) {
+      for (auto& [entry, changes] : vm_branches->loops) {
+        if (entry.address != destination || entry.returns != returns ||
+            !holds(state, entry.registers)) {
+          continue;
+        }
+        for (const std::size_t index : handler->loops) {
+          const OpenLoop& loop = open_loops[index];
+          if (loop.entry != &entry) {
+            continue;
+          }
+          if (lifter.closesLoop(loop.state, *loop.changes)) {
+            lifter.resume(block, state, lifter.hintSnapshot());
+            lifter.branch(loop.block, address);
+          } else {
+            vm_branches->retry = true;
+          }
+          return false;
+        }
+        state = lifter.loopHeader(changes);
+        auto inside = std::make_shared<Handler>(*handler);
+        inside->registers = StateLifter::concreteRegisters(state);
+        inside->loops.push_back(open_loops.size());
+        handler = std::move(inside);
+        open_loops.push_back({&entry, &changes, block, state});
+        return true;
+      }
+      return true;
+    };
     bool splitting = false; // The next visit repeats this instruction.
     const auto enqueue = [&](Va destination, const Successor& edge,
                              std::vector<Va> returns,
@@ -11754,15 +11998,22 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         return;
       }
       auto handler = visit.handler;
+      std::optional<StateLifter::Snapshot> loop_state;
       StateLifter::RegisterUse register_use = lifter.registerUse();
       if (track_handlers && !splitting && (indirect || instruction.flow == FlowKind::Return)) {
         // Every target of this jump ends the same handler.
-        const bool open = enterHandler(destination, returns);
+        const bool open = enterHandler(destination, returns, constraints.size());
         std::swap(handler, visit.handler);
         if (!open) {
           return;
         }
         register_use = {};
+        if (close_loops) {
+          loop_state = lifter.snapshot();
+          if (!enterLoop(destination, returns, edge.block, *loop_state, handler)) {
+            return;
+          }
+        }
       }
       if (edge.runtime_header) {
         StateLifter::Snapshot state;
@@ -11790,9 +12041,11 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
                 {edge.block, std::move(state), std::move(constraints), active_taken},
                 std::move(returns), active_frame, std::move(handler), register_use);
       } else {
-        pending.push_back({destination, edge.block, lifter.snapshot(), std::move(returns),
-                           std::move(constraints), current_history, runtime_edges, visit.region,
-                           lifter.hintSnapshot(), edge.hint_context});
+        pending.push_back({destination, edge.block,
+                           loop_state ? std::move(*loop_state) : lifter.snapshot(),
+                           std::move(returns), std::move(constraints), current_history,
+                           runtime_edges, visit.region, lifter.hintSnapshot(),
+                           edge.hint_context});
         pending.back().handler = std::move(handler);
         pending.back().register_use = register_use;
         if (stop_when_certain) {
@@ -12133,8 +12386,11 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         alternative = Va{no->getZExtValue()};
         selector = select->getCondition();
       } else if (const auto values = lifter.addressValues(target_expression)) {
-        // Unknown address bits can add table entries that no path reads.
-        if (values->size() > 2 && split(target_expression)) {
+        // Following the values alone would not tell what else the same bit
+        // decides, and unknown address bits can add entries that no path reads.
+        // Loop headers forget such facts, so two real targets stay together there.
+        const std::size_t enough_values = runtime_joins ? 2 : 1;
+        if (values->size() > enough_values && split(target_expression)) {
           continue;
         }
         for (const llvm::APInt& value : *values) {
@@ -12306,7 +12562,12 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         DiagnosticCode::IrMissingReturn, entry,
         "reachable symbolic paths contain no top-level RET, interrupt, or privilege exit"));
   }
-  if (runtime_joins || profiled) {
+  if (vm_branches != nullptr && vm_branches->retry) {
+    return Result<EmittedIr>::failure(makeError(
+        DiagnosticStage::LiftService, DiagnosticCode::LiftInstructionLimitExceeded, entry,
+        "a loop of a VM needs another attempt"));
+  }
+  if (runtime_joins || profiled || !open_loops.empty()) {
     // A join forgets stores, so code after it was decoded from file bytes.
     for (const auto& [written, size] : lifter.absoluteWrites()) {
       const auto following = decoded_ranges.lower_bound(written + size);
@@ -12383,14 +12644,29 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
     VmBranches vm_branches;
     const bool limit_branches = may_merge && allow_runtime_joins;
     auto separate = attempt(LoopJoins::Disabled, limit_branches ? &vm_branches : nullptr);
-    if (vm_branches.too_many) {
+    const bool found = vm_branches.too_many || vm_branches.retry;
+    if (vm_branches.too_many && !vm_branches.retry) {
       vm_branches.use = VmBranches::Use::Find;
       static_cast<void>(attempt(LoopJoins::Disabled, &vm_branches));
+    }
+    if (vm_branches.too_many && !vm_branches.retry) {
       vm_branches.use = VmBranches::Use::Join;
       auto joined = attempt(LoopJoins::MergedArms, &vm_branches);
       if (joined && !joined.value().unresolved_exit) {
         return joined;
       }
+    }
+    // Every retry adds a loop or a change to one, so this converges.
+    constexpr unsigned max_loop_attempts = 64;
+    vm_branches.use = VmBranches::Use::Loop;
+    for (unsigned count = 0; vm_branches.retry && count < max_loop_attempts; ++count) {
+      vm_branches.retry = false;
+      auto looping = attempt(LoopJoins::Disabled, &vm_branches);
+      if (!vm_branches.retry && looping && !looping.value().unresolved_exit) {
+        return looping;
+      }
+    }
+    if (found) {
       separate = attempt(LoopJoins::Disabled);
     }
     if (!allow_runtime_joins) {
@@ -12723,6 +12999,134 @@ bool rebaseHostAddresses(llvm::Function& function) {
   return changed;
 }
 
+// Deletes stores to an alloca whose bytes are all overwritten before anything
+// reads them. LLVM's DSE does the same but gives up after a fixed amount of
+// work, which a VM reaches: it rewrites a few slots thousands of times, with
+// values of different sizes that also keep SROA from splitting them.
+// Allocas with an unknown offset or another use of their address are left alone.
+bool removeDeadSlotStores(llvm::Function& function) {
+  constexpr std::uint64_t max_size = 4096;
+  const llvm::DataLayout& layout = function.getParent()->getDataLayout();
+  struct Access {
+    llvm::Instruction* instruction;
+    unsigned begin;
+    unsigned end;
+    bool writes;
+  };
+  bool changed = false;
+  std::vector<llvm::AllocaInst*> allocas;
+  for (llvm::Instruction& instruction : function.getEntryBlock()) {
+    if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction)) {
+      allocas.push_back(alloca);
+    }
+  }
+  for (llvm::AllocaInst* const alloca : allocas) {
+    const auto size = alloca->getAllocationSize(layout);
+    if (!size || size->isScalable() || size->getFixedValue() > max_size) {
+      continue;
+    }
+    const auto bytes = static_cast<unsigned>(size->getFixedValue());
+    llvm::DenseMap<const llvm::Instruction*, Access> accesses;
+    llvm::DenseSet<llvm::BasicBlock*> blocks;
+    bool known = true;
+    std::vector<std::pair<llvm::Value*, std::int64_t>> pointers{{alloca, 0}};
+    const auto add = [&](llvm::Instruction* user, std::int64_t offset, std::uint64_t length,
+                         bool writes) {
+      if (offset < 0 || length > bytes || static_cast<std::uint64_t>(offset) > bytes - length) {
+        known = false;
+        return;
+      }
+      const auto begin = static_cast<unsigned>(offset);
+      known &= accesses.try_emplace(user, Access{user, begin,
+                                                 begin + static_cast<unsigned>(length), writes})
+                   .second;
+      blocks.insert(user->getParent());
+    };
+    for (std::size_t index = 0; known && index < pointers.size(); ++index) {
+      const auto [pointer, offset] = pointers[index];
+      for (llvm::Use& use : pointer->uses()) {
+        auto* const user = llvm::cast<llvm::Instruction>(use.getUser());
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user)) {
+          llvm::APInt step(64, 0);
+          if (!gep->accumulateConstantOffset(layout, step)) {
+            known = false;
+            break;
+          }
+          pointers.emplace_back(gep, offset + step.getSExtValue());
+        } else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user); load && load->isSimple()) {
+          add(load, offset, layout.getTypeStoreSize(load->getType()).getFixedValue(), false);
+        } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                   store && store->isSimple() &&
+                   use.getOperandNo() == llvm::StoreInst::getPointerOperandIndex()) {
+          add(store, offset,
+              layout.getTypeStoreSize(store->getValueOperand()->getType()).getFixedValue(), true);
+        } else if (auto* copy = llvm::dyn_cast<llvm::MemCpyInst>(user);
+                   copy && !copy->isVolatile() && use.getOperandNo() == 0 &&
+                   llvm::isa<llvm::ConstantInt>(copy->getLength())) {
+          add(copy, offset, llvm::cast<llvm::ConstantInt>(copy->getLength())->getZExtValue(),
+              true);
+        } else {
+          known = false;
+        }
+      }
+    }
+    if (!known) {
+      continue;
+    }
+    // Which bytes are read later, walking a block backwards.
+    const auto walk = [&](llvm::BasicBlock& block, llvm::BitVector& live, bool erase) {
+      if (!blocks.contains(&block)) {
+        return;
+      }
+      for (llvm::Instruction& instruction :
+           llvm::make_early_inc_range(llvm::reverse(block))) {
+        const auto found = accesses.find(&instruction);
+        if (found == accesses.end()) {
+          continue;
+        }
+        const Access& access = found->second;
+        if (!access.writes) {
+          live.set(access.begin, access.end);
+          continue;
+        }
+        if (erase && live.find_first_in(access.begin, access.end) < 0) {
+          instruction.eraseFromParent();
+          changed = true;
+        } else {
+          live.reset(access.begin, access.end);
+        }
+      }
+    };
+    llvm::DenseMap<llvm::BasicBlock*, llvm::BitVector> entries;
+    const auto exitOf = [&](llvm::BasicBlock& block) {
+      llvm::BitVector live(bytes);
+      for (llvm::BasicBlock* successor : llvm::successors(&block)) {
+        if (const auto found = entries.find(successor); found != entries.end()) {
+          live |= found->second;
+        }
+      }
+      return live;
+    };
+    for (bool moved = true; moved;) {
+      moved = false;
+      for (llvm::BasicBlock* block : llvm::post_order(&function)) {
+        llvm::BitVector live = exitOf(*block);
+        walk(*block, live, false);
+        auto [entry, inserted] = entries.try_emplace(block, live);
+        if (inserted || entry->second != live) {
+          entry->second = std::move(live);
+          moved = true;
+        }
+      }
+    }
+    for (llvm::BasicBlock* block : llvm::post_order(&function)) {
+      llvm::BitVector live = exitOf(*block);
+      walk(*block, live, true);
+    }
+  }
+  return changed;
+}
+
 // ADR 0013, LiftOptions::private_stack: moves the stack below the entry RSP
 // and the written parts of the private sections into allocas that start with the
 // memory's contents. Nothing reads that memory afterwards, so its final contents
@@ -12761,9 +13165,19 @@ public:
 private:
   // First addresses, inclusive: absolute, or relative to the entry RSP.
   struct Range {
-    bool stack = false;
+    int stack = 0; // How often the entry RSP is added: -1, 0 or 1.
     std::int64_t low = 0;
     std::int64_t high = 0;
+    // Not zero for a stack address rounded down to this alignment plus a
+    // constant. Such addresses with the same phase, the unrounded offset modulo
+    // the alignment, all move together: `high` tells how far apart they are.
+    std::int64_t alignment = 0;
+    std::int64_t phase = 0;
+    bool exact() const { return low == high; }
+    // Whether only one value is possible for a given entry RSP, and which one.
+    bool fixed() const { return exact() || alignment != 0; }
+    std::int64_t place() const { return stack < 0 ? low : high; }
+    bool operator==(const Range&) const = default;
   };
   struct Access {
     llvm::Use* pointer;
@@ -12777,6 +13191,9 @@ private:
     std::int64_t end;
     bool written;
     std::vector<const Access*> accesses;
+    // When set, `begin` and `end` are in terms of Range::high.
+    std::int64_t alignment = 0;
+    std::int64_t phase = 0;
   };
 
   void findEntryStack() {
@@ -12797,16 +13214,44 @@ private:
   }
 
   static std::optional<Range> add(const Range& left, const Range& right) {
-    Range sum{left.stack || right.stack, 0, 0};
-    if ((left.stack && right.stack) || llvm::AddOverflow(left.low, right.low, sum.low) ||
+    Range sum{left.stack + right.stack, 0, 0};
+    if (sum.stack > 1 || sum.stack < -1) {
+      return std::nullopt;
+    }
+    if (left.stack != 0 && right.stack != 0 && left.fixed() && right.fixed() &&
+        left.alignment == right.alignment && left.phase == right.phase) {
+      // The entry RSP and its rounding cancel.
+      if (llvm::AddOverflow(left.place(), right.place(), sum.low)) {
+        return std::nullopt;
+      }
+      sum.high = sum.low;
+      return sum;
+    }
+    if (llvm::AddOverflow(left.low, right.low, sum.low) ||
         llvm::AddOverflow(left.high, right.high, sum.high)) {
       return std::nullopt;
+    }
+    const Range& stack = left.stack != 0 ? left : right;
+    if (sum.stack != 0 && (left.stack != 0 ? right : left).exact()) {
+      sum.alignment = stack.alignment;
+      sum.phase = stack.phase;
     }
     return sum;
   }
 
+  static std::optional<Range> negate(const std::optional<Range>& range) {
+    constexpr std::int64_t lowest = std::numeric_limits<std::int64_t>::min();
+    if (!range || range->low == lowest || range->high == lowest) {
+      return std::nullopt;
+    }
+    return Range{-range->stack, -range->high, -range->low, range->alignment, range->phase};
+  }
+
   static std::optional<Range> either(const std::optional<Range>& left,
                                      const std::optional<Range>& right) {
+    if (left && left == right) {
+      return left;
+    }
     if (!left || !right || left->stack != right->stack) {
       return std::nullopt;
     }
@@ -12817,10 +13262,10 @@ private:
   std::optional<Range> valueRange(llvm::Value* value, unsigned depth) {
     if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
       const std::int64_t bits = constant->getValue().sextOrTrunc(64).getSExtValue();
-      return Range{false, bits, bits};
+      return Range{0, bits, bits};
     }
     if (value == entry_rsp_) {
-      return Range{true, 0, 0};
+      return Range{1, 0, 0};
     }
     if (const auto found = ranges_.find(value); found != ranges_.end()) {
       return found->second;
@@ -12829,7 +13274,7 @@ private:
     auto result = operatorRange(value, depth);
     if (!result && value->getType()->isIntegerTy(64)) {
       const llvm::KnownBits known = llvm::computeKnownBits(value, layout_);
-      result = Range{false, known.getSignedMinValue().getSExtValue(),
+      result = Range{0, known.getSignedMinValue().getSExtValue(),
                      known.getSignedMaxValue().getSExtValue()};
     }
     ranges_[value] = result;
@@ -12870,6 +13315,25 @@ private:
       return left && right ? add(*left, *right) : std::nullopt;
     }
     const auto* mask = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1));
+    if (binary->getOpcode() == llvm::Instruction::Sub) {
+      const auto left = valueRange(binary->getOperand(0), depth + 1);
+      const auto right = negate(valueRange(binary->getOperand(1), depth + 1));
+      return left && right ? add(*left, *right) : std::nullopt;
+    }
+    if (binary->getOpcode() == llvm::Instruction::Xor && mask != nullptr &&
+        mask->isMinusOne()) {
+      const auto negated = negate(valueRange(binary->getOperand(0), depth + 1));
+      return negated ? add(*negated, Range{0, -1, -1}) : std::nullopt;
+    }
+    if (mask == nullptr && (binary->getOpcode() == llvm::Instruction::And ||
+                            binary->getOpcode() == llvm::Instruction::Or)) {
+      // A VM's NAND and NOR of a value with itself.
+      const auto left = valueRange(binary->getOperand(0), depth + 1);
+      return left && left->stack != 0 && left->fixed() &&
+                     left == valueRange(binary->getOperand(1), depth + 1)
+                 ? left
+                 : std::nullopt;
+    }
     if (binary->getOpcode() == llvm::Instruction::And && mask != nullptr &&
         mask->getValue().countr_one() >= 64) {
       return valueRange(binary->getOperand(0), depth + 1);
@@ -12878,16 +13342,26 @@ private:
         mask->getBitWidth() == 64 && mask->getValue().isNegatedPowerOf2()) {
       // Aligning down lowers an unknown stack address by less than the alignment.
       const auto aligned = valueRange(binary->getOperand(0), depth + 1);
-      if (aligned && aligned->stack) {
-        return add(*aligned, Range{false, mask->getSExtValue() + 1, 0});
+      if (aligned && aligned->stack == 1) {
+        auto range = add(*aligned, Range{0, mask->getSExtValue() + 1, 0});
+        if (range && aligned->exact()) {
+          range->alignment = -mask->getSExtValue();
+          range->phase = aligned->low & (range->alignment - 1);
+        }
+        return range;
       }
     }
     if (binary->getOpcode() == llvm::Instruction::Or && mask != nullptr &&
         mask->getBitWidth() == 64 && mask->getValue().isMask() && !mask->isMinusOne()) {
       // LLVM writes the last byte of an aligned block this way.
       const auto start = valueRange(binary->getOperand(0), depth + 1);
-      if (start && start->stack) {
-        return add(*start, Range{false, 0, mask->getSExtValue()});
+      if (start && start->stack == 1) {
+        auto range = add(*start, Range{0, 0, mask->getSExtValue()});
+        if (range && start->exact()) {
+          range->alignment = mask->getSExtValue() + 1;
+          range->phase = start->low & mask->getSExtValue();
+        }
+        return range;
       }
     }
     return std::nullopt;
@@ -12921,7 +13395,7 @@ private:
         range = either(range, pointerRange(phi->getIncomingValue(index), depth + 1));
       }
     }
-    return range ? add(*range, Range{false, offset.getSExtValue(), offset.getSExtValue()})
+    return range ? add(*range, Range{0, offset.getSExtValue(), offset.getSExtValue()})
                  : std::nullopt;
   }
 
@@ -13063,7 +13537,7 @@ private:
   bool record(llvm::Use& pointer, const std::optional<Range>& range, std::int64_t size,
               bool writes) {
     std::int64_t end = 0;
-    if (!range || llvm::AddOverflow(range->high, size, end)) {
+    if (!range || range->stack < 0 || llvm::AddOverflow(range->high, size, end)) {
       return false;
     }
     const auto within = [&](std::uint64_t first, std::uint64_t last) {
@@ -13071,7 +13545,7 @@ private:
              end <= static_cast<std::int64_t>(last);
     };
     bool is_private = false;
-    if (range->stack) {
+    if (range->stack != 0) {
       if (range->low < 0 && end > 0) {
         return false;
       }
@@ -13098,6 +13572,35 @@ private:
         llvm::getUnderlyingObject(pointer, 0));
   }
 
+  // Addresses rounded together may only seem to overlap. If a region has no
+  // others, its parts are the ones that overlap whatever the rounding does.
+  static void separate(Region& region, std::vector<Region>& result) {
+    const Range& first = region.accesses.front()->range;
+    if (first.alignment == 0 ||
+        !std::all_of(region.accesses.begin(), region.accesses.end(), [&](const Access* access) {
+          return access->range.alignment == first.alignment && access->range.phase == first.phase;
+        })) {
+      result.push_back(std::move(region));
+      return;
+    }
+    std::stable_sort(region.accesses.begin(), region.accesses.end(),
+                     [](const Access* left, const Access* right) {
+                       return left->range.high < right->range.high;
+                     });
+    std::int64_t end = std::numeric_limits<std::int64_t>::min();
+    for (const Access* access : region.accesses) {
+      if (access->range.high >= end) {
+        result.push_back({true, access->range.high, access->range.high, false, {},
+                          first.alignment, first.phase});
+      }
+      Region& part = result.back();
+      end = std::max(part.end, access->end); // The exclusive end is after `high`.
+      part.end = end;
+      part.written |= access->writes;
+      part.accesses.push_back(access);
+    }
+  }
+
   // Overlapping accesses share one region.
   bool group(std::vector<Region>& regions) const {
     std::vector<const Access*> order;
@@ -13111,9 +13614,10 @@ private:
     });
     std::int64_t total = 0;
     for (const Access* access : order) {
-      if (regions.empty() || regions.back().stack != access->range.stack ||
+      if (regions.empty() || regions.back().stack != (access->range.stack != 0) ||
           access->range.low >= regions.back().end) {
-        regions.push_back({access->range.stack, access->range.low, access->range.low, false, {}});
+        const Range& range = access->range;
+        regions.push_back({range.stack != 0, range.low, range.low, false, {}});
       }
       Region& region = regions.back();
       total += std::max<std::int64_t>(access->end - region.end, 0);
@@ -13121,6 +13625,11 @@ private:
       region.written |= access->writes;
       region.accesses.push_back(access);
     }
+    std::vector<Region> separated;
+    for (Region& region : regions) {
+      separate(region, separated);
+    }
+    regions = std::move(separated);
     return total <= kMaxRegion;
   }
 
@@ -13137,9 +13646,15 @@ private:
     if (region.stack) {
       builder.SetInsertPoint(entry_rsp_->getNextNode());
     }
-    llvm::Value* const origin =
-        region.stack ? builder.CreateAdd(entry_rsp_, builder.getInt64(region.begin))
-                     : builder.getInt64(region.begin);
+    llvm::Value* origin = builder.getInt64(region.begin);
+    if (region.alignment != 0) {
+      llvm::Value* const rounded =
+          builder.CreateAnd(builder.CreateAdd(entry_rsp_, builder.getInt64(region.phase)),
+                            builder.getInt64(-region.alignment));
+      origin = builder.CreateAdd(rounded, builder.getInt64(region.begin - region.phase));
+    } else if (region.stack) {
+      origin = builder.CreateAdd(entry_rsp_, origin);
+    }
     builder.CreateMemCpy(copy, llvm::Align(16), builder.CreateIntToPtr(origin, pointer),
                          llvm::Align(1), static_cast<std::uint64_t>(size));
     for (const Access* access : region.accesses) {
@@ -13157,8 +13672,8 @@ private:
               ? conversion->getOperand(0)
               : builder.CreatePtrToInt(base, builder.getInt64Ty());
       llvm::Value* const index =
-          access->range.low == access->range.high
-              ? builder.getInt64(access->range.low - region.begin)
+          access->range.exact() || region.alignment != 0
+              ? builder.getInt64(access->range.high - region.begin)
               : builder.CreateSub(builder.CreateAdd(address, builder.getInt(offset)), origin);
       access->pointer->set(builder.CreateInBoundsGEP(byte, copy, index));
     }
@@ -15037,6 +15552,9 @@ Result<OptimizedIr> optimizeModule(llvm::Module& module, Va entry,
     }
     llvm::Function* const lifted = module.getFunction("lifted");
     recovery.private_memory_removed = PrivateMemoryPromotion{*lifted, private_memory}.run();
+    if (recovery.private_memory_removed) {
+      removeDeadSlotStores(*lifted);
+    }
     return recovery.private_memory_removed;
   };
   // Promote the private CPU copy first so guest addresses become SSA sums,

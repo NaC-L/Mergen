@@ -71,6 +71,20 @@ a conditional branch below. The place is only a hint: a wrong one can lose
 precision but not correctness. If that attempt leaves a jump unresolved or fails,
 the paths are lifted separately, as before.
 
+A path that runs the same four handlers again after an undecided branch is in a
+loop of the VM's program. (Without an undecided branch the loop runs a known
+number of times and is unrolled.) The path is lifted again with a loop header at
+the first of these handlers. The header first assumes that every known register,
+flag, stack slot and memory value is the same on each pass. Where the path
+returns to the header, each assumption is checked against the values it brings
+back. One that does not hold is dropped, so the loop reads that value from the
+state or memory again, and the lift is repeated. The loop is closed only when
+every path back confirms everything the header still assumes. If this does not
+end after 64 attempts or leaves a jump unresolved, the other strategies follow.
+
+Separate paths also stop once one of them has passed 1024 undecided branches: it
+is in a loop that depends on the input, and unrolling it further cannot finish.
+
 `LiftOptions::private_stack` (CLI `--private-stack`, off by default) covers a
 protector that keeps its VM state on the stack only. The caller asserts the last
 two points of the list below for the stack: nothing reads it below the entry RSP

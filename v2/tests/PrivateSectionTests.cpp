@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -445,6 +446,132 @@ bool testJoinedVmBranches() {
   return ok;
 }
 
+// The same kind of VM with a loop that runs once per set bit of ecx. The lifter
+// cannot unroll it, so it has to find the loop in the bytecode.
+bool testVmLoop() {
+  const Image image;
+  const std::uint64_t code_base = image.base() + kSectionRva;
+  Bytes code = {0x31, 0xd2, 0x48, 0xbe, 0, 0, 0, 0, 0, 0, 0, 0}; // xor edx,edx; mov rsi,program
+  const Bytes next = {0x48, 0x8b, 0x06, 0x48, 0x83, 0xc6, 0x08, 0xff, 0xe0};
+  code.insert(code.end(), next.begin(), next.end());
+  const auto handler = [&](const Bytes& body) {
+    const std::uint64_t address = code_base + code.size();
+    code.insert(code.end(), body.begin(), body.end());
+    code.insert(code.end(), next.begin(), next.end());
+    return address;
+  };
+  const std::uint64_t clear = handler({0x44, 0x8d, 0x41, 0xff,   // lea r8d,[rcx-1]
+                                       0x44, 0x21, 0xc1});       // and ecx,r8d
+  const std::uint64_t count = handler({0xff, 0xc2});             // inc edx
+  const std::uint64_t save = handler({0x89, 0x54, 0x24, 0xf0});  // mov [rsp-16],edx
+  const std::uint64_t load = handler({0x8b, 0x54, 0x24, 0xf0});  // mov edx,[rsp-16]
+  Bytes body = {0x83, 0xf9, 0x01, 0x4d, 0x19, 0xd2};             // cmp ecx,1; sbb r10,r10
+  for (unsigned index = 0; index < 20; ++index) {
+    body.insert(body.end(), {0x49, 0xf7, 0xd2}); // not r10
+  }
+  body.insert(body.end(), {0x4c, 0x8b, 0x06,         // mov r8,[rsi]
+                           0x4c, 0x8b, 0x4e, 0x08,   // mov r9,[rsi+8]
+                           0x4d, 0x31, 0xc1,         // xor r9,r8
+                           0x4d, 0x21, 0xd1,         // and r9,r10
+                           0x4d, 0x31, 0xc8,         // xor r8,r9
+                           0x4c, 0x89, 0xc6});       // mov rsi,r8
+  const std::uint64_t branch = handler(body);
+  const std::uint64_t leave = code_base + code.size();
+  code.insert(code.end(), {0x89, 0xd0, 0xc3}); // mov eax,edx; ret
+  code.resize((code.size() + 15) / 16 * 16, 0xcc);
+  const std::uint64_t program = code_base + code.size();
+  const auto quad = [&](std::uint64_t value) {
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>(value >> (8 * byte)));
+    }
+  };
+  for (unsigned byte = 0; byte < 8; ++byte) {
+    code[4 + byte] = static_cast<std::uint8_t>(program >> (8 * byte));
+  }
+  for (const std::uint64_t item : {clear, count, save, load, save, branch}) {
+    quad(item);
+  }
+  quad(program);      // Bits are left.
+  quad(program + 64); // None is.
+  quad(leave);
+  if (!expect(code.size() <= kSectionRawSize, "the looping VM fits in the code section")) {
+    return false;
+  }
+  std::memcpy(image.memory.get() + kSectionRva, code.data(), code.size());
+
+  LiftRequest request = makeRequest(code, image.base());
+  request.options.private_sections.clear();
+  request.options.private_stack = true;
+  const auto lifted = LiftService{}.lift(std::move(request));
+  if (!expect(static_cast<bool>(lifted), "a VM loop lifts")) {
+    return false;
+  }
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  bool ok = true;
+  for (const std::uint32_t ecx : {1u, 2u, 3u, 0x80000000u, 0x12345678u, 0xffffffffu}) {
+    alignas(16) std::array<std::uint8_t, 256> stack{};
+    GuestCpuStateV1 state{};
+    GuestMemoryV1 memory{};
+    state.gpr[1] = ecx;
+    state.gpr[4] = reinterpret_cast<std::uintptr_t>(stack.data() + 128);
+    const auto exit = compiled->function(&state, &memory);
+    ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                     static_cast<unsigned>(std::popcount(ecx)) ==
+                         static_cast<std::uint32_t>(state.gpr[0]),
+                 "a VM loop runs once per set bit");
+  }
+  return ok;
+}
+
+// Stack slots around a rounded RSP, at addresses a VM computes with NOT, OR and
+// SUB, where values of different sizes overlap.
+bool testRoundedStackSlots() {
+  const Image image;
+  const Bytes code = {0x48, 0x8d, 0x44, 0x24, 0xc0,  // lea rax,[rsp-0x40]
+                      0x48, 0x83, 0xe0, 0xf0,        // and rax,-16
+                      0x49, 0x89, 0xc2,              // mov r10,rax
+                      0x4d, 0x09, 0xd2,              // or r10,r10
+                      0x49, 0xf7, 0xd2,              // not r10
+                      0x49, 0xc7, 0xc3, 0xf7, 0xff, 0xff, 0xff, // mov r11,-9
+                      0x4d, 0x29, 0xd3,              // sub r11,r10 (rax-8)
+                      0x89, 0x08,                    // mov [rax],ecx
+                      0x41, 0x89, 0x13,              // mov [r11],edx
+                      0x66, 0x41, 0x89, 0x4b, 0x01,  // mov [r11+1],cx
+                      0x8b, 0x00,                    // mov eax,[rax]
+                      0x41, 0x03, 0x03,              // add eax,[r11]
+                      0xc3};
+  LiftRequest request = makeRequest(code, image.base());
+  request.options.private_sections.clear();
+  request.options.private_stack = true;
+  const auto lifted = LiftService{}.lift(std::move(request));
+  if (!expect(static_cast<bool>(lifted), "rounded stack slots lift")) {
+    return false;
+  }
+  bool ok = expect(lifted.value().recovery.private_memory_removed &&
+                       lifted.value().optimized_ir.find("alloca") == std::string::npos,
+                   "rounded stack slots become values");
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  for (std::size_t alignment = 0; alignment < 16; ++alignment) {
+    alignas(16) std::array<std::uint8_t, 512> stack{};
+    GuestCpuStateV1 state{};
+    GuestMemoryV1 memory{};
+    state.gpr[1] = 0x11223344;
+    state.gpr[2] = 0xaabbccdd;
+    state.gpr[4] = reinterpret_cast<std::uintptr_t>(stack.data() + 256 + alignment);
+    const auto exit = compiled->function(&state, &memory);
+    ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
+                     static_cast<std::uint32_t>(state.gpr[0]) == 0x11223344u + 0xaa3344ddu,
+                 "rounded stack slots keep overlapping values");
+  }
+  return ok;
+}
+
 bool testEncodedZero() {
   bool ok = true;
   for (const bool same_key : {true, false}) {
@@ -846,6 +973,8 @@ int main() {
   ok &= testExecution();
   ok &= testPrivateStack();
   ok &= testJoinedVmBranches();
+  ok &= testVmLoop();
+  ok &= testRoundedStackSlots();
   ok &= testSlotFolding();
   ok &= testInvalidOptions();
   return ok ? 0 : 1;
