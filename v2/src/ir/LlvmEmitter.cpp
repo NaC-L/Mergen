@@ -2750,8 +2750,8 @@ const llvm::Value* projectionInput(const llvm::Value* value) {
 
 // The value left when no projection step remains. Steps never change it, so a
 // restriction on one value can reach another only when their roots are equal.
-// Unrolled counters form long shared chains, hence the memo. It must not
-// outlive a query: the emitter may change the instructions afterwards.
+// Unrolled counters form long shared chains, hence the memo. Queries can share
+// it while no instruction they have seen is changed or deleted.
 class ProjectionRoots {
 public:
   const llvm::Value* find(const llvm::Value* value) {
@@ -2970,13 +2970,12 @@ bool sameExpression(const llvm::Value* left, const llvm::Value* right, unsigned 
 }
 
 std::optional<std::vector<llvm::APInt>> boundedValues(
-    const llvm::Value* value, PathConstraints constraints) {
+    const llvm::Value* value, PathConstraints constraints, ProjectionRoots& roots) {
   constexpr std::size_t max_values = 16;
   std::array<BoundNode, 64> nodes{};
   std::array<std::vector<llvm::APInt>, 64> domains{};
   std::array<std::optional<llvm::ConstantRange>, 64> ranges{};
   FiniteValueBudget budget;
-  ProjectionRoots roots;
   std::size_t count = 0;
   std::size_t assignments = 1;
   bool incomplete = false;
@@ -5292,7 +5291,7 @@ public:
 
   // Finite values of an address, also through merged arms while merging.
   std::optional<std::vector<llvm::APInt>> addressValues(llvm::Value* location) {
-    auto values = boundedValues(location, constraints_);
+    auto values = boundedValues(location, constraints_, projection_roots_);
     if (values || !merging_arms_ || entryStackBase(canonicalAddress(location).first)) {
       return values;
     }
@@ -7318,6 +7317,7 @@ private:
   llvm::DenseMap<llvm::Value*, std::optional<AffineAddress>> affine_addresses_;
   // Lifting only adds instructions, so these stay valid until it is finished.
   MergedForms merged_forms_;
+  ProjectionRoots projection_roots_;
   // What provenStackAddress() found for the root of an address.
   llvm::DenseMap<llvm::Value*, std::optional<std::uint64_t>> stack_offsets_;
   std::map<std::tuple<llvm::Value*, std::uint64_t, std::uint64_t>,
