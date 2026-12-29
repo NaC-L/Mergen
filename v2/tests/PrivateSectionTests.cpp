@@ -653,6 +653,38 @@ bool testVmLoopInPrivateSection(bool hidden) {
   return ok;
 }
 
+// A jump through a stack slot that was written at an encrypted address. The key
+// comes from registers and is computed again, in another order, to decrypt it.
+bool testEncryptedStackAddress() {
+  const Image image;
+  Bytes code = {0x4c, 0x8d, 0x54, 0x24, 0xc0, // lea r10,[rsp-0x40]
+                0x4b, 0x8d, 0x04, 0x08,       // lea rax,[r8+r9]
+                0x49, 0x01, 0xc2,             // add r10,rax
+                0x49, 0xc1, 0xc2, 0x0d,       // rol r10,13
+                0x49, 0xc1, 0xca, 0x0d,       // ror r10,13
+                0x4f, 0x8d, 0x1c, 0x01,       // lea r11,[r9+r8]
+                0x4d, 0x29, 0xda,             // sub r10,r11
+                0x48, 0xb8};                  // mov rax,target
+  const std::uint64_t target = image.base() + kSectionRva + code.size() + 15;
+  for (unsigned byte = 0; byte < 8; ++byte) {
+    code.push_back(static_cast<std::uint8_t>(target >> (8 * byte)));
+  }
+  code.insert(code.end(), {0x49, 0x89, 0x02,         // mov [r10],rax
+                           0xff, 0x64, 0x24, 0xc0,   // jmp [rsp-0x40]
+                           0x8d, 0x04, 0x11, 0xc3}); // target: lea eax,[rcx+rdx]; ret
+  LiftRequest request = makeRequest(code, image.base());
+  request.options.private_sections.clear();
+  request.options.private_stack = true;
+  const Case test{"encrypted stack address",
+                  code,
+                  {{1, 2, 3, 4}, {7, 9, 0x123456789abcdef0, 0xfedcba9876543210}, {0, 0, 0, 0}},
+                  [](const Input& input) { return input.ecx + input.edx; },
+                  true};
+  const auto lifted = LiftService{}.lift(std::move(request));
+  return expect(static_cast<bool>(lifted), std::string(test.name) + " lifts") &&
+         check(test, lifted.value(), image, true);
+}
+
 // Stack slots around a rounded RSP, at addresses a VM computes with NOT, OR and
 // SUB, where values of different sizes overlap.
 bool testRoundedStackSlots() {
@@ -1270,6 +1302,7 @@ int main() {
   ok &= testVmLoop();
   ok &= testVmLoopInPrivateSection(false);
   ok &= testVmLoopInPrivateSection(true);
+  ok &= testEncryptedStackAddress();
   ok &= testRoundedStackSlots();
   ok &= testSlotFolding();
   ok &= testSlotLoops();

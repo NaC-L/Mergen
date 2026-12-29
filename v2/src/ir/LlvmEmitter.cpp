@@ -1866,9 +1866,13 @@ std::optional<std::vector<llvm::APInt>> joinedConstants(const llvm::PHINode* phi
 // `address` is for a dereferenced pointer in optimized code. LLVM may have
 // rebuilt the tagged phis there, and a violated nuw or nsw flag can be ignored
 // because it would make the access undefined.
+//
+// With `base`, the result is instead the one constant that `root` always is
+// above it, whatever the choices.
 std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
-                                                     bool address = false) {
-  constexpr std::size_t max_nodes = 8192;
+                                                     bool address = false,
+                                                     const llvm::Value* base = nullptr) {
+  constexpr std::size_t max_nodes = 32768;
   constexpr std::size_t max_assignments = 256;
   constexpr std::size_t max_evaluations = 65536;
   const std::size_t max_values = address ? 64 : 16;
@@ -1995,19 +1999,41 @@ std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
       }
       std::optional<LinearForm> form;
       if (!node.operands.empty() && !llvm::isa<llvm::SelectInst>(node.value)) {
+        const auto& instruction = *llvm::cast<llvm::Instruction>(node.value);
+        // Sums can do without the high bits of a zero extension, these cannot.
+        const unsigned opcode = instruction.getOpcode();
+        const bool needs_high_bits =
+            opcode == llvm::Instruction::And || opcode == llvm::Instruction::Or ||
+            opcode == llvm::Instruction::Xor || opcode == llvm::Instruction::Shl;
+        std::array<LinearForm, 2> extended;
         std::vector<const LinearForm*> operands;
         for (const std::size_t operand : node.operands) {
           operands.push_back(&computed[operand]);
+          if (!needs_high_bits || operands.back()->exact == operands.back()->width() ||
+              !llvm::isa<llvm::ZExtInst>(nodes[operand].value)) {
+            continue;
+          }
+          const LinearForm& narrow = computed[nodes[operand].operands.front()];
+          if (narrow.exact == narrow.width()) {
+            LinearForm& wide = extended[operands.size() - 1];
+            wide = unknowns.extend(narrow, operands.back()->width());
+            operands.back() = &wide;
+          }
         }
-        form = linearOperation(*llvm::cast<llvm::Instruction>(node.value), operands, unknowns);
+        form = linearOperation(instruction, operands, unknowns);
       }
       constexpr std::size_t max_terms = 64;
       computed[index] = form && form->terms.size() <= max_terms
                             ? unknowns.canonical(std::move(*form))
                             : unknowns.of(node.value);
     }
-    const LinearForm& value = computed.back(); // The root is the last node.
+    LinearForm& value = computed.back(); // The root is the last node.
     if (symbolic) {
+      if (base != nullptr) {
+        value.add(unknowns.of(base), llvm::APInt::getAllOnes(value.width()));
+        return value.isConstant() ? std::optional(std::vector<llvm::APInt>{value.constant})
+                                  : std::nullopt;
+      }
       if (value.isConstant()) {
         return std::vector<llvm::APInt>{value.constant};
       }
@@ -5242,10 +5268,39 @@ public:
     return mergedValues(location);
   }
 
+  // A stack address behind arithmetic that cancels, as the entry RSP plus a
+  // constant. VMs encrypt RSP with a key from the other registers and later
+  // compute that key again to decrypt it.
+  llvm::Value* provenStackAddress(llvm::Value* location) {
+    if (options_.mode != LiftMode::Static || entry_rsp_ == nullptr) {
+      return nullptr;
+    }
+    const auto [root, offset] = canonicalAddress(location);
+    if (root == nullptr || root == entry_rsp_) {
+      return nullptr;
+    }
+    const auto [found, inserted] = stack_offsets_.try_emplace(root, std::nullopt);
+    if (inserted && !entryStackBase(root)) {
+      if (const auto distance = mergedValues(root, false, entry_rsp_)) {
+        found->second = distance->front().getZExtValue();
+        affine_addresses_[root] = AffineAddress{entry_rsp_, false, *found->second};
+      }
+    }
+    return found->second ? builder_.CreateAdd(entry_rsp_,
+                                              builder_.getInt64(*found->second + offset))
+                         : nullptr;
+  }
+
   // An address with one possible value as that constant, so that it finds the
   // tracked store or image bytes there.
   llvm::Value* resolvedAddress(llvm::Value* location) {
-    if (!merging_arms_ || llvm::isa<llvm::ConstantInt>(location)) {
+    if (llvm::isa<llvm::ConstantInt>(location)) {
+      return location;
+    }
+    if (llvm::Value* const stack = provenStackAddress(location)) {
+      return stack;
+    }
+    if (!merging_arms_) {
       return location;
     }
     const auto values = addressValues(location);
@@ -7224,6 +7279,8 @@ private:
   bool used_image_bytes_ = false;
   llvm::DenseMap<const llvm::Value*, const PeImport*> import_loads_;
   llvm::DenseMap<llvm::Value*, std::optional<AffineAddress>> affine_addresses_;
+  // What provenStackAddress() found for the root of an address.
+  llvm::DenseMap<llvm::Value*, std::optional<std::uint64_t>> stack_offsets_;
   std::map<std::tuple<llvm::Value*, std::uint64_t, std::uint64_t>,
            std::pair<llvm::Value*, std::uint64_t>> aligned_addresses_;
   LiftLimits expansion_limits_{0, 0};
