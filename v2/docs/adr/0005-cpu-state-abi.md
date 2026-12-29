@@ -128,7 +128,9 @@ The exit codes are:
 `ReturnTargetPending` and `IndirectTargetPending` are not faults: the
 transfer's callback read and any push succeeded and are committed exactly once,
 and the host must continue at `state.rip` without executing the transfer again.
-`ReturnPending` remains the pre-RET stop.
+`ReturnPending` remains the pre-RET stop. A top-level RET whose target is unknown
+and whose RSP is provably below the entry RSP is a jump, such as `PUSH reg; RET`.
+It exits with `ReturnTargetPending`, so it cannot pass for the function's return.
 `InterruptPending` likewise leaves the pending instruction unexecuted.
 The host-call service has its own completion/decline contract (ADR 0011),
 not the transactional memory callback fault convention.

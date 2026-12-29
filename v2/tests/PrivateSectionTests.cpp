@@ -685,6 +685,51 @@ bool testEncryptedStackAddress() {
          check(test, lifted.value(), image, true);
 }
 
+// PUSH; RET to an unknown address is a jump. It must not look like the return of
+// the lifted function, which the same code has on its other path.
+bool testReturnUsedAsJump() {
+  const Image image;
+  const Bytes code = {0x8d, 0x04, 0x11, // lea eax,[rcx+rdx]
+                      0x85, 0xc9,       // test ecx,ecx
+                      0x74, 0x03,       // je done
+                      0x41, 0x50,       // push r8
+                      0xc3,             // ret
+                      0xc3};            // done: ret
+  LiftRequest request = makeRequest(code, image.base());
+  request.options.private_sections.clear();
+  request.options.live = {};
+  const auto lifted = LiftService{}.lift(std::move(request));
+  if (!expect(static_cast<bool>(lifted), "a RET used as a jump lifts")) {
+    return false;
+  }
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  bool ok = true;
+  for (const std::uint32_t ecx : {0U, 5U}) {
+    alignas(16) std::array<std::uint8_t, 256> stack{};
+    GuestMemoryV1 memory{};
+    GuestCpuStateV1 state{};
+    const std::uint64_t rsp = reinterpret_cast<std::uintptr_t>(stack.data() + 128);
+    state.gpr[1] = ecx;
+    state.gpr[2] = 7;
+    state.gpr[4] = rsp;
+    state.gpr[8] = 0x123456789abc;
+    state.rflags = 2;
+    const auto exit = static_cast<LiftExitCode>(compiled->function(&state, &memory));
+    if (ecx == 0) {
+      ok &= expect(exit == LiftExitCode::ReturnPending && state.gpr[4] == rsp,
+                   "the function's own RET is still a return");
+    } else {
+      ok &= expect(exit == LiftExitCode::ReturnTargetPending && state.gpr[4] == rsp &&
+                       state.rip == 0x123456789abc && state.gpr[0] == 12,
+                   "a RET used as a jump reports its target");
+    }
+  }
+  return ok;
+}
+
 // Stack slots around a rounded RSP, at addresses a VM computes with NOT, OR and
 // SUB, where values of different sizes overlap.
 bool testRoundedStackSlots() {
@@ -1303,6 +1348,7 @@ int main() {
   ok &= testVmLoopInPrivateSection(false);
   ok &= testVmLoopInPrivateSection(true);
   ok &= testEncryptedStackAddress();
+  ok &= testReturnUsedAsJump();
   ok &= testRoundedStackSlots();
   ok &= testSlotFolding();
   ok &= testSlotLoops();

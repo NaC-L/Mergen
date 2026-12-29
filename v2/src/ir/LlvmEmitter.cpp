@@ -5521,6 +5521,12 @@ public:
                std::pair<llvm::Value*, std::uint64_t>{entry_rsp_, 0};
   }
 
+  bool belowEntryStack() {
+    const auto [base, offset] = canonicalAddress(read64(Gpr::Rsp));
+    return entry_rsp_ != nullptr && base == entry_rsp_ &&
+           static_cast<std::int64_t>(offset) < 0;
+  }
+
   // The outcome of comparing addresses near the entry RSP, such as a check that
   // a VM stack still has room. LiftOptions::stack_outside_image promises that
   // these addresses do not wrap; alignment leaves each a small range.
@@ -12420,7 +12426,12 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
                  (tracked_value == nullptr && lifter.atEntryStack())) {
         has_return = true;
         stray_return |= !lifter.atEntryStack();
-        lifter.finish(address);
+        if (lifter.belowEntryStack()) {
+          // The caller's return address is not here, so this RET is a jump.
+          lifter.finishReturnTarget(lifter.popTrackedStackReturn(instruction));
+        } else {
+          lifter.finish(address);
+        }
       } else {
         const Va continuation = visit.returns.back();
         visit.returns.pop_back();
