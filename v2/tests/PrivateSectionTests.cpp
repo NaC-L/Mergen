@@ -529,17 +529,28 @@ bool testVmLoop() {
 // The same loop in a VM that keeps its place in the bytecode and its values in
 // the private section. One cell is first written inside the loop, so only its
 // first pass reads the image's bytes there. Its address can be hidden behind a
-// cell that every pass changes: address ^ cell ^ cell.
-bool testVmLoopInPrivateSection(bool hidden) {
+// cell that every pass changes: address ^ cell ^ cell. With `pending`, the first
+// handler of a pass writes where the handler before it said, which is another
+// place on the first pass than on the others.
+bool testVmLoopInPrivateSection(bool hidden, bool pending = false) {
   constexpr std::uint32_t place = 0x40;
   constexpr std::uint32_t rest = 0x48;
   constexpr std::uint32_t total = 0x50;
   constexpr std::uint32_t passes = 0x58;
   constexpr std::uint32_t mark = 0x60;
   constexpr std::uint32_t noise = 0x68;
+  constexpr std::uint32_t slot = 0x70;
+  constexpr std::uint8_t first_slot = 0x78;
+  constexpr std::uint8_t other_slot = 0x80;
   const Image image;
   const std::uint64_t code_base = image.base() + kSectionRva;
   Bytes code;
+  const auto leaveSlot = [&](std::uint8_t offset) {
+    if (pending) {
+      code.insert(code.end(), {0xba, offset, 0, 0, 0}); // mov edx,offset
+      relative(code, {0x89, 0x15}, slot);               // mov [slot],edx
+    }
+  };
   const auto next = [&] {
     relative(code, {0x48, 0x8b, 0x35}, place);       // mov rsi,[place]
     code.insert(code.end(), {0x48, 0x8b, 0x06,       // mov rax,[rsi]
@@ -555,6 +566,7 @@ bool testVmLoopInPrivateSection(bool hidden) {
   code.insert(code.end(), {0x31, 0xd2});
   relative(code, {0x89, 0x15}, total); // mov [total],edx
   relative(code, {0x89, 0x15}, passes);
+  leaveSlot(first_slot);
   next();
   const std::uint64_t clear = code_base + code.size();
   relative(code, {0x8b, 0x0d}, rest);
@@ -564,6 +576,14 @@ bool testVmLoopInPrivateSection(bool hidden) {
   relative(code, {0x48, 0x89, 0x0d}, noise);
   next();
   const std::uint64_t add = code_base + code.size();
+  if (pending) {
+    relative(code, {0x44, 0x0f, 0xb7, 0x1d}, slot); // movzx r11d,word [slot]
+    code.insert(code.end(), {0x49, 0xb9});          // mov r9,data
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>(image.data(0) >> (8 * byte)));
+    }
+    code.insert(code.end(), {0x43, 0xff, 0x04, 0x0b}); // inc dword [r11+r9]
+  }
   relative(code, {0x8b, 0x15}, total);
   if (hidden) {
     code.insert(code.end(), {0x49, 0xbb}); // mov r11,mark
@@ -606,11 +626,17 @@ bool testVmLoopInPrivateSection(bool hidden) {
                            0x4d, 0x21, 0xd1,         // and r9,r10
                            0x4d, 0x31, 0xc8});       // xor r8,r9
   relative(code, {0x4c, 0x89, 0x05}, place);         // mov [place],r8
+  leaveSlot(other_slot);
   next();
   const std::uint64_t leave = code_base + code.size();
   relative(code, {0x8b, 0x05}, total); // mov eax,[total]
   relative(code, {0x8b, 0x15}, passes);
-  code.insert(code.end(), {0x01, 0xd0, 0xc3}); // add eax,edx; ret
+  code.insert(code.end(), {0x01, 0xd0}); // add eax,edx
+  if (pending) {
+    relative(code, {0x03, 0x05}, first_slot); // add eax,[first_slot]
+    relative(code, {0x03, 0x05}, other_slot);
+  }
+  code.push_back(0xc3);
   code.resize((code.size() + 15) / 16 * 16, 0xcc);
   const std::uint64_t program = code_base + code.size();
   for (unsigned byte = 0; byte < 8; ++byte) {
@@ -647,7 +673,9 @@ bool testVmLoopInPrivateSection(bool hidden) {
     const auto bits = static_cast<std::uint32_t>(std::popcount(ecx));
     ok &= expect(exit == static_cast<unsigned>(LiftExitCode::ReturnPending) &&
                      static_cast<std::uint32_t>(state.gpr[0]) ==
-                         initialValue(mark) + 5 * (bits - 1) + 2 * bits,
+                         initialValue(mark) + 5 * (bits - 1) + 2 * bits +
+                             (pending ? initialValue(first_slot) + initialValue(other_slot) + bits
+                                      : 0),
                  "a VM loop does not read stale bytes from a private section");
   }
   return ok;
@@ -1347,6 +1375,7 @@ int main() {
   ok &= testVmLoop();
   ok &= testVmLoopInPrivateSection(false);
   ok &= testVmLoopInPrivateSection(true);
+  ok &= testVmLoopInPrivateSection(false, true);
   ok &= testEncryptedStackAddress();
   ok &= testReturnUsedAsJump();
   ok &= testRoundedStackSlots();

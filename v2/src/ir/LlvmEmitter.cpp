@@ -10602,6 +10602,10 @@ struct VmBranches {
   // did not expect, stops and sets `retry`.
   std::map<HandlerEntry, LoopChanges> loops;
   bool retry = false;
+  // Put headers one handler later. Where a loop starts, handlers that differ
+  // between the first pass and the others lead to the same one, and each can
+  // leave another slot encrypted for it to decrypt.
+  bool late_headers = false;
 };
 
 Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
@@ -10750,19 +10754,22 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         continue;
       }
       const HandlerEntry* first = nullptr;
+      const HandlerEntry* second = nullptr;
       std::size_t left = step;
       std::size_t right = earlier;
       unsigned matches = 0;
       while (matches < enough_matches && right != no_history && left != earlier &&
              steps[left].entry == steps[right].entry) {
         const HandlerEntry* const entry = entry_uses[steps[right].entry].first;
-        first = entry->hasPlace() ? entry : first;
+        if (entry->hasPlace()) {
+          second = std::exchange(first, entry);
+        }
         left = steps[left].parent;
         right = steps[right].parent;
         ++matches;
       }
       if (matches == enough_matches && first != nullptr) {
-        return first;
+        return vm_branches->late_headers && second != nullptr ? second : first;
       }
     }
     return nullptr;
@@ -12910,7 +12917,10 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
       }
     }
     // Branches inside the handlers can multiply the paths before a loop closes.
-    const auto merge_loops = [&]() -> std::optional<Result<EmittedIr>> {
+    const auto complete = [](const Result<EmittedIr>& result) {
+      return result && !result.value().unresolved_exit;
+    };
+    const auto close_merged = [&]() -> std::optional<Result<EmittedIr>> {
       for (unsigned count = 0; count < max_loop_attempts; ++count) {
         vm_branches.retry = false;
         auto looping = attempt(LoopJoins::MergedArms, &vm_branches);
@@ -12920,8 +12930,15 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
       }
       return std::nullopt;
     };
-    const auto complete = [](const Result<EmittedIr>& result) {
-      return result && !result.value().unresolved_exit;
+    const auto merge_loops = [&] {
+      auto looping = close_merged();
+      if (!vm_branches.loops.empty() && !(looping && complete(*looping))) {
+        looping.reset();
+        vm_branches.loops.clear();
+        vm_branches.late_headers = true;
+        looping = close_merged();
+      }
+      return looping;
     };
     const bool loops_known = !vm_branches.loops.empty();
     if (may_merge && loops_known) {

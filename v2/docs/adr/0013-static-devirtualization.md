@@ -81,6 +81,9 @@ back. One that does not hold is dropped, so the loop reads that value from the
 state or memory again, and the lift is repeated. The loop is closed only when
 every path back confirms everything the header still assumes. If this does not
 end after 64 attempts or leaves a jump unresolved, the other strategies follow.
+The last of them that closes loops tries again with every header one handler
+later. The first handler of a loop is reached from different handlers on the first
+pass and on the others, and each can leave another slot encrypted for it.
 
 Separate paths also stop once one of them has passed 1024 undecided branches: it
 is in a loop that depends on the input, and unrolling it further cannot finish.
