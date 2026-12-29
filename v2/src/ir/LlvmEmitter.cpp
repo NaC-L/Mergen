@@ -1858,6 +1858,13 @@ std::optional<std::vector<llvm::APInt>> joinedConstants(const llvm::PHINode* phi
   return values;
 }
 
+// The forms that mergedValues() found with every choice left unknown. Calls can
+// share them while no instruction they have seen is changed or deleted.
+struct MergedForms {
+  LinearUnknowns unknowns;
+  std::unordered_map<const llvm::Value*, LinearForm> forms;
+};
+
 // Every value an expression can take, whatever its unknowns are, when it only
 // varies with what arm merges chose: tagged phis, and selects by any condition.
 // Unlike finiteValues it follows expressions of any depth and proves unknowns
@@ -1868,10 +1875,12 @@ std::optional<std::vector<llvm::APInt>> joinedConstants(const llvm::PHINode* phi
 // because it would make the access undefined.
 //
 // With `base`, the result is instead the one constant that `root` always is
-// above it, whatever the choices.
+// above it, whatever the choices. Calls with the same `shared` have to agree on
+// `address`.
 std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
                                                      bool address = false,
-                                                     const llvm::Value* base = nullptr) {
+                                                     const llvm::Value* base = nullptr,
+                                                     MergedForms* shared = nullptr) {
   constexpr std::size_t max_nodes = 32768;
   constexpr std::size_t max_assignments = 256;
   constexpr std::size_t max_evaluations = 65536;
@@ -1884,6 +1893,7 @@ std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
     const llvm::Value* value;
     std::vector<std::size_t> operands; // Empty for an unknown.
     std::size_t choice = std::numeric_limits<std::size_t>::max();
+    bool varies = false; // Whether it depends on a choice.
   };
   // A choice is a phi's value or, for select conditions, 0 or 1. Selects by the
   // same condition share one, so they stay correlated.
@@ -1973,8 +1983,43 @@ std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
   }
 
   std::vector<llvm::APInt> results;
-  std::vector<LinearForm> computed(nodes.size());
-  LinearUnknowns unknowns;
+  std::vector<const LinearForm*> computed(nodes.size());
+  std::vector<LinearForm> chosen(choices.empty() ? 0 : nodes.size());
+  std::optional<MergedForms> own;
+  auto& [unknowns, forms] = shared != nullptr ? *shared : own.emplace();
+  const auto evaluate = [&](const Node& node) {
+    if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(node.value)) {
+      return LinearForm::known(constant->getValue());
+    }
+    std::optional<LinearForm> form;
+    if (!node.operands.empty() && !llvm::isa<llvm::SelectInst>(node.value)) {
+      const auto& instruction = *llvm::cast<llvm::Instruction>(node.value);
+      // Sums can do without the high bits of a zero extension, these cannot.
+      const unsigned opcode = instruction.getOpcode();
+      const bool needs_high_bits =
+          opcode == llvm::Instruction::And || opcode == llvm::Instruction::Or ||
+          opcode == llvm::Instruction::Xor || opcode == llvm::Instruction::Shl;
+      std::array<LinearForm, 2> extended;
+      std::vector<const LinearForm*> operands;
+      for (const std::size_t operand : node.operands) {
+        operands.push_back(computed[operand]);
+        if (!needs_high_bits || operands.back()->exact == operands.back()->width() ||
+            !llvm::isa<llvm::ZExtInst>(nodes[operand].value)) {
+          continue;
+        }
+        const LinearForm& narrow = *computed[nodes[operand].operands.front()];
+        if (narrow.exact == narrow.width()) {
+          LinearForm& wide = extended[operands.size() - 1];
+          wide = unknowns.extend(narrow, operands.back()->width());
+          operands.back() = &wide;
+        }
+      }
+      form = linearOperation(instruction, operands, unknowns);
+    }
+    constexpr std::size_t max_terms = 64;
+    return form && form->terms.size() <= max_terms ? unknowns.canonical(std::move(*form))
+                                                   : unknowns.of(node.value);
+  };
   // Round 0 leaves every choice unknown: most values do not depend on any.
   for (std::size_t round = 0; round <= assignments; ++round) {
     const bool symbolic = round == 0;
@@ -1984,55 +2029,36 @@ std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
       remaining /= choice.values.size();
     }
     for (std::size_t index = 0; index < nodes.size(); ++index) {
-      const Node& node = nodes[index];
-      if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(node.value)) {
-        computed[index] = LinearForm::known(constant->getValue());
-        continue;
-      }
-      if (!symbolic && node.choice != no_choice) {
-        const Choice& choice = choices[node.choice];
-        computed[index] =
-            node.operands.empty()
-                ? LinearForm::known(choice.values[choice.selected])
-                : computed[node.operands[choice.selected != 0 ? 0 : 1]]; // Select.
-        continue;
-      }
-      std::optional<LinearForm> form;
-      if (!node.operands.empty() && !llvm::isa<llvm::SelectInst>(node.value)) {
-        const auto& instruction = *llvm::cast<llvm::Instruction>(node.value);
-        // Sums can do without the high bits of a zero extension, these cannot.
-        const unsigned opcode = instruction.getOpcode();
-        const bool needs_high_bits =
-            opcode == llvm::Instruction::And || opcode == llvm::Instruction::Or ||
-            opcode == llvm::Instruction::Xor || opcode == llvm::Instruction::Shl;
-        std::array<LinearForm, 2> extended;
-        std::vector<const LinearForm*> operands;
-        for (const std::size_t operand : node.operands) {
-          operands.push_back(&computed[operand]);
-          if (!needs_high_bits || operands.back()->exact == operands.back()->width() ||
-              !llvm::isa<llvm::ZExtInst>(nodes[operand].value)) {
-            continue;
-          }
-          const LinearForm& narrow = computed[nodes[operand].operands.front()];
-          if (narrow.exact == narrow.width()) {
-            LinearForm& wide = extended[operands.size() - 1];
-            wide = unknowns.extend(narrow, operands.back()->width());
-            operands.back() = &wide;
-          }
+      Node& node = nodes[index];
+      if (symbolic) {
+        const auto [found, inserted] = forms.try_emplace(node.value);
+        if (inserted) {
+          found->second = evaluate(node);
         }
-        form = linearOperation(instruction, operands, unknowns);
+        computed[index] = &found->second;
+        node.varies = node.choice != no_choice ||
+                      std::any_of(node.operands.begin(), node.operands.end(),
+                                  [&](std::size_t operand) { return nodes[operand].varies; });
+      } else if (node.choice != no_choice) {
+        const Choice& choice = choices[node.choice];
+        if (node.operands.empty()) {
+          chosen[index] = LinearForm::known(choice.values[choice.selected]);
+          computed[index] = &chosen[index];
+        } else { // Select.
+          computed[index] = computed[node.operands[choice.selected != 0 ? 0 : 1]];
+        }
+      } else if (node.varies) {
+        chosen[index] = evaluate(node);
+        computed[index] = &chosen[index];
       }
-      constexpr std::size_t max_terms = 64;
-      computed[index] = form && form->terms.size() <= max_terms
-                            ? unknowns.canonical(std::move(*form))
-                            : unknowns.of(node.value);
     }
-    LinearForm& value = computed.back(); // The root is the last node.
+    const LinearForm& value = *computed.back(); // The root is the last node.
     if (symbolic) {
       if (base != nullptr) {
-        value.add(unknowns.of(base), llvm::APInt::getAllOnes(value.width()));
-        return value.isConstant() ? std::optional(std::vector<llvm::APInt>{value.constant})
-                                  : std::nullopt;
+        LinearForm distance = value;
+        distance.add(unknowns.of(base), llvm::APInt::getAllOnes(value.width()));
+        return distance.isConstant() ? std::optional(std::vector<llvm::APInt>{distance.constant})
+                                     : std::nullopt;
       }
       if (value.isConstant()) {
         return std::vector<llvm::APInt>{value.constant};
@@ -5023,10 +5049,10 @@ public:
   }
 
   // The union of the values' finite sets as metadata, empty when not finite.
-  llvm::MDNode* possibleValues(const std::vector<llvm::Value*>& values) const {
+  llvm::MDNode* possibleValues(const std::vector<llvm::Value*>& values) {
     std::vector<llvm::APInt> possible;
     for (const llvm::Value* value : values) {
-      const auto arm = mergedValues(value);
+      const auto arm = provenValues(value);
       if (!arm) {
         return llvm::MDNode::get(builder_.getContext(), {});
       }
@@ -5259,13 +5285,18 @@ public:
     return builder_.Insert(copy, "shared");
   }
 
+  std::optional<std::vector<llvm::APInt>> provenValues(const llvm::Value* value,
+                                                       const llvm::Value* base = nullptr) {
+    return mergedValues(value, false, base, &merged_forms_);
+  }
+
   // Finite values of an address, also through merged arms while merging.
   std::optional<std::vector<llvm::APInt>> addressValues(llvm::Value* location) {
     auto values = boundedValues(location, constraints_);
     if (values || !merging_arms_ || entryStackBase(canonicalAddress(location).first)) {
       return values;
     }
-    return mergedValues(location);
+    return provenValues(location);
   }
 
   // A stack address behind arithmetic that cancels, as the entry RSP plus a
@@ -5281,7 +5312,7 @@ public:
     }
     const auto [found, inserted] = stack_offsets_.try_emplace(root, std::nullopt);
     if (inserted && !entryStackBase(root)) {
-      if (const auto distance = mergedValues(root, false, entry_rsp_)) {
+      if (const auto distance = provenValues(root, entry_rsp_)) {
         found->second = distance->front().getZExtValue();
         affine_addresses_[root] = AffineAddress{entry_rsp_, false, *found->second};
       }
@@ -6293,7 +6324,7 @@ private:
         !llvm::isa<llvm::ConstantInt>(value)) {
       // Interpreter state such as a rolling key: proven once here, instead of
       // through an expression that grows with every round.
-      if (const auto known = mergedValues(value); known && known->size() == 1) {
+      if (const auto known = provenValues(value); known && known->size() == 1) {
         value = llvm::ConstantInt::get(builder_.getContext(), known->front());
       }
     }
@@ -7285,6 +7316,8 @@ private:
   bool used_image_bytes_ = false;
   llvm::DenseMap<const llvm::Value*, const PeImport*> import_loads_;
   llvm::DenseMap<llvm::Value*, std::optional<AffineAddress>> affine_addresses_;
+  // Lifting only adds instructions, so these stay valid until it is finished.
+  MergedForms merged_forms_;
   // What provenStackAddress() found for the root of an address.
   llvm::DenseMap<llvm::Value*, std::optional<std::uint64_t>> stack_offsets_;
   std::map<std::tuple<llvm::Value*, std::uint64_t, std::uint64_t>,
@@ -12495,7 +12528,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
         }
         if (known.isConstant()) {
           predicate = llvm::ConstantInt::get(predicate->getType(), known.getConstant());
-        } else if (const auto outcomes = merge_arms ? mergedValues(predicate) : std::nullopt;
+        } else if (const auto outcomes = merge_arms ? lifter.provenValues(predicate) : std::nullopt;
                    outcomes && outcomes->size() == 1) {
           predicate = llvm::ConstantInt::get(context, outcomes->front());
         } else if (merge_arms) {
