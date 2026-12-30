@@ -195,8 +195,33 @@ register values that cancel out. They are evaluated as exact linear forms modulo
 2^width over unknowns: OR and XOR are rewritten through AND, complements and XOR
 chains have one normal form, and equal ANDs share a name. A value counts as
 known only when every unknown cancels, for each combination of merged choices
-(at most 256 combinations, 16 results, 8,192 nodes and 64 terms). This proves
+(at most 256 combinations, 16 results, 32,768 nodes and 64 terms). This proves
 identities and never samples. A proven address is replaced by its constant.
+
+Sums between masks with mixed constants do not cancel this way. For those, at most
+three values near the result count as unknown and the operations between are
+computed from the lowest bit up, for every choice of the unknown bits and every
+set of carries that lower bits can leave. A result bit that is always the same is
+known. This is exact as well, and gives up beyond 64 sets of carries.
+
+One key bit can also decide both how a value was encrypted and, in a later
+handler, how it is decrypted. Joined paths hide that these belong together. An
+address is then proved per case: the bits that decide the joins left in its form
+are 0 or 1, at most 12 of them, and every case must give the same constant. A bit
+tested by two equal instructions is one bit. The distance from the entry RSP is
+proved in the same way.
+
+This only runs when merging without it leaves an exit unresolved, because the
+optimizer resolves plain writes to smaller code. Such histories would grow with
+every handler, so they end where possible:
+
+- A write to one of several known slots gives each of them a choice between its
+  old and the new value. Nothing else is forgotten.
+- A slot remembers its last value before it was encrypted. When a write or a join
+  provably brings back that value, or that value plus a constant, the slot holds
+  exactly that again.
+- After `if (mark == 0) mark = -1`, the joined mark is not 0. Values that the side
+  of a branch excludes are not possible values of a join.
 
 This attempt also handles spin locks. A compare-exchange on an unmodified image
 location, whose comparand equals the initial bytes there, continues as

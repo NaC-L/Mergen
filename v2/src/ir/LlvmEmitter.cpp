@@ -35,6 +35,7 @@
 #include <llvm/IR/Verifier.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Analysis/ConstantFolding.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/PassManager.h>
@@ -516,6 +517,185 @@ public:
     LinearForm difference = left;
     difference.add(right, llvm::APInt::getAllOnes(left.width()));
     return isZero(difference, std::max(bits, 1U));
+  }
+
+  // The values that a form is computed from, nearest first.
+  std::vector<const llvm::Value*> sources(const LinearForm& form) const {
+    std::vector<const llvm::Value*> values;
+    std::vector<const LinearForm*> forms{&form};
+    std::set<unsigned> seen;
+    for (std::size_t index = 0; index < forms.size(); ++index) {
+      for (const auto& [id, coefficient] : forms[index]->terms) {
+        if (!seen.insert(id).second) {
+          continue;
+        }
+        const Origin& source = origins_[id];
+        if (source.value != nullptr) {
+          values.push_back(source.value);
+        } else if (source.isMade()) {
+          forms.push_back(&source.left);
+          if (source.isAnd()) {
+            forms.push_back(&source.right);
+          }
+        }
+      }
+    }
+    return values;
+  }
+
+  // How many low bits of a form can be set.
+  unsigned usedBits(const LinearForm& form) const {
+    if (form.isConstant()) {
+      return form.constant.getActiveBits();
+    }
+    if (form.terms.size() != 1 || !form.constant.isZero() || !form.terms[0].second.isOne()) {
+      return form.width();
+    }
+    const Origin& source = origins_[form.terms[0].first];
+    const unsigned bits = !source.isMade() || source.rotation != 0 ? source.width()
+                          : source.extended != 0                  ? source.left.width()
+                          : std::min(usedBits(source.left), usedBits(source.right));
+    return std::min(bits, form.width());
+  }
+
+  // The value of a form that is constant although unknowns are left in it. It is
+  // computed from the lowest bit up, for every choice of the unknowns' bits and
+  // every set of carries that lower bits can leave. Nothing else affects a bit.
+  std::optional<llvm::APInt> constantValue(const LinearForm& form) const {
+    if (form.isConstant()) {
+      return form.constant;
+    }
+    constexpr std::size_t max_sums = 48;
+    constexpr std::size_t max_words = 4;
+    constexpr std::size_t max_states = 256;
+    std::size_t budget = std::size_t{1} << 22; // Terms of single bits.
+    struct Term {
+      std::int64_t coefficient;
+      bool word;         // Whether `left` is an unknown and not a sum.
+      std::size_t left;
+      std::size_t right; // The other side of an AND, or `left` again.
+      unsigned bits;     // The low bits that can be set.
+    };
+    struct Sum {
+      const LinearForm* form;
+      unsigned exact; // The low bits that are computed.
+      std::vector<Term> terms;
+    };
+    std::vector<Sum> sums; // Operands precede their users.
+    std::vector<std::pair<unsigned, unsigned>> words; // Unknowns and their widths.
+    std::map<std::pair<LinearForm, unsigned>, std::size_t> sum_of;
+    const auto add = [&](const auto& self, const LinearForm& sum,
+                         unsigned bits) -> std::optional<std::size_t> {
+      const unsigned exact = std::min(sum.exact, bits);
+      if (const auto found = sum_of.find({sum, exact}); found != sum_of.end()) {
+        return found->second;
+      }
+      std::vector<Term> terms;
+      for (const auto& [id, coefficient] : sum.terms) {
+        const Origin& source = origins_[id];
+        // Read as signed where the sum is exact, so that carries stay small.
+        const llvm::APInt low = coefficient.trunc(std::max(exact, 1U));
+        if (low.getSignificantBits() > 40) {
+          return std::nullopt;
+        }
+        Term term{low.getSExtValue(), !source.isMade() || source.rotation != 0, 0, 0,
+                  source.width()};
+        if (term.word) {
+          const auto word = std::find_if(words.begin(), words.end(),
+                                         [&](const auto& known) { return known.first == id; });
+          term.left = term.right = static_cast<std::size_t>(word - words.begin());
+          if (word == words.end()) {
+            if (words.size() == max_words) {
+              return std::nullopt;
+            }
+            words.emplace_back(id, source.width());
+          }
+        } else {
+          // Bits of one side only matter where the other side can have some.
+          term.bits = source.isAnd() ? std::min(usedBits(source.left), usedBits(source.right))
+                                     : source.left.width();
+          const auto left = self(self, source.left, term.bits);
+          const auto right = left && source.isAnd() ? self(self, source.right, term.bits) : left;
+          if (!left || !right ||
+              (*left == *right && sums[*left].exact != term.bits)) {
+            return std::nullopt;
+          }
+          term.left = *left;
+          term.right = *right;
+        }
+        terms.push_back(term);
+      }
+      if (sums.size() == max_sums) {
+        return std::nullopt;
+      }
+      sum_of.emplace(std::pair{sum, exact}, sums.size());
+      sums.push_back({&sum, exact, std::move(terms)});
+      return sums.size() - 1;
+    };
+    if (form.exact != form.width() || !add(add, form, form.width())) {
+      return std::nullopt;
+    }
+    std::size_t work = 1;
+    for (const Sum& sum : sums) {
+      work += sum.terms.size() + 1;
+    }
+    const auto isInexact = [&](std::size_t sum, unsigned bit) {
+      return bit >= sums[sum].exact && bit < sums[sum].form->width();
+    };
+    using Carries = std::vector<std::int64_t>; // By sum.
+    std::set<Carries> states{Carries(sums.size())};
+    std::vector<bool> bits(sums.size());
+    llvm::APInt result(form.width(), 0);
+    for (unsigned bit = 0; bit < form.width(); ++bit) {
+      std::optional<bool> known;
+      std::set<Carries> next;
+      for (const Carries& state : states) {
+        for (unsigned choice = 0; choice < 1U << words.size(); ++choice) {
+          if (budget < work) {
+            return std::nullopt;
+          }
+          budget -= work;
+          Carries carries = state;
+          for (std::size_t index = 0; index < sums.size(); ++index) {
+            const Sum& sum = sums[index];
+            if (bit >= sum.exact) {
+              bits[index] = false;
+              carries[index] = 0;
+              continue;
+            }
+            std::int64_t total = carries[index] + (sum.form->constant[bit] ? 1 : 0);
+            for (const Term& term : sum.terms) {
+              // A side of an AND is only exact where the other one can have bits.
+              if (bit >= term.bits) {
+                continue;
+              }
+              if (!term.word && term.left != term.right &&
+                  ((bits[term.left] && isInexact(term.right, bit)) ||
+                   (isInexact(term.left, bit) &&
+                    (bits[term.right] || isInexact(term.right, bit))))) {
+                return std::nullopt;
+              }
+              const bool one = term.word ? (choice >> term.left & 1) != 0
+                                         : bits[term.left] && bits[term.right];
+              total += one ? term.coefficient : 0;
+            }
+            bits[index] = (total & 1) != 0;
+            carries[index] = total >> 1;
+          }
+          if (known.value_or(bits.back()) != bits.back()) {
+            return std::nullopt;
+          }
+          known = bits.back();
+          next.insert(std::move(carries));
+          if (next.size() > max_states) {
+            return std::nullopt;
+          }
+        }
+      }
+      result.setBitVal(bit, *known);
+      states = std::move(next);
+    }
+    return result;
   }
 
   // Whether the low bits of a sum of bitwise combinations are always zero.
@@ -1858,6 +2038,292 @@ std::optional<std::vector<llvm::APInt>> joinedConstants(const llvm::PHINode* phi
   return values;
 }
 
+// The operands that a value's linear form is computed from, or nothing when the
+// value counts as unknown. Merges and selects are up to the caller.
+std::vector<const llvm::Value*> formOperands(const llvm::Value* value, bool address = false) {
+  const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value);
+  if (instruction == nullptr || (!address && instruction->hasPoisonGeneratingFlags())) {
+    return {};
+  }
+  const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(instruction);
+  const bool known = intrinsic != nullptr
+                         ? intrinsic->getIntrinsicID() == llvm::Intrinsic::fshl ||
+                               intrinsic->getIntrinsicID() == llvm::Intrinsic::fshr ||
+                               intrinsic->getIntrinsicID() == llvm::Intrinsic::ctpop
+                         : instruction->isBinaryOp() ||
+                               llvm::isa<llvm::ZExtInst, llvm::SExtInst, llvm::TruncInst,
+                                         llvm::ICmpInst>(instruction);
+  if (!known || !instruction->getOperand(0)->getType()->isIntegerTy()) { // Compares pointers.
+    return {};
+  }
+  const unsigned count =
+      intrinsic != nullptr ? intrinsic->arg_size() : instruction->getNumOperands();
+  std::vector<const llvm::Value*> operands;
+  for (unsigned index = 0; index < count; ++index) {
+    operands.push_back(instruction->getOperand(index));
+  }
+  return operands;
+}
+
+// The form of an operation, where `formOf` gives the forms of values it uses.
+template <typename FormOf>
+LinearForm operationForm(const llvm::Instruction& instruction,
+                         const std::vector<const llvm::Value*>& values, const FormOf& formOf,
+                         LinearUnknowns& unknowns, bool address = false,
+                         bool exact_sums = false) {
+  // Sums can do without the high bits of a zero extension, these cannot.
+  const unsigned opcode = instruction.getOpcode();
+  const bool needs_high_bits =
+      opcode == llvm::Instruction::And || opcode == llvm::Instruction::Or ||
+      opcode == llvm::Instruction::Xor || opcode == llvm::Instruction::Shl;
+  std::array<LinearForm, 3> extended;
+  std::vector<const LinearForm*> operands;
+  for (const llvm::Value* value : values) {
+    operands.push_back(&formOf(value));
+    const auto* const extension = llvm::dyn_cast<llvm::ZExtInst>(value);
+    const bool exact_sum = exact_sums && extension != nullptr &&
+                           extension->getSrcTy()->getIntegerBitWidth() <= 32;
+    if ((!needs_high_bits && !exact_sum) ||
+        operands.back()->exact == operands.back()->width() || extension == nullptr ||
+        formOperands(value, address).empty()) {
+      continue;
+    }
+    const LinearForm& narrow = formOf(extension->getOperand(0));
+    if (narrow.exact == narrow.width()) {
+      LinearForm& wide = extended[operands.size() - 1];
+      wide = unknowns.extend(narrow, operands.back()->width());
+      operands.back() = &wide;
+    }
+  }
+  constexpr std::size_t max_terms = 64;
+  auto form = linearOperation(instruction, operands, unknowns);
+  return form && form->terms.size() <= max_terms ? unknowns.canonical(std::move(*form))
+                                                 : unknowns.of(&instruction);
+}
+
+// The branch that decided a merge, and the side each incoming value came from.
+struct MergedBranch {
+  const llvm::Value* condition = nullptr;
+  std::vector<bool> taken;
+};
+using MergedBranches = llvm::DenseMap<const llvm::Value*, MergedBranch>;
+
+// The one value that `root` always has, or its constant distance from `base`,
+// when merges that follow the same bit hide it. A VM picks an encryption by a key
+// bit and later picks the matching decryption by the same one. Each value of such
+// a bit is tried, and every merge and select then follows its own condition. All
+// cases have to agree, so this holds for every input.
+//
+// `distances` has values that are already known to be that far from the entry RSP.
+// `budget` limits the operations in all cases together.
+std::optional<llvm::APInt> caseProvenValue(
+    const llvm::Value* root, const llvm::Value* base, const MergedBranches& merges,
+    const llvm::DenseMap<llvm::Value*, std::optional<std::uint64_t>>& distances,
+    const llvm::Value* entry_rsp, std::size_t budget) {
+  constexpr unsigned max_splits = 12;
+  std::vector<std::pair<const llvm::Value*, llvm::APInt>> assumed;
+  const auto isBit = [](const llvm::Value* value) {
+    const auto* const mask = llvm::dyn_cast<llvm::BinaryOperator>(value);
+    const auto* const bit = mask == nullptr || mask->getOpcode() != llvm::Instruction::And
+                                ? nullptr
+                                : llvm::dyn_cast<llvm::ConstantInt>(mask->getOperand(1));
+    return bit != nullptr && bit->getValue().isPowerOf2();
+  };
+  // Whether two bits are computed in the same way. Code that tests a register
+  // twice has an instruction for each.
+  const auto isSame = [](const auto& self, const llvm::Value* left, const llvm::Value* right,
+                         unsigned depth) -> bool {
+    constexpr unsigned max_depth = 6;
+    if (left == right) {
+      return true;
+    }
+    const auto* const first = llvm::dyn_cast<llvm::Instruction>(left);
+    const auto* const second = llvm::dyn_cast<llvm::Instruction>(right);
+    if (depth == max_depth || first == nullptr || second == nullptr ||
+        first->mayReadOrWriteMemory() || llvm::isa<llvm::PHINode>(first) ||
+        !first->isSameOperationAs(second)) {
+      return false;
+    }
+    for (unsigned index = 0; index < first->getNumOperands(); ++index) {
+      if (!self(self, first->getOperand(index), second->getOperand(index), depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  // The nearest undecided bit that a condition depends on, or the condition.
+  const auto decidingValue = [&](const llvm::Value* condition, const auto& isKnown) {
+    constexpr std::size_t max_values = 1024;
+    std::vector<const llvm::Value*> values{condition};
+    llvm::SmallPtrSet<const llvm::Value*, 32> seen{condition};
+    for (std::size_t index = 0; index < values.size() && values.size() < max_values; ++index) {
+      if (isBit(values[index])) {
+        return values[index];
+      }
+      auto operands = formOperands(values[index]);
+      if (const auto* const select = llvm::dyn_cast<llvm::SelectInst>(values[index])) {
+        operands = {select->getCondition(), select->getTrueValue(), select->getFalseValue()};
+      } else if (const auto merge = merges.find(values[index]); merge != merges.end()) {
+        operands.push_back(merge->second.condition);
+        for (const llvm::Value* arm : llvm::cast<llvm::PHINode>(values[index])->incoming_values()) {
+          operands.push_back(arm);
+        }
+      }
+      for (const llvm::Value* operand : operands) {
+        if (!isKnown(operand) && seen.insert(operand).second) {
+          values.push_back(operand);
+        }
+      }
+    }
+    return condition;
+  };
+  const auto prove = [&](const auto& self, bool expand_bits) -> std::optional<llvm::APInt> {
+    const llvm::Value* undecided = nullptr; // The first one that the result depends on.
+    const llvm::Value* deciding = nullptr;
+    {
+      LinearUnknowns unknowns;
+      std::unordered_map<const llvm::Value*, LinearForm> forms;
+      for (const auto& [value, constant] : assumed) {
+        forms.emplace(value, LinearForm::known(constant));
+      }
+      if (base != nullptr) {
+        forms.emplace(base, unknowns.of(base));
+      }
+      std::vector<const llvm::Value*> stack{root};
+      while (!stack.empty()) {
+        const llvm::Value* const value = stack.back();
+        if (forms.contains(value)) {
+          stack.pop_back();
+          continue;
+        }
+        if (budget == 0) {
+          return std::nullopt;
+        }
+        --budget;
+        if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+          forms.emplace(value, LinearForm::known(constant->getValue()));
+          continue;
+        }
+        if (const auto distance = distances.find(value);
+            distance != distances.end() && distance->second) {
+          LinearForm form = unknowns.of(entry_rsp);
+          form.constant += *distance->second;
+          forms.emplace(value, std::move(form));
+          continue;
+        }
+        const auto merge = merges.find(value);
+        const auto* const select = llvm::dyn_cast<llvm::SelectInst>(value);
+        if (merge != merges.end() || select != nullptr) {
+          const llvm::Value* const condition =
+              select != nullptr ? select->getCondition() : merge->second.condition;
+          const auto decided = forms.find(condition);
+          if (decided == forms.end()) {
+            stack.push_back(condition);
+            continue;
+          }
+          const llvm::Value* source = nullptr;
+          if (!decided->second.isConstant()) {
+            // An unknown, until a case decides it.
+          } else if (const bool taken = !decided->second.constant.isZero(); select != nullptr) {
+            source = taken ? select->getTrueValue() : select->getFalseValue();
+          } else if (llvm::count(merge->second.taken, taken) == 1) {
+            const auto side = llvm::find(merge->second.taken, taken);
+            source = llvm::cast<llvm::PHINode>(value)->getIncomingValue(
+                static_cast<unsigned>(side - merge->second.taken.begin()));
+          }
+          if (source == nullptr) {
+            forms.emplace(value, unknowns.of(value));
+          } else if (const auto known = forms.find(source); known != forms.end()) {
+            LinearForm form = known->second;
+            forms.emplace(value, std::move(form));
+          } else {
+            stack.push_back(source);
+          }
+          continue;
+        }
+        if (isBit(value)) {
+          const auto same = std::find_if(assumed.begin(), assumed.end(), [&](const auto& item) {
+            return isSame(isSame, item.first, value, 0);
+          });
+          if (same != assumed.end()) {
+            forms.emplace(value, LinearForm::known(same->second));
+            continue;
+          }
+        }
+        // What a bit is computed from only matters once the case is decided.
+        const auto operands =
+            isBit(value) && !expand_bits ? std::vector<const llvm::Value*>{} : formOperands(value);
+        bool ready = true;
+        for (const llvm::Value* operand : operands) {
+          if (!forms.contains(operand)) {
+            stack.push_back(operand);
+            ready = false;
+          }
+        }
+        if (ready) {
+          LinearForm form =
+              operands.empty()
+                  ? unknowns.of(value)
+                  : operationForm(*llvm::cast<llvm::Instruction>(value), operands,
+                                  [&](const llvm::Value* used) -> const LinearForm& {
+                                    return forms.at(used);
+                                  },
+                                  unknowns, false, true);
+          forms.emplace(value, std::move(form));
+        }
+      }
+      LinearForm result = std::move(forms.at(root));
+      if (base != nullptr) {
+        result.add(unknowns.of(base), llvm::APInt::getAllOnes(result.width()));
+      }
+      bool has_bits = false;
+      for (const llvm::Value* source : unknowns.sources(result)) {
+        has_bits |= isBit(source);
+        if (undecided != nullptr) {
+          continue;
+        }
+        if (const auto* const select = llvm::dyn_cast<llvm::SelectInst>(source)) {
+          undecided = select->getCondition();
+        } else if (const auto merge = merges.find(source); merge != merges.end()) {
+          undecided = merge->second.condition;
+        }
+      }
+      if (auto constant = unknowns.constantValue(result)) {
+        return constant;
+      }
+      if (has_bits && !expand_bits) {
+        return self(self, true);
+      }
+      if (undecided == nullptr || assumed.size() == max_splits) {
+        return std::nullopt;
+      }
+      deciding = decidingValue(undecided, [&](const llvm::Value* value) {
+        const auto form = forms.find(value);
+        return llvm::isa<llvm::ConstantInt>(value) ||
+               (form != forms.end() && form->second.isConstant());
+      });
+    }
+    llvm::APInt low(deciding->getType()->getIntegerBitWidth(), 0);
+    llvm::APInt high(low.getBitWidth(), 1);
+    if (isBit(deciding)) {
+      high = llvm::cast<llvm::ConstantInt>(
+                 llvm::cast<llvm::Instruction>(deciding)->getOperand(1))->getValue();
+    }
+    std::optional<llvm::APInt> result;
+    for (const llvm::APInt& constant : {low, high}) {
+      assumed.emplace_back(deciding, constant);
+      auto value = self(self, false);
+      assumed.pop_back();
+      if (!value || (result && *result != *value)) {
+        return std::nullopt;
+      }
+      result = std::move(value);
+    }
+    return result;
+  };
+  return root->getType()->isIntegerTy() ? prove(prove, false) : std::nullopt;
+}
+
 // The forms that mergedValues() found with every choice left unknown. Calls can
 // share them while no instruction they have seen is changed or deleted.
 struct MergedForms {
@@ -1948,25 +2414,8 @@ std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
           node.choice = *choice;
         }
       }
-    } else if (const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value);
-               instruction != nullptr &&
-               (address || !instruction->hasPoisonGeneratingFlags())) {
-      const auto* const intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(instruction);
-      if (intrinsic != nullptr ? intrinsic->getIntrinsicID() == llvm::Intrinsic::fshl ||
-                                     intrinsic->getIntrinsicID() == llvm::Intrinsic::fshr ||
-                                     intrinsic->getIntrinsicID() == llvm::Intrinsic::ctpop
-                               : instruction->isBinaryOp() ||
-                                     llvm::isa<llvm::ZExtInst, llvm::SExtInst, llvm::TruncInst,
-                                               llvm::ICmpInst>(instruction)) {
-        const unsigned count =
-            intrinsic != nullptr ? intrinsic->arg_size() : instruction->getNumOperands();
-        for (unsigned index = 0; index < count; ++index) {
-          operands.push_back(instruction->getOperand(index));
-        }
-        if (!operands.front()->getType()->isIntegerTy()) { // Pointer comparison.
-          operands.clear();
-        }
-      }
+    } else {
+      operands = formOperands(value, address);
     }
     if (!expanded && !operands.empty()) {
       stack.push_back({value, true});
@@ -1991,34 +2440,18 @@ std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
     if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(node.value)) {
       return LinearForm::known(constant->getValue());
     }
-    std::optional<LinearForm> form;
-    if (!node.operands.empty() && !llvm::isa<llvm::SelectInst>(node.value)) {
-      const auto& instruction = *llvm::cast<llvm::Instruction>(node.value);
-      // Sums can do without the high bits of a zero extension, these cannot.
-      const unsigned opcode = instruction.getOpcode();
-      const bool needs_high_bits =
-          opcode == llvm::Instruction::And || opcode == llvm::Instruction::Or ||
-          opcode == llvm::Instruction::Xor || opcode == llvm::Instruction::Shl;
-      std::array<LinearForm, 2> extended;
-      std::vector<const LinearForm*> operands;
-      for (const std::size_t operand : node.operands) {
-        operands.push_back(computed[operand]);
-        if (!needs_high_bits || operands.back()->exact == operands.back()->width() ||
-            !llvm::isa<llvm::ZExtInst>(nodes[operand].value)) {
-          continue;
-        }
-        const LinearForm& narrow = *computed[nodes[operand].operands.front()];
-        if (narrow.exact == narrow.width()) {
-          LinearForm& wide = extended[operands.size() - 1];
-          wide = unknowns.extend(narrow, operands.back()->width());
-          operands.back() = &wide;
-        }
-      }
-      form = linearOperation(instruction, operands, unknowns);
+    if (node.operands.empty() || llvm::isa<llvm::SelectInst>(node.value)) {
+      return unknowns.of(node.value);
     }
-    constexpr std::size_t max_terms = 64;
-    return form && form->terms.size() <= max_terms ? unknowns.canonical(std::move(*form))
-                                                   : unknowns.of(node.value);
+    std::vector<const llvm::Value*> operands;
+    for (const std::size_t operand : node.operands) {
+      operands.push_back(nodes[operand].value);
+    }
+    return operationForm(*llvm::cast<llvm::Instruction>(node.value), operands,
+                         [&](const llvm::Value* value) -> const LinearForm& {
+                           return *computed[node_of.at(value)];
+                         },
+                         unknowns, address);
   };
   // Round 0 leaves every choice unknown: most values do not depend on any.
   for (std::size_t round = 0; round <= assignments; ++round) {
@@ -2080,6 +2513,213 @@ std::optional<std::vector<llvm::APInt>> mergedValues(const llvm::Value* root,
     }
   }
   return results;
+}
+
+// The one value that junk built from sums and bitwise operations always has.
+// mergedValues() cannot cancel these when constants with mixed bits are masked
+// between the sums. Here a few values near `root` count as unknown, and the rest
+// is computed from the lowest bit up for every choice of their bits, with every
+// set of carries that the lower bits can leave. Bits of a sum depend on nothing
+// else, so this covers all inputs.
+std::optional<llvm::APInt> carryProvenValue(const llvm::Value* root) {
+  constexpr std::size_t max_nodes = 512;
+  constexpr std::size_t max_unknowns = 3;
+  constexpr std::size_t max_states = 64;
+  std::size_t budget = std::size_t{1} << 22; // Operations on single bits.
+  const auto isStep = [](const llvm::Value* value) {
+    const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value);
+    if (instruction == nullptr || !instruction->getType()->isIntegerTy() ||
+        instruction->hasPoisonGeneratingFlags()) {
+      return false;
+    }
+    switch (instruction->getOpcode()) {
+    case llvm::Instruction::Add:
+    case llvm::Instruction::Sub:
+    case llvm::Instruction::And:
+    case llvm::Instruction::Or:
+    case llvm::Instruction::Xor:
+    case llvm::Instruction::Trunc:
+    case llvm::Instruction::ZExt:
+      return true;
+    default:
+      return false;
+    }
+  };
+  if (!isStep(root)) {
+    return std::nullopt;
+  }
+  std::vector<const llvm::Value*> nearest{root};
+  llvm::SmallPtrSet<const llvm::Value*, 32> near_values{root};
+  for (std::size_t index = 0; index < nearest.size() && nearest.size() < max_nodes; ++index) {
+    if (isStep(nearest[index])) {
+      for (const llvm::Value* operand :
+           llvm::cast<llvm::Instruction>(nearest[index])->operand_values()) {
+        if (!llvm::isa<llvm::ConstantInt>(operand) && near_values.insert(operand).second) {
+          nearest.push_back(operand);
+        }
+      }
+    }
+  }
+  struct Operand {
+    std::size_t node = 0;
+    const llvm::APInt* constant = nullptr; // Instead of a node.
+  };
+  struct Node {
+    const llvm::Value* value;
+    unsigned width;
+    unsigned opcode = 0; // None for a value that is always unknown.
+    std::array<Operand, 2> operands{};
+    bool computed = false;
+  };
+  std::vector<Node> nodes; // Operands precede their users.
+  llvm::DenseMap<const llvm::Value*, std::size_t> node_of;
+  std::vector<std::pair<const llvm::Value*, bool>> stack{{root, false}};
+  while (!stack.empty()) {
+    const auto [value, expanded] = stack.back();
+    stack.pop_back();
+    if (node_of.contains(value)) {
+      continue;
+    }
+    Node node{value, value->getType()->getIntegerBitWidth()};
+    const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value);
+    if (isStep(value) && llvm::all_of(instruction->operand_values(), [&](const auto* operand) {
+          return llvm::isa<llvm::ConstantInt>(operand) || near_values.contains(operand);
+        })) {
+      if (!expanded) {
+        stack.push_back({value, true});
+        for (const llvm::Value* operand : instruction->operand_values()) {
+          if (!llvm::isa<llvm::ConstantInt>(operand)) {
+            stack.push_back({operand, false});
+          }
+        }
+        continue;
+      }
+      node.opcode = instruction->getOpcode();
+      for (unsigned index = 0; index < instruction->getNumOperands(); ++index) {
+        const llvm::Value* const operand = instruction->getOperand(index);
+        if (const auto* const constant = llvm::dyn_cast<llvm::ConstantInt>(operand)) {
+          node.operands[index].constant = &constant->getValue();
+        } else {
+          node.operands[index].node = node_of.at(operand);
+        }
+      }
+    }
+    node_of.try_emplace(value, nodes.size());
+    nodes.push_back(node);
+  }
+
+  using Carries = std::vector<bool>; // By node.
+  const auto prove = [&](const std::vector<std::size_t>& unknowns) -> std::optional<llvm::APInt> {
+    llvm::APInt result(nodes.back().width, 0);
+    Carries initial(nodes.size());
+    std::vector<std::size_t> steps;
+    for (std::size_t index = 0; index < nodes.size(); ++index) {
+      if (nodes[index].computed) {
+        steps.push_back(index);
+        initial[index] = nodes[index].opcode == llvm::Instruction::Sub;
+      }
+    }
+    std::set<Carries> states{std::move(initial)};
+    std::vector<bool> bits(nodes.size());
+    for (unsigned bit = 0; bit < result.getBitWidth(); ++bit) {
+      std::optional<bool> known;
+      std::set<Carries> next;
+      for (const Carries& state : states) {
+        for (unsigned choice = 0; choice < 1U << unknowns.size(); ++choice) {
+          if (budget < steps.size()) {
+            return std::nullopt;
+          }
+          budget -= steps.size();
+          for (std::size_t index = 0; index < unknowns.size(); ++index) {
+            const std::size_t unknown = unknowns[index];
+            bits[unknown] = bit < nodes[unknown].width && (choice >> index & 1) != 0;
+          }
+          Carries carries = state;
+          for (const std::size_t index : steps) {
+            const Node& node = nodes[index];
+            const auto read = [&](const Operand& operand) {
+              return operand.constant != nullptr
+                         ? bit < operand.constant->getBitWidth() && (*operand.constant)[bit]
+                         : bits[operand.node];
+            };
+            if (bit >= node.width) {
+              bits[index] = false;
+              carries[index] = false;
+              continue;
+            }
+            const bool left = read(node.operands[0]);
+            bool right = read(node.operands[1]);
+            switch (node.opcode) {
+            case llvm::Instruction::And:
+              bits[index] = left && right;
+              break;
+            case llvm::Instruction::Or:
+              bits[index] = left || right;
+              break;
+            case llvm::Instruction::Xor:
+              bits[index] = left != right;
+              break;
+            case llvm::Instruction::Add:
+            case llvm::Instruction::Sub: { // a - b = a + ~b + 1
+              right = right != (node.opcode == llvm::Instruction::Sub);
+              const unsigned sum = unsigned{left} + unsigned{right} + unsigned{carries[index]};
+              bits[index] = (sum & 1) != 0;
+              carries[index] = sum > 1;
+              break;
+            }
+            default: // An extension or truncation.
+              bits[index] = left;
+              break;
+            }
+          }
+          if (known.value_or(bits.back()) != bits.back()) {
+            return std::nullopt;
+          }
+          known = bits.back();
+          next.insert(std::move(carries));
+          if (next.size() > max_states) {
+            return std::nullopt;
+          }
+        }
+      }
+      result.setBitVal(bit, *known);
+      states = std::move(next);
+    }
+    return result;
+  };
+
+  // Looks further back one operation at a time, always at the last one computed.
+  std::set<std::size_t> open{nodes.size() - 1};
+  std::vector<std::size_t> unknowns; // Always unknown.
+  while (!open.empty() && budget != 0) {
+    const std::size_t index = *open.rbegin();
+    open.erase(index);
+    Node& node = nodes[index];
+    if (node.opcode == 0) {
+      unknowns.push_back(index);
+      if (unknowns.size() > max_unknowns) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    node.computed = true;
+    for (const Operand& operand : node.operands) {
+      const bool used = operand.constant == nullptr &&
+                        (&operand == node.operands.data() ||
+                         llvm::isa<llvm::BinaryOperator>(node.value));
+      if (used) {
+        open.insert(operand.node);
+      }
+    }
+    if (open.size() + unknowns.size() <= max_unknowns) {
+      std::vector<std::size_t> free = unknowns;
+      free.insert(free.end(), open.begin(), open.end());
+      if (auto result = prove(free)) {
+        return result;
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 struct BoundNode {
@@ -4741,6 +5381,9 @@ public:
     std::uint64_t offset = 0;
     unsigned size = 0;
     llvm::Value* value = nullptr;
+    // For a slot that a VM encrypts for a while: the last value before that, if
+    // `value` is another one.
+    llvm::Value* clean = nullptr;
   };
   struct Snapshot {
     std::array<llvm::Value*, registerNames.size()> registers{};
@@ -4989,7 +5632,12 @@ public:
   // Arm merging (ADR 0013): a compare-exchange on an unmodified image location
   // may assume the initial value it compares with, checked at runtime, and a
   // store to one of a few addresses forgets only those.
-  void mergeArms() { merging_arms_ = true; }
+  // With `follow_slots`, also proves values per side of the merged branches, and
+  // keeps what private slots can hold after a write to one of several.
+  void mergeArms(bool follow_slots) {
+    merging_arms_ = true;
+    following_slots_ = follow_slots;
+  }
 
   // The flag that decides `target` on this path (ADR 0013).
   std::optional<DecidingBit> decidingBit(llvm::Value* target) {
@@ -5047,13 +5695,168 @@ public:
     }
   }
 
-  // The union of the values' finite sets as metadata, empty when not finite.
-  llvm::MDNode* possibleValues(const std::vector<llvm::Value*>& values) {
+  // The value of an expression when `source` is `constant`, if nothing else matters.
+  std::optional<llvm::APInt> valueWhen(const llvm::Value* value, const llvm::Value* source,
+                                       const llvm::APInt& constant) const {
+    const auto evaluate = [&](const auto& self, const llvm::Value* item,
+                              unsigned depth) -> llvm::Constant* {
+      if (item == source) {
+        return llvm::ConstantInt::get(builder_.getContext(), constant);
+      }
+      if (auto* const known = llvm::dyn_cast<llvm::ConstantInt>(item)) {
+        return const_cast<llvm::ConstantInt*>(known);
+      }
+      const auto operands = formOperands(item);
+      if (operands.empty() || depth == 12) {
+        return nullptr;
+      }
+      std::vector<llvm::Constant*> constants;
+      for (const llvm::Value* operand : operands) {
+        constants.push_back(self(self, operand, depth + 1));
+        if (constants.back() == nullptr) {
+          return nullptr;
+        }
+      }
+      return llvm::ConstantFoldInstOperands(
+          const_cast<llvm::Instruction*>(llvm::cast<llvm::Instruction>(item)), constants,
+          module_.getDataLayout());
+    };
+    const auto* const result =
+        llvm::dyn_cast_or_null<llvm::ConstantInt>(evaluate(evaluate, value, 0));
+    return result == nullptr ? std::nullopt : std::optional(result->getValue());
+  }
+
+  // A value that must be one constant when a condition is `taken`.
+  std::optional<std::pair<const llvm::Value*, llvm::APInt>> impliedValue(
+      const llvm::Value* condition, bool taken) const {
+    const llvm::Value* value = condition;
+    llvm::APInt constant(1, taken ? 1 : 0);
+    while (const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
+      const llvm::Value* const operand = instruction->getOperand(0);
+      if (const auto* const extension = llvm::dyn_cast<llvm::ZExtInst>(instruction)) {
+        const unsigned width = extension->getSrcTy()->getIntegerBitWidth();
+        if (constant.getActiveBits() > width) {
+          break;
+        }
+        constant = constant.trunc(width);
+        value = operand;
+        continue;
+      }
+      if (llvm::isa<llvm::TruncInst>(instruction)) {
+        const llvm::KnownBits known = llvm::computeKnownBits(operand, module_.getDataLayout());
+        if (known.countMaxActiveBits() > constant.getBitWidth()) {
+          break;
+        }
+        constant = constant.zext(known.getBitWidth());
+        value = operand;
+        continue;
+      }
+      const auto* const other = instruction->getNumOperands() == 2
+                                    ? llvm::dyn_cast<llvm::ConstantInt>(instruction->getOperand(1))
+                                    : nullptr;
+      if (other == nullptr) {
+        break;
+      }
+      if (const auto* const compare = llvm::dyn_cast<llvm::ICmpInst>(instruction)) {
+        if (!compare->isEquality()) {
+          break;
+        }
+        const bool equal =
+            (compare->getPredicate() == llvm::CmpInst::ICMP_EQ) == constant.isOne();
+        constant = other->getValue();
+        if (!equal) {
+          // Not one of only two values: it is the other one.
+          const llvm::KnownBits known = llvm::computeKnownBits(operand, module_.getDataLayout());
+          const llvm::APInt unknown = ~(known.Zero | known.One);
+          if (unknown.popcount() != 1 || (constant & ~unknown) != known.One) {
+            break;
+          }
+          constant ^= unknown;
+        }
+      } else if (instruction->getOpcode() == llvm::Instruction::Xor) {
+        constant ^= other->getValue();
+      } else if (instruction->getOpcode() == llvm::Instruction::Sub) {
+        constant += other->getValue();
+      } else if (instruction->getOpcode() == llvm::Instruction::Add) {
+        constant -= other->getValue();
+      } else {
+        break;
+      }
+      value = operand;
+    }
+    if (value == condition) {
+      return std::nullopt;
+    }
+    return std::pair{value, constant};
+  }
+
+  // The arm that a value has when `source` is `constant`.
+  const llvm::Value* armWhen(const llvm::Value* value, const llvm::Value* source,
+                             const llvm::APInt& constant) const {
+    constexpr unsigned max_arms = 16;
+    for (unsigned arm = 0; arm < max_arms; ++arm) {
+      if (const auto* const select = llvm::dyn_cast<llvm::SelectInst>(value)) {
+        const auto taken = valueWhen(select->getCondition(), source, constant);
+        if (!taken) {
+          break;
+        }
+        value = taken->isOne() ? select->getTrueValue() : select->getFalseValue();
+        continue;
+      }
+      const auto merge = merged_branches_.find(value);
+      const auto taken = merge == merged_branches_.end()
+                             ? std::nullopt
+                             : valueWhen(merge->second.condition, source, constant);
+      if (!taken) {
+        break;
+      }
+      const auto& sides = merge->second.taken;
+      const auto side = std::find(sides.begin(), sides.end(), taken->isOne());
+      if (side == sides.end()) {
+        break;
+      }
+      value = llvm::cast<llvm::PHINode>(value)->getIncomingValue(
+          static_cast<unsigned>(side - sides.begin()));
+    }
+    return value;
+  }
+
+  // Every value a merge can have, or nothing when there are too many. The side of
+  // `condition` that a value comes from excludes some: after `if (x == 0) x = -1`,
+  // x is not 0.
+  std::vector<llvm::APInt> possibleValues(const std::vector<llvm::Value*>& values,
+                                          const std::vector<bool>& taken,
+                                          const llvm::Value* condition) {
     std::vector<llvm::APInt> possible;
-    for (const llvm::Value* value : values) {
-      const auto arm = provenValues(value);
+    for (std::size_t index = 0; index < values.size(); ++index) {
+      const llvm::Value* value = values[index];
+      if (!following_slots_) {
+        const auto arm = provenValues(value);
+        if (!arm) {
+          return {};
+        }
+        possible.insert(possible.end(), arm->begin(), arm->end());
+        continue;
+      }
+      if (condition != nullptr) {
+        if (const auto implied = impliedValue(condition, taken[index])) {
+          value = armWhen(value, implied->first, implied->second);
+        }
+      }
+      auto arm = mergedValues(value, false, nullptr, &merged_forms_);
       if (!arm) {
-        return llvm::MDNode::get(builder_.getContext(), {});
+        const llvm::KnownBits known = llvm::computeKnownBits(value, module_.getDataLayout());
+        const llvm::APInt unknown = ~(known.Zero | known.One);
+        if (unknown.popcount() != 1) {
+          return {};
+        }
+        arm.emplace({known.One, known.One | unknown});
+      }
+      if (condition != nullptr) {
+        std::erase_if(*arm, [&](const llvm::APInt& constant) {
+          const auto side = valueWhen(condition, value, constant);
+          return side && side->isOne() != taken[index];
+        });
       }
       possible.insert(possible.end(), arm->begin(), arm->end());
     }
@@ -5061,12 +5864,7 @@ public:
     if (possible.size() > 16) {
       possible.clear();
     }
-    std::vector<llvm::Metadata*> operands;
-    for (const llvm::APInt& item : possible) {
-      operands.push_back(llvm::ConstantAsMetadata::get(
-          llvm::ConstantInt::get(builder_.getContext(), item)));
-    }
-    return llvm::MDNode::get(builder_.getContext(), operands);
+    return possible;
   }
 
   template <typename State, typename Visitor>
@@ -5286,7 +6084,19 @@ public:
 
   std::optional<std::vector<llvm::APInt>> provenValues(const llvm::Value* value,
                                                        const llvm::Value* base = nullptr) {
-    return mergedValues(value, false, base, &merged_forms_);
+    auto values = mergedValues(value, false, base, &merged_forms_);
+    if (!values && following_slots_) {
+      if (auto known = caseProvenValue(value, base, merged_branches_, stack_offsets_, entry_rsp_,
+                                       std::size_t{1} << 20)) {
+        values.emplace(1, std::move(*known));
+      }
+    }
+    if (!values && base == nullptr) {
+      if (auto known = carryProvenValue(value)) {
+        values.emplace(1, std::move(*known));
+      }
+    }
+    return values;
   }
 
   // Finite values of an address, also through merged arms while merging.
@@ -5347,6 +6157,10 @@ public:
     const std::size_t count = arrivals.size();
     const bool one_per_arm = count == 2 && arrivals[0].taken != arrivals[1].taken;
     std::vector<llvm::Value*> values(count);
+    std::vector<bool> taken;
+    for (const Arrival& arrival : arrivals) {
+      taken.push_back(arrival.taken);
+    }
     const auto combine = [&]() -> llvm::Value* {
       if (std::find(values.begin(), values.end(), nullptr) != values.end()) {
         return nullptr;
@@ -5361,13 +6175,27 @@ public:
         return builder_.CreateSelect(condition, values[arrivals[0].taken ? 0 : 1],
                                      values[arrivals[0].taken ? 1 : 0], "merge.constant");
       }
+      const auto possible = possibleValues(values, taken, condition);
+      if (following_slots_ && possible.size() == 1) {
+        return llvm::ConstantInt::get(builder_.getContext(), possible.front());
+      }
       builder_.SetInsertPoint(join, join->begin());
       llvm::PHINode* const phi = builder_.CreatePHI(
           values.front()->getType(), static_cast<unsigned>(count), "merge");
       for (std::size_t index = 0; index < count; ++index) {
         phi->addIncoming(values[index], arrivals[index].block);
       }
-      phi->setMetadata(kMergePhi, possibleValues(values));
+      std::vector<llvm::Metadata*> operands;
+      for (const llvm::APInt& item : possible) {
+        operands.push_back(llvm::ConstantAsMetadata::get(
+            llvm::ConstantInt::get(builder_.getContext(), item)));
+      }
+      phi->setMetadata(kMergePhi, llvm::MDNode::get(builder_.getContext(), operands));
+      if (condition != nullptr) {
+        MergedBranch& branch = merged_branches_[phi];
+        branch.condition = condition;
+        branch.taken = taken;
+      }
       // A constant from one arm stays recoverable even if the other varies.
       for (std::size_t index = 0; one_per_arm && index < count; ++index) {
         if (llvm::isa<llvm::ConstantInt>(values[index])) {
@@ -5414,9 +6242,10 @@ public:
       result.private_image_unknown |= arrival.state.private_image_unknown;
     }
 
-    using FactKey = std::tuple<llvm::Value*, std::uint64_t, unsigned, llvm::Value*>;
+    using FactKey =
+        std::tuple<llvm::Value*, std::uint64_t, unsigned, llvm::Value*, llvm::Value*>;
     const auto keyOf = [](const MemoryFact& fact) {
-      return FactKey{fact.base, fact.offset, fact.size, fact.value};
+      return FactKey{fact.base, fact.offset, fact.size, fact.value, fact.clean};
     };
     std::map<FactKey, std::size_t> seen;
     for (const Arrival& arrival : arrivals) {
@@ -5492,6 +6321,22 @@ public:
               values[index] = bytesOf(covering[index]->value, first(index), size);
             }
             merged.value = combine();
+          }
+          const auto cleanValue = [&](const MemoryFact& fact) {
+            return fact.offset != start || fact.size != size ? nullptr
+                   : fact.clean != nullptr                  ? fact.clean
+                                                            : fact.value;
+          };
+          llvm::Value* const clean = cleanValue(*covering[0]);
+          if (following_slots_ && clean != merged.value &&
+              std::all_of(covering.begin(), covering.end(),
+                          [&](const MemoryFact* fact) { return cleanValue(*fact) == clean; })) {
+            merged.clean = clean;
+            // A slot that only one side decrypts is clean again from here on.
+            if (llvm::Value* const restored = restoredValue(merged.value, clean, join)) {
+              merged.value = restored;
+              merged.clean = nullptr;
+            }
           }
         }
         result.memory_facts.push_back(merged);
@@ -6223,6 +7068,30 @@ private:
     return covered == size ? composed : nullptr;
   }
 
+  // A read of one of a few cells whose values are all known.
+  llvm::Value* slotExpectation(llvm::Value* location, RegisterWidth width) {
+    if (!following_slots_ || canonicalAddress(location).first == nullptr ||
+        entryStackBase(canonicalAddress(location).first)) {
+      return nullptr;
+    }
+    const auto addresses = addressValues(location);
+    if (!addresses || addresses->empty()) {
+      return nullptr;
+    }
+    llvm::Value* result = nullptr;
+    for (const llvm::APInt& address : *addresses) {
+      llvm::Value* const cell = builder_.getInt64(address.getZExtValue());
+      llvm::Value* const value = memoryExpectation(cell, width, true);
+      if (value == nullptr) {
+        return nullptr;
+      }
+      result = result == nullptr ? value
+                                 : builder_.CreateSelect(builder_.CreateICmpEQ(location, cell),
+                                                         value, result, "slot.read");
+    }
+    return result;
+  }
+
   // Whether `base` is the entry RSP plus bounded alignment slack. A reloaded
   // RSP after a runtime join is a different value and does not qualify.
   bool entryStackBase(llvm::Value* base) {
@@ -6295,18 +7164,74 @@ private:
                      section.name) != options_.private_sections.end();
   }
 
+  // `clean` plus a constant, computed at the end of `block`, when that is what a
+  // slot's value always is. Later proofs then start from there.
+  llvm::Value* restoredValue(const llvm::Value* value, llvm::Value* clean,
+                             llvm::BasicBlock* block) {
+    if (!dependsOn(value, clean)) {
+      return nullptr;
+    }
+    const auto distance = caseProvenValue(value, clean, merged_branches_, stack_offsets_,
+                                          entry_rsp_, std::size_t{1} << 16);
+    if (!distance) {
+      return nullptr;
+    }
+    if (distance->isZero()) {
+      return clean;
+    }
+    builder_.SetInsertPoint(block);
+    return builder_.CreateAdd(clean, builder_.getInt(*distance));
+  }
+
+  // Whether an expression uses `source`, also through merged arms.
+  bool dependsOn(const llvm::Value* value, const llvm::Value* source) const {
+    constexpr std::size_t max_values = 8192;
+    if (source == nullptr || value == source || value->getType() != source->getType()) {
+      return false;
+    }
+    std::vector<const llvm::Value*> values{value};
+    llvm::SmallPtrSet<const llvm::Value*, 32> seen{value};
+    for (std::size_t index = 0; index < values.size() && values.size() < max_values; ++index) {
+      const auto* const instruction = llvm::dyn_cast<llvm::Instruction>(values[index]);
+      if (instruction == nullptr ||
+          (llvm::isa<llvm::PHINode>(instruction) && !merged_branches_.contains(instruction))) {
+        continue;
+      }
+      for (const llvm::Value* operand : instruction->operand_values()) {
+        if (operand == source) {
+          return true;
+        }
+        if (llvm::isa<llvm::Instruction>(operand) && seen.insert(operand).second) {
+          values.push_back(operand);
+        }
+      }
+    }
+    return false;
+  }
+
   // Records a write; bytes of older same-base facts outside it stay known.
   // Other bases survive only when related-root envelopes prove disjointness or
   // the caller asserted it.
-  void recordMemory(llvm::Value* location, unsigned size, llvm::Value* value) {
+  void recordMemory(llvm::Value* location, unsigned size, llvm::Value* value,
+                    bool simplify = true) {
     if (!track_memory_facts_) {
       return;
     }
     const auto [base, offset] = canonicalAddress(location);
     if (merging_arms_ && base != nullptr && !entryStackBase(base)) {
       if (const auto addresses = addressValues(location); addresses && !addresses->empty()) {
+        // Each cell keeps its value unless this is its address.
         for (const llvm::APInt& address : *addresses) {
-          recordMemory(builder_.getInt64(address.getZExtValue()), size, nullptr);
+          llvm::Value* const cell = builder_.getInt64(address.getZExtValue());
+          llvm::Value* const old =
+              following_slots_ && value != nullptr && size <= 8
+                  ? memoryExpectation(cell, static_cast<RegisterWidth>(size * 8), true)
+                  : nullptr;
+          recordMemory(cell, size,
+                       old == nullptr ? nullptr
+                                      : builder_.CreateSelect(builder_.CreateICmpEQ(location, cell),
+                                                              value, old, "slot.write"),
+                       false);
         }
         return;
       }
@@ -6319,7 +7244,25 @@ private:
       }
       current_.private_image_unknown = true;
     }
-    if (merging_arms_ && base == nullptr && value != nullptr &&
+    llvm::Value* clean = nullptr;
+    if (following_slots_ && base == nullptr && value != nullptr &&
+        !llvm::isa<llvm::ConstantInt>(value)) {
+      const auto fact = std::find_if(
+          current_.memory_facts.begin(), current_.memory_facts.end(), [&](const MemoryFact& known) {
+            return known.base == nullptr && known.offset == offset && known.size == size;
+          });
+      if (fact != current_.memory_facts.end()) {
+        clean = fact->clean != nullptr ? fact->clean : fact->value;
+        if (!dependsOn(value, clean)) {
+          clean = nullptr;
+        } else if (llvm::Value* const restored =
+                       restoredValue(value, clean, builder_.GetInsertBlock())) {
+          value = restored;
+          clean = nullptr;
+        }
+      }
+    }
+    if (merging_arms_ && simplify && base == nullptr && value != nullptr &&
         !llvm::isa<llvm::ConstantInt>(value)) {
       // Interpreter state such as a rolling key: proven once here, instead of
       // through an expression that grows with every round.
@@ -6359,7 +7302,7 @@ private:
         slice(fact, static_cast<unsigned>(end), fact.size - static_cast<unsigned>(end));
       }
     }
-    kept.push_back({base, offset, size, value});
+    kept.push_back({base, offset, size, value, clean});
     if (base == nullptr) {
       absolute_writes_.emplace_back(offset, size);
       if (track_memory_use_) {
@@ -6591,6 +7534,9 @@ private:
     if (speculate && options_.mode == LiftMode::Static) {
       if (llvm::Value* expected = memoryExpectation(address, width, true)) {
         hints_.load(expected, address, size, speculative_image_);
+        return expected;
+      }
+      if (llvm::Value* expected = slotExpectation(address, width)) {
         return expected;
       }
     }
@@ -7318,6 +8264,7 @@ private:
   // Lifting only adds instructions, so these stay valid until it is finished.
   MergedForms merged_forms_;
   ProjectionRoots projection_roots_;
+  MergedBranches merged_branches_;
   // What provenStackAddress() found for the root of an address.
   llvm::DenseMap<llvm::Value*, std::optional<std::uint64_t>> stack_offsets_;
   std::map<std::tuple<llvm::Value*, std::uint64_t, std::uint64_t>,
@@ -7327,6 +8274,7 @@ private:
   std::uint64_t* expansion_bytes_ = nullptr;
   bool track_memory_facts_ = false;
   bool merging_arms_ = false;
+  bool following_slots_ = false;
   RegisterUse use_;
   bool track_memory_use_ = false;
   bool remember_loads_ = false;
@@ -10606,6 +11554,9 @@ struct VmBranches {
   // between the first pass and the others lead to the same one, and each can
   // leave another slot encrypted for it to decrypt.
   bool late_headers = false;
+  // Follow what slots hold through merged branches. The results are larger where
+  // the optimizer could have resolved the plain writes.
+  bool follow_slots = false;
 };
 
 Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits limits,
@@ -10632,7 +11583,7 @@ Result<EmittedIr> emitPathsAttempt(const PeImage& image, Va entry, LiftLimits li
   }
   lifter.captureEntryStack();
   if (merge_arms) {
-    lifter.mergeArms();
+    lifter.mergeArms(vm_branches != nullptr && vm_branches->follow_slots);
   }
 
   constexpr std::size_t no_history = std::numeric_limits<std::size_t>::max();
@@ -12930,7 +13881,7 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
       }
       return std::nullopt;
     };
-    const auto merge_loops = [&] {
+    const auto merge_branches = [&] {
       auto looping = close_merged();
       if (!vm_branches.loops.empty() && !(looping && complete(*looping))) {
         looping.reset();
@@ -12938,6 +13889,22 @@ Result<EmittedIr> IrEmitter::emitPaths(const PeImage& image, Va entry,
         vm_branches.late_headers = true;
         looping = close_merged();
       }
+      return looping;
+    };
+    const auto merge_loops = [&] {
+      const auto known_loops = vm_branches.loops;
+      auto looping = merge_branches();
+      if (looping && complete(*looping)) {
+        return looping;
+      }
+      auto found_loops = std::exchange(vm_branches.loops, known_loops);
+      vm_branches.late_headers = false;
+      vm_branches.follow_slots = true;
+      if (auto following = merge_branches(); following && complete(*following)) {
+        return following;
+      }
+      vm_branches.follow_slots = false;
+      vm_branches.loops = std::move(found_loops);
       return looping;
     };
     const bool loops_known = !vm_branches.loops.empty();

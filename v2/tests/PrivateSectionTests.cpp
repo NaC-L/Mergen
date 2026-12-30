@@ -713,6 +713,227 @@ bool testEncryptedStackAddress() {
          check(test, lifted.value(), image, true);
 }
 
+// A jump through a cell that was written at cell - step + (((x + step) ^ x) & 0xff).
+// That is the cell itself for a step of 0x80. A smaller step can carry into the
+// bits above it, so for some x the write goes elsewhere.
+bool testCarryJunkAddress(std::uint8_t step) {
+  constexpr std::uint32_t cell = 0x40;
+  const bool always = step == 0x80;
+  const Image image;
+  Bytes code = {0x4b, 0x8d, 0x04, 0x08,             // lea rax,[r8+r9]
+                0x4c, 0x8d, 0x90, step, 0, 0, 0,    // lea r10,[rax+step]
+                0x49, 0x31, 0xc2,                   // xor r10,rax
+                0x45, 0x0f, 0xb6, 0xd2,             // movzx r10d,r10b
+                0x49, 0xbb};                        // mov r11,cell-step
+  const auto immediate = [&](std::uint64_t value) {
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>(value >> (8 * byte)));
+    }
+  };
+  immediate(image.data(cell) - step);
+  code.insert(code.end(), {0x4d, 0x01, 0xda,  // add r10,r11
+                           0x48, 0xb8});      // mov rax,target
+  const std::uint64_t target = image.base() + kSectionRva + code.size() + 17;
+  immediate(target);
+  code.insert(code.end(), {0x49, 0x89, 0x02});        // mov [r10],rax
+  relative(code, {0xff, 0x25}, cell);                 // jmp [cell]
+  code.insert(code.end(), {0x8d, 0x04, 0x11, 0xc3});  // target: lea eax,[rcx+rdx]; ret
+  LiftRequest request = makeRequest(code, image.base());
+  request.options.live = {};
+  const auto lifted = LiftService{}.lift(std::move(request));
+  if (!lifted) { // The cell's own bytes, one of two targets then, are no code address.
+    return expect(!always, "a jump through a junk address lifts");
+  }
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  const Bytes data = initialData();
+  std::uint64_t original = 0;
+  std::memcpy(&original, data.data() + cell, sizeof(original));
+  bool ok = true;
+  for (const std::uint64_t x : {0x0ULL, 0x3fULL, 0x40ULL, 0x80ULL, 0xffffffffffffffffULL}) {
+    std::memcpy(image.memory.get() + kDataRva, data.data(), data.size());
+    alignas(16) std::array<std::uint8_t, 256> stack{};
+    GuestCpuStateV1 state{};
+    GuestMemoryV1 memory{};
+    state.gpr[1] = 5;
+    state.gpr[2] = 7;
+    state.gpr[4] = reinterpret_cast<std::uintptr_t>(stack.data() + 128);
+    state.gpr[8] = x - 3;
+    state.gpr[9] = 3;
+    state.rflags = 2;
+    const auto exit = static_cast<LiftExitCode>(compiled->function(&state, &memory));
+    if (always) {
+      ok &= expect(exit == LiftExitCode::ReturnPending && state.gpr[0] == 12,
+                   "junk that always cancels does not hide an address");
+    } else {
+      const bool written = (x & step) == 0;
+      ok &= expect(exit != LiftExitCode::ReturnPending &&
+                       state.rip == (written ? target : original),
+                   "junk that cancels for some inputs only is not a constant");
+    }
+  }
+  return ok;
+}
+
+// A VM that encrypts one of two cells with pointers for a while. Bits of ecx pick
+// whether, the cell and how: +key or ^key. The next handler undoes it for the cell that a
+// mark names, and the one after writes through both pointers. The place in the
+// bytecode is in the same section, so no write may seem to go anywhere. When the
+// decryption tests another bit (`mask` is not 2), the pointers really change.
+bool testPendingCell(std::uint8_t mask) {
+  constexpr unsigned rounds = 7; // Too many key bits to decide all at once.
+  constexpr std::uint8_t place = 0x10;
+  constexpr std::array<std::uint8_t, 2> pointers = {0x18, 0x20};
+  constexpr std::uint8_t mark = 0x28;
+  constexpr std::array<std::uint8_t, 2> targets = {0x48, 0x68};
+  const Image image;
+  const std::uint64_t code_base = image.base() + kSectionRva;
+  Bytes code;
+  const auto quad = [&](std::uint64_t value) {
+    for (unsigned byte = 0; byte < 8; ++byte) {
+      code.push_back(static_cast<std::uint8_t>(value >> (8 * byte)));
+    }
+  };
+  const auto emit = [&](std::initializer_list<std::uint8_t> bytes) {
+    code.insert(code.end(), bytes);
+  };
+  const auto next = [&] {
+    emit({0x49, 0x8b, 0x73, place,  // mov rsi,[r11+place]
+          0x48, 0x8b, 0x06,         // mov rax,[rsi]
+          0x48, 0x83, 0xc6, 0x08,   // add rsi,8
+          0x49, 0x89, 0x73, place,  // mov [r11+place],rsi
+          0xff, 0xe0});             // jmp rax
+  };
+  emit({0x4c, 0x89, 0xc8, 0x89, 0xc8, // mov rax,r9; mov eax,ecx
+        0x31, 0xd2, 0x49, 0xbb});     // xor edx,edx; mov r11,data
+  quad(image.data(0));
+  for (unsigned cell = 0; cell < 2; ++cell) {
+    emit({0x49, 0xb8}); // mov r8,target
+    quad(image.data(targets[cell]));
+    emit({0x4d, 0x89, 0x43, pointers[cell]}); // mov [r11+pointer],r8
+  }
+  emit({0x49, 0xb8}); // mov r8,program
+  const std::size_t program_at = code.size();
+  quad(0);
+  emit({0x4d, 0x89, 0x43, place,                           // mov [r11+place],r8
+        0x41, 0xc7, 0x43, mark, 0xff, 0xff, 0xff, 0xff}); // mov dword [r11+mark],-1
+  next();
+  const std::uint64_t encrypt = code_base + code.size();
+  emit({0xf7, 0xc1, 4, 0, 0, 0,        // test ecx,4
+        0x74, 41,                      // jz done
+        0x89, 0xc8,                    // mov eax,ecx
+        0x83, 0xe0, 0x01,              // and eax,1
+        0x41, 0x89, 0x43, mark,        // mov [r11+mark],eax
+        0x4d, 0x8d, 0x53, pointers[0], // lea r10,[r11+pointers]
+        0x74, 4,                       // jz first (flags of the and)
+        0x49, 0x83, 0xc2, 0x08,        // add r10,8
+        0x4d, 0x8b, 0x02,              // first: mov r8,[r10]
+        0xf7, 0xc1, 2, 0, 0, 0,        // test ecx,2
+        0x74, 5,                       // jz add
+        0x4d, 0x31, 0xc8, 0xeb, 3,     // xor r8,r9; jmp store
+        0x4d, 0x01, 0xc8,              // add: add r8,r9
+        0x4d, 0x89, 0x02});            // store: mov [r10],r8
+  next();
+  const std::uint64_t decrypt = code_base + code.size();
+  for (std::uint8_t cell = 0; cell < 2; ++cell) {
+    emit({0x45, 0x8b, 0x53, mark,                       // mov r10d,[r11+mark]
+          0x41, 0x83, 0xfa, cell,                       // cmp r10d,cell
+          0x75, 32,                                     // jnz done
+          0x4d, 0x8b, 0x43, pointers[cell],             // mov r8,[r11+pointer]
+          0xf7, 0xc1, mask, 0, 0, 0,                    // test ecx,mask
+          0x74, 5,                                      // jz sub
+          0x4d, 0x31, 0xc8, 0xeb, 3,                    // xor r8,r9; jmp store
+          0x4d, 0x29, 0xc8,                             // sub: sub r8,r9
+          0x4d, 0x89, 0x43, pointers[cell],             // store: mov [r11+pointer],r8
+          0x41, 0xc7, 0x43, mark, 0xff, 0xff, 0xff, 0xff}); // mov dword [r11+mark],-1
+  }                                                     // done:
+  next();
+  const std::uint64_t use = code_base + code.size();
+  for (const std::uint8_t pointer : pointers) {
+    emit({0x4d, 0x8b, 0x43, pointer, // mov r8,[r11+pointer]
+          0x01, 0xca,                // add edx,ecx
+          0x41, 0x03, 0x10,          // add edx,[r8]
+          0x41, 0x89, 0x10});        // mov [r8],edx
+  }
+  emit({0xc1, 0xe9, 3}); // shr ecx,3
+  next();
+  const std::uint64_t leave = code_base + code.size();
+  emit({0x89, 0xd0, 0xc3}); // mov eax,edx; ret
+  code.resize((code.size() + 15) / 16 * 16, 0xcc);
+  const std::uint64_t program = code_base + code.size();
+  for (unsigned byte = 0; byte < 8; ++byte) {
+    code[program_at + byte] = static_cast<std::uint8_t>(program >> (8 * byte));
+  }
+  for (unsigned round = 0; round < rounds; ++round) {
+    quad(encrypt);
+    quad(decrypt);
+    quad(use);
+  }
+  quad(leave);
+  if (!expect(code.size() <= kSectionRawSize, "the VM with encrypted pointers fits")) {
+    return false;
+  }
+  LiftRequest request = makeRequest(code, image.base());
+  request.limits.max_instructions = 3'000; // Separate paths need more.
+  const auto lifted = LiftService{}.lift(std::move(request));
+  if (!lifted) { // Rightly refused when a pointer can be anything.
+    return expect(mask != 2, "a VM with encrypted pointers lifts");
+  }
+  const auto compiled = compile(lifted.value().optimized_ir);
+  if (!compiled) {
+    return false;
+  }
+  bool ok = true;
+  const Bytes data = initialData();
+  for (std::uint32_t input = 0; input < 64; ++input) {
+    const std::uint32_t ecx = input * 0x9e3779b1U;
+    // A small key keeps pointers that are not restored inside the section.
+    const std::uint64_t key = mask == 2 ? input * 0x123456789abcdefULL : 8;
+    Bytes expected_data = data;
+    std::array<std::uint64_t, 2> pointer = {targets[0], targets[1]};
+    std::uint32_t rest = ecx;
+    std::uint32_t expected = 0;
+    bool inside = true;
+    for (unsigned round = 0; round < rounds; ++round) {
+      std::uint64_t& chosen = pointer[rest & 1];
+      const std::uint64_t base = image.data(0);
+      if ((rest & 4) != 0) {
+        chosen = ((rest & 2) != 0 ? (chosen + base) ^ key : chosen + base + key) - base;
+        chosen = ((rest & mask) != 0 ? (chosen + base) ^ key : chosen + base - key) - base;
+      }
+      for (const std::uint64_t at : pointer) {
+        inside &= at >= 0x30 && at + 4 <= data.size();
+        if (inside) {
+          std::uint32_t value = 0;
+          std::memcpy(&value, expected_data.data() + at, 4);
+          expected += rest + value;
+          std::memcpy(expected_data.data() + at, &expected, 4);
+        }
+      }
+      rest >>= 3;
+    }
+    if (!inside) {
+      continue; // It overwrites the VM's own cells.
+    }
+    std::memcpy(image.memory.get() + kSectionRva, code.data(), code.size());
+    std::memcpy(image.memory.get() + kDataRva, data.data(), data.size());
+    alignas(16) std::array<std::uint8_t, 256> stack{};
+    GuestCpuStateV1 state{};
+    GuestMemoryV1 memory{};
+    state.gpr[1] = ecx;
+    state.gpr[9] = key;
+    state.gpr[4] = reinterpret_cast<std::uintptr_t>(stack.data() + 128);
+    const auto exit = compiled->function(&state, &memory);
+    // Stopping where the pointers are not known is right when they change.
+    const bool returned = exit == static_cast<unsigned>(LiftExitCode::ReturnPending);
+    ok &= expect(returned ? static_cast<std::uint32_t>(state.gpr[0]) == expected : mask != 2,
+                 "encrypted pointers lead where they did before");
+  }
+  return ok;
+}
+
 // PUSH; RET to an unknown address is a jump. It must not look like the return of
 // the lifted function, which the same code has on its other path.
 bool testReturnUsedAsJump() {
@@ -1377,6 +1598,10 @@ int main() {
   ok &= testVmLoopInPrivateSection(true);
   ok &= testVmLoopInPrivateSection(false, true);
   ok &= testEncryptedStackAddress();
+  ok &= testCarryJunkAddress(0x80);
+  ok &= testCarryJunkAddress(0x40);
+  ok &= testPendingCell(2);
+  ok &= testPendingCell(8);
   ok &= testReturnUsedAsJump();
   ok &= testRoundedStackSlots();
   ok &= testSlotFolding();
